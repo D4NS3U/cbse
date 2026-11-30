@@ -6,19 +6,43 @@ normative and read-only to implementation/review workers.
 
 ## Current state
 
-**Package status:** draft implementation package; no orchestration Run, Task, or
-Dispatch exists. User approval of the pinned contracts and slice DAG is required
-before W1 dispatch because the package changes the alpha4 API/CRD and generated
-runner/result contract.
+**Package status:** approved and active under Orca Run `run_d673b64c601e`.
+W1 D3 is independently approved and landed; D1 implementation has passed local
+verification and is running its serialized smoke gate.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
-| D1 — root-seed API and scenario-seed contract | W1 | none | **incomplete** | approved specification | dispatch implementation worker |
-| D3 — runner-base derivation Facade | W1 | none | **incomplete** | approved specification | dispatch implementation worker |
+| D1 — root-seed API and scenario-seed contract | W1 | none | **incomplete** | implementation `task_e2051083e1c7` / `ctx_164f81c35768`; local gates green | implementation worker: serialized smoke, then review |
+| D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
 | D2 — Scenario Manager replication coordinates | W2 | D1 | **incomplete** | specification only | blocked on D1 |
 | D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only | blocked on D2/D3 |
 | D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only | blocked on D4 |
 | D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
+
+## W1 evidence
+
+### D3 — complete
+
+- Implementation Task/Dispatch: `task_91dea4398e96` / `ctx_6ff6b23215c9`.
+- Implementation commit: `597a7f25dd666e44f476ead1b6e9b0ea340178d7`
+  with the required orchestration trailer.
+- Implementation runtime: `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Implementation verification: 38 direct tests, `make test-fast`, pinned-source
+  image build/non-root import, and manifest smoke `d3-smoke-261130` at 15/15
+  with clean teardown.
+- Independent review Task/Dispatch: `task_af7aece2d363` /
+  `ctx_36e040c415e3`.
+- Review runtime/verdict: `mistral/mistral-large-4 thinking=high`, **APPROVE**,
+  zero correctness findings.
+- Exact-HEAD review verification: direct/targeted tests, no-cache image build,
+  non-root import, `make test-fast`, and manifest smoke
+  `d3-review-261130-r3` at 15/15 with clean teardown.
+- Reviewed runner-base digest:
+  `sha256:6de1bbfe664935bead4ac3dd739a23ad7a720cc5aa3192894fbd8130e9b589b4`.
+- Feature-branch landing: `7582ff0dd69df87ba1ebea3484c337f0ef47cda6`;
+  landed-tree `make test-fast` passed.
+- Reports: `artifacts/orchestration/d3-runner-base-report.md` and
+  `artifacts/orchestration/d3-mistral-review.md` (local ignored evidence).
 
 ## Pinned contracts
 
