@@ -146,7 +146,10 @@ Which stream belongs to this experiment, scenario, and replication?
 ```
 
 This is the central architectural change: statistical identity should not be an
-accidental consequence of infrastructure identity.
+accidental consequence of infrastructure identity. The hierarchy has three
+scientific coordinates, but the global replication index is delivered as two
+runtime values—SM's round offset and Kubernetes' completion index—so the runner
+receives four framework inputs in total.
 
 ## 5. The proposed hierarchy
 
@@ -174,30 +177,37 @@ The draft implementation contract makes this field required, accepts values
 from zero through `9223372036854775807`, and makes the complete `randomness`
 object immutable after creation. There is no server-generated mode. A pointer
 in the Go API lets runtime code distinguish an absent legacy stored value from
-an explicit zero and fail closed.
+an explicit zero and fail closed. When SM registers the experiment, it copies
+the root seed into that experiment's Core DB `project.root_seed` column so the
+runtime coordinate is durable and directly auditable. Re-registration accepts
+only the same value; it never overwrites scientific identity. Because CBSE is
+not yet a public product, this schema break deliberately has no migration path:
+old SM/Core DB installations are destroyed and recreated.
 
 The root seed is scientific provenance, not a password.
 
 ### 5.2 Scenario seed
 
-The scenario seed separates the random streams of different scenarios. It lives
-in EDS recipe information and is resolved by the Translator when it generates
-the runner image.
+The scenario seed separates the random streams of different scenarios. Users
+provide it through the same EDS seed-entry and recipe-reference workflow used
+by the current `seed_policy` field.
 
-The draft preserves the current integer field `seed_policy` and formally defines
-its value as the scenario seed. No parallel `scenario_seed` recipe or database
-column is introduced. Its range is `0..2147483647`, matching PostgreSQL
-`INTEGER`. Result provenance additionally emits `scenario_seed` as an explicit
-semantic alias and asserts that it equals `seed_policy`.
+The draft performs a breaking rename from `seed_policy` to `scenario_seed` in
+the EDS API/UI, Detail DB entry table, recipe foreign key, and parameter view.
+The accepted range becomes `0..9223372036854775807` and PostgreSQL storage uses
+`BIGINT`. The seed is required; Scenario Manager does not generate a missing
+one. EDS resolves the saved recipe value and includes it explicitly in the
+scenario batch. SM persists it in `scenario_status.scenario_seed`; the linked
+`project` row holds the experiment root seed.
 
 Scenario-seed uniqueness is not required. If two scenarios intentionally use
 the same scenario seed, equal replication indices receive equal effective seeds.
 This is the platform's common-random-number mechanism. Scenarios that require
 independent streams must use different scenario seeds.
 
-The scenario seed is not inferred from a generated Core DB row ID. It remains
-part of the persistent experimental design so a recreated experiment can
-reconstruct the same streams.
+The scenario seed is not inferred from a Core DB row ID, Pod, Job, or Scenario
+Manager generator. It remains part of the persistent EDS design so a recreated
+experiment can reconstruct the same streams.
 
 ### 5.3 Global replication index
 
@@ -261,6 +271,8 @@ Conceptually:
 env:
   - name: CBSE_ROOT_SEED
     value: "123456789"
+  - name: CBSE_SCENARIO_SEED
+    value: "7001"
   - name: CBSE_REPLICATION_OFFSET
     value: "30"
   - name: CBSE_COMPLETION_INDEX
@@ -269,14 +281,16 @@ env:
         fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
 ```
 
-Every Pod in the round receives the same root seed and offset. Kubernetes
+Every Pod in the round receives the same persisted root seed, persisted
+scenario seed, and round offset. The first Job receives offset zero. Kubernetes
 resolves a different completion index for each logical Job completion.
 
-The Translator-generated image supplies the scenario seed through the existing
-`scenario.json` key `seed_policy`. The generated runner passes that integer as
-the explicit argument to the base-image `cbse_random.derive_stream` Facade.
-Scenario Manager therefore does not parse model-specific recipe JSON and no
-fourth runtime environment variable is required.
+The EDS supplies the scenario seed to SM in the scenario batch. SM stores the
+root seed once in the experiment's `project` row and stores each scenario seed
+in its `scenario_status` row before translation or runner execution. The
+Translator-generated image does not bake a second seed copy. Scenario Manager
+does not parse model-specific recipe JSON; it injects the joined persisted
+project/scenario values.
 
 The environment names are framework-owned. Custom Job templates must not be
 able to override them.
@@ -295,14 +309,14 @@ information.
 The base facility exposes an immutable `StreamDescriptor` through:
 
 ```python
-stream = cbse_random.derive_stream(scenario["seed_policy"])
+stream = cbse_random.derive_stream()
 ```
 
 Internally it performs:
 
 ```python
 root_seed = read_root_seed()
-scenario_seed = validate_argument(scenario_seed)
+scenario_seed = read_scenario_seed()
 offset = read_replication_offset()
 completion_index = read_completion_index()
 
@@ -340,28 +354,30 @@ base image digest B -> new derivation
 
 An old experiment retains its generated runner/base-image digest and therefore
 its original algorithm. The draft base image emits the readable constant
-`cbse-hmac-sha256-u63-v1` in the result, but this is provenance produced by the
+`cbse-sha256-u63-v1` in the result, but this is provenance produced by the
 artifact, not user-selectable configuration.
 
 The image digest remains the authoritative record of the executable behavior.
 
 ## 10. Effective-seed derivation
 
-The draft pins a byte-exact HMAC-SHA-256 construction. The key is the root
-seed encoded as unsigned 64-bit big-endian. The message is the literal ASCII
-bytes `cbse.seed.v1` followed by a zero byte, then the scenario seed and global
-replication index, each encoded as unsigned 64-bit big-endian. The first eight
+The approved derivation is a direct byte-exact SHA-256 construction. Root seed,
+scenario seed, and global replication index are each encoded as unsigned 64-bit
+big-endian and concatenated into one fixed 24-byte payload. The first eight
 digest bytes are interpreted unsigned big-endian and masked with
 `0x7fffffffffffffff`.
 
 ```text
-key     = uint64be(root_seed)
-message = b"cbse.seed.v1\\0"
+payload = uint64be(root_seed)
           || uint64be(scenario_seed)
           || uint64be(global_replication_index)
-digest  = HMAC-SHA-256(key, message)
+digest  = SHA-256(payload)
 effective_seed = uint64be(digest[0:8]) AND 0x7fffffffffffffff
 ```
+
+HMAC is unnecessary because the root seed is scientific provenance rather than
+secret key material. Fixed-width encoding keeps the implementation simple and
+avoids textual concatenation ambiguity.
 
 The normative feature specification contains literal cross-language golden
 vectors. A truncated hash has a theoretical collision probability. The draft
@@ -394,19 +410,37 @@ A Pod might successfully insert its result and then fail before Kubernetes
 records completion. A replacement Pod can rerun the same logical replication
 and attempt another insert.
 
-The draft makes results idempotent by logical replication identity. Every
-scenario already has its own result table, so that table gains a non-null unique
-`replication_index BIGINT` column. An insert for a new index creates one row. An
-identical result for an existing index is accepted as an idempotent retry. A
-different result for an existing index fails and leaves the original row
-unchanged.
+The approved design keeps the Result DB append-only. Every runner attempt
+inserts a new row containing non-null `replication_index BIGINT` and the
+complete scientific/provenance JSONB payload. There is no uniqueness constraint,
+overwrite, trigger, or retry-specific stored procedure in the user-owned Result
+DB. This preserves the attempt history and keeps runners as direct producers.
 
-This prevents PPS from counting two attempts of the same replication as two
-independent observations. PPS also reads observations in ascending
-`replication_index`, rather than database insertion order. This makes the order
-of floating-point aggregation stable even when concurrent Pods finish in a
-different order. A legacy append-only table without the required
-column/constraint is rejected rather than altered by a runner Pod.
+After each runner Job finishes, the reference PPS reads all attempt rows
+available for the scenario across all completed Jobs/waves and groups them by
+replication index. The lowest database `id` becomes the canonical logical
+observation. Equal later JSONB payloads are harmless duplicates and are excluded
+from the sample. If a later scientific result or provenance field differs, PPS
+rejects that later row from the sample, reports the discrepancy, preserves all
+rows unchanged for audit, and continues with the canonical first result.
+
+This first-result rule reflects transaction semantics. Once the runner's final
+result transaction commits, a later Pod death does not make that result known to
+be wrong; it only means Kubernetes did not record successful completion. Had
+the Pod remained alive, the committed result would have been evaluated without
+a retry. Replacing it with a later attempt would therefore make retry timing
+change the scientific sample. A malformed canonical payload still fails under
+the existing malformed-result rules rather than falling through to a later row.
+
+This normalization is part of the template PPS's best-practice contract and is
+the conformance guidance for a user-provided PPS. It prevents retries from
+inflating the statistical sample while keeping storage concerns separate from
+scientific observation semantics. Canonical logical observations are ordered by
+ascending `replication_index` before KPI extraction. Adaptive evaluation
+therefore uses the cumulative sample, and floating-point aggregation remains
+stable even when concurrent Pods finish in a different order. A legacy table
+without the required attempt columns is rejected rather than altered by a
+runner Pod.
 
 ## 13. Local RNG and user flexibility
 
@@ -455,12 +489,11 @@ A result should record enough information to audit and reconstruct the stream:
 
 ```json
 {
-  "seed_policy": 1001,
   "root_seed": 123456789,
   "scenario_seed": 1001,
   "replication_index": 37,
-  "effective_seed": 1861266435019188106,
-  "seed_derivation": "cbse-hmac-sha256-u63-v1",
+  "effective_seed": 9222561881609104404,
+  "seed_derivation": "cbse-sha256-u63-v1",
   "rng_algorithm": "python-random-mt19937"
 }
 ```
@@ -531,11 +564,15 @@ methodology.
 
 The draft implementation package uses six reviewed slices:
 
-1. D1 adds the root-seed API and formalizes existing `seed_policy` semantics;
+1. D1 adds the root-seed API, performs the `seed_policy` → `scenario_seed`
+   rename, publishes the required scenario seed, and persists both seeds;
 2. D3 implements the base-image derivation Facade and may run in parallel with
    D1;
-3. D2 carries the cumulative offset and injects runtime coordinates;
-4. D4 integrates the reference runner, provenance, and idempotent Result DB;
+3. D2 loads the root seed from the project row and scenario seed from the
+   scenario row, carries the cumulative offset, and injects all four runtime
+   inputs into the effective Job template;
+4. D4 integrates the reference runner, append-only attempt storage,
+   provenance, and reference-PPS observation normalization;
 5. D5 proves adaptive-wave continuity and recreation through both manifest and
    Helm installation modes;
 6. D6 publishes product documentation, followed by manager-owned thesis and
@@ -552,8 +589,10 @@ recreated.
 
 The proposed architecture assigns streams hierarchically. The
 `SimulationExperiment` provides an experiment root seed, EDS provides a
-scenario seed, and Scenario Manager plus Kubernetes provide a global replication
-index that continues across adaptive PPS waves. A digest-pinned runner base
+required scenario seed, SM stores the root at project scope and the scenario
+seed at scenario scope in Core DB, and Scenario Manager plus Kubernetes provide
+a global replication index that continues across adaptive
+PPS waves. A digest-pinned runner base
 image combines those values into an effective seed, while the user-provided
 Translator initializes an appropriate local RNG for the model. The algorithm is
 part of the immutable base-image artifact rather than a selectable CR field.

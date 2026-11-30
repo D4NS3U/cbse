@@ -27,31 +27,41 @@ flow, and the 15-spec suite shape. No `devlog/**`.
 ### D5.1 Independent expected-seed calculation
 
 Add a small test-only Go helper in `smoke_test.go` using Go standard-library
-`crypto/hmac`, `crypto/sha256`, and `encoding/binary` to calculate the exact
+`crypto/sha256` and `encoding/binary` to calculate the exact
 FEATURE.md §7.5 expected seed. It must not invoke Python production code or copy
 production output fixtures at runtime.
 
-Pin the canonical experiment root seed from the rendered CR (`123456789`) and
-read each scenario seed from the Detail DB `seed_policy` view column.
+Pin the canonical experiment root seed from the rendered CR (`123456789`),
+read the persisted root seed from the Core DB `project` row, and read each
+persisted scenario seed from its `scenario_status` row. Verify the persisted
+scenario seed equals the Detail DB `scenario_seed` view value resolved and
+published by EDS.
 
 ### D5.2 Strengthen existing result assertions
 
 Without adding/removing/reordering Ginkgo specs, extend the existing result and
 convergence assertions to prove for every final scenario:
 
-- row count equals `number_of_computed_reps`;
-- table `replication_index` values are exactly contiguous `0..N-1`;
-- JSON `replication_index` equals the table column;
-- `root_seed` equals the CR root seed;
-- `scenario_seed == seed_policy` and equals the Detail DB value;
-- `seed_derivation == cbse-hmac-sha256-u63-v1`;
+- physical row count is at least `number_of_computed_reps` because retries may
+  append duplicate attempts;
+- canonical logical `replication_index` values are exactly contiguous `0..N-1`
+  and their count equals `number_of_computed_reps`;
+- every attempt's JSON `replication_index` equals the table column;
+- result `root_seed` equals both the CR root seed and Core DB project snapshot;
+- result `scenario_seed` equals both the Core DB scenario snapshot and Detail
+  DB value;
+- `seed_derivation == cbse-sha256-u63-v1`;
 - `rng_algorithm == python-random-mt19937`;
 - every effective seed equals the independent Go calculation;
 - all effective seeds for different indices within one scenario are distinct;
 - scenarios that reuse the same recipe/scenario seed have equal effective seeds
   at equal replication indices, proving explicit common-random-number behavior;
 - adaptive loop-path scenarios remain contiguous across runner rounds, proving
-  the offset continued instead of resetting.
+  the offset continued instead of resetting;
+- the actual reference PPS normalization keeps the lowest-`id` synthetic
+  same-index attempt as canonical, excludes an identical later row, rejects a
+  differing later row from the sample with a diagnostic, continues with the
+  first payload, and modifies no stored row.
 
 Preserve all existing model/KPI/statistical assertions and timeouts unless a
 real defect is separately escalated. Do not replace exact seed checks with mere
@@ -66,7 +76,7 @@ non-secret scientific data:
 ```json
 {
   "root_seed": 123456789,
-  "seed_derivation": "cbse-hmac-sha256-u63-v1",
+  "seed_derivation": "cbse-sha256-u63-v1",
   "scenarios": [
     {
       "ordinal": 0,
@@ -99,8 +109,10 @@ partitioned:    offset 0, indices 0..29; offset 30, indices 0..39
 ```
 
 The normalized `(replication_index, effective_seed)` sequences must be
-byte-identical. Include same-index retry reconstruction with identical inputs
-and missing/malformed fail-closed checks. This supplements, not replaces, the
+byte-identical. Include same-index retry reconstruction with identical inputs, reference-PPS
+lowest-`id` canonical selection, identical-payload exclusion, a diagnostic for
+a differing later payload and its rejection from the sample, and
+missing/malformed fail-closed checks. This supplements, not replaces, the
 live adaptive-round assertions.
 
 ### D5.5 Recreation comparison
@@ -152,7 +164,8 @@ ownership; do not silently fix application code in this slice.
 
 ## Observable acceptance
 
-1. Runtime attestation is `ai.forge/qwen3.8-27b-nvfp4`.
+1. The MANAGER.md runtime attestation command reports provider/model
+   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff containment is Target paths only; suite remains 15 specs.
 3. Targeted e2e compile/vet and new test-only derivation helper tests succeed.
 4. Harness self-tests prove seed-manifest writing/comparison positive and

@@ -14,15 +14,17 @@ Sole ownership of:
 
 - `experiment-operator/internal/jobtemplate/` environment-name policy and tests;
 - `scenario-manager/internal/scheduler/` runner-start request contract/tests;
-- `scenario-manager/internal/runnerstart/` request construction/tests;
+- `scenario-manager/internal/runnerstart/` persisted-seed/offset request
+  construction and tests;
 - `scenario-manager/internal/effectivejob/` effective Job construction/tests;
 - `scenario-manager/internal/jobadapter/` BuildRequest wiring/tests;
 - narrowly required Scenario Manager package comments/tests affected by those
   signatures.
 
-No persistence schema/query changes: `NumberOfComputedReps` already exists in
-the runner-start projection. No CRD/API, EDS, base-image, generated-runner,
-Result DB, PPS, e2e assertion, harness, chart, docs, or `devlog/**` changes.
+No persistence schema/intake changes: D1 already added `RootSeed`,
+`ScenarioSeed`, and `NumberOfComputedReps` to the runner-start projection. No
+CRD/API, EDS, base-image, generated-runner, Result DB, PPS, e2e assertion,
+harness, chart, docs, or `devlog/**` changes.
 
 ## Change
 
@@ -33,6 +35,7 @@ variable names in every regular and init container:
 
 ```text
 CBSE_ROOT_SEED
+CBSE_SCENARIO_SEED
 CBSE_REPLICATION_OFFSET
 CBSE_COMPLETION_INDEX
 ```
@@ -45,32 +48,26 @@ Auxiliary and init containers are not assigned framework stream coordinates and
 may not claim the reserved names. Tests must prove only the regular `runner`
 receives injected values.
 
-### D2.2 Carry the cumulative offset
+### D2.2 Carry persisted seeds and cumulative offset
 
-Add `ReplicationOffset int` to:
+Add `RootSeed int64`, `ScenarioSeed int64`, and `ReplicationOffset int` to:
 
 - `scheduler.RunnerStartRequest`;
 - `effectivejob.BuildRequest`.
 
-`runnerstart.Scheduler.reconcile` passes
-`proj.NumberOfComputedReps` unchanged. `jobadapter.Start` passes it into
-`effectivejob.Build`. Validate it is non-negative before any Kubernetes create.
+The projection obtains `RootSeed` from `project.root_seed` and `ScenarioSeed`
+from `scenario_status.scenario_seed` through the existing project join.
+`runnerstart.Scheduler.reconcile` passes `proj.RootSeed`, `proj.ScenarioSeed`,
+and `proj.NumberOfComputedReps` unchanged. `jobadapter.Start` passes them into
+`effectivejob.Build`. Validate both seeds and the offset are non-negative before
+any Kubernetes create. The adapter still fetches the live experiment for
+lifecycle/UID/template admission, but it does not re-source seeds from the CR.
 No query or scenario-state mutation belongs here.
 
-### D2.3 Read the root seed from the live CR
+The initial round carries offset `0`; every later round carries the cumulative
+`number_of_computed_reps` persisted before that round.
 
-`effectivejob.Build` reads `req.Experiment.Spec.Randomness.RootSeed` after the
-adapter fetches the live `SimulationExperiment`.
-
-- nil is a permanent effective-Job construction error;
-- negative is a defensive permanent error even though CRD admission forbids it;
-- explicit zero is valid;
-- the decimal environment form has no whitespace or sign prefix.
-
-Do not copy the root seed through Core DB, NATS, labels, annotations, Job names,
-or the runner-start projection.
-
-### D2.4 Inject exact runtime variables
+### D2.3 Inject all runtime inputs into the effective Job template
 
 After selecting/deep-copying the default or validated custom template, locate
 exactly one regular container named `runner`. Fail closed on missing/duplicate
@@ -78,9 +75,10 @@ runner or on an existing exact reserved variable.
 
 Append these explicit env entries in this stable order:
 
-1. `CBSE_ROOT_SEED` — decimal value;
-2. `CBSE_REPLICATION_OFFSET` — decimal value;
-3. `CBSE_COMPLETION_INDEX` — `ValueFrom.FieldRef` with API version `v1` and
+1. `CBSE_ROOT_SEED` — persisted decimal value;
+2. `CBSE_SCENARIO_SEED` — persisted decimal value;
+3. `CBSE_REPLICATION_OFFSET` — decimal value, including explicit `0` in round 1;
+4. `CBSE_COMPLETION_INDEX` — `ValueFrom.FieldRef` with API version `v1` and
    field path
    `metadata.annotations['batch.kubernetes.io/job-completion-index']`.
 
@@ -88,26 +86,27 @@ Preserve all user environment entries and `envFrom` entries. Do not inject into
 init containers, native sidecars, or ordinary sidecars. The builder remains
 non-mutating with respect to the CR's template.
 
-### D2.5 Retry and wave tests
+### D2.4 Retry and wave tests
 
 Unit tests must prove:
 
+- root/scenario seeds from the projection reach the exact environment values;
 - offset 0/index 0 produces coordinate identity 0 at the interface boundary;
 - a round-2 request with cumulative offset 30 carries 30, independent of
   `Round` and `NumberOfReps`;
 - replacement construction for the same request is byte-identical;
 - round/job name is not used as a seed-coordinate value;
-- default and custom templates receive the same three variables;
+- default and custom templates receive the same four variables;
 - user env is preserved and conflicting reserved env is rejected;
-- nil root/negative offset make no create call;
-- values at MaxInt64 serialize correctly;
+- negative root/scenario seed or offset makes no create call;
+- zero and MaxInt64 seed values serialize correctly;
 - only completion index uses Downward API projection.
 
 Do not calculate an effective seed in Go.
 
 ## Constraints
 
-- `global_replication_index` is not persisted or injected as a fourth variable;
+- `global_replication_index` is not persisted or injected as a fifth variable;
   the base-image Facade calculates offset + completion index.
 - Never infer offset from round number, requested reps, completed-index strings,
   Pod/Job names, or current Job status.
@@ -122,26 +121,29 @@ Do not calculate an effective seed in Go.
 
 ## Ownership
 
-D2 owns orchestration coordinates only. D3 owns parsing/HMAC. D4 owns scenario
-seed consumption, model RNG, and results. Missing root seed or reserved-env
-conflicts are D2 errors; malformed runtime string handling inside the Pod is D3.
+D2 owns runtime delivery of the persisted seeds and replication coordinates.
+D3 owns parsing/SHA-256 derivation. D4 owns model RNG and results. Invalid persisted values or
+reserved-env conflicts are D2 errors; malformed runtime string handling inside
+the Pod is D3.
 
 ## Observable acceptance
 
-1. Runtime attestation is `ai.forge/qwen3.8-27b-nvfp4`.
+1. The MANAGER.md runtime attestation command reports provider/model
+   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff containment is Target paths only.
-3. Operator targeted tests reject all three names in runner, sidecar, ordinary
+3. Operator targeted tests reject all four names in runner, sidecar, ordinary
    init, and native-sidecar containers while accepting unrelated names.
 4. Runner-start tests prove `NumberOfComputedReps` reaches
    `RunnerStartRequest.ReplicationOffset` for round 1 and later rounds.
-5. Effective-Job tests prove exact env order/values/fieldRef, default/custom
-   parity, template non-mutation, and fail-closed cases.
-6. Job-adapter tests prove no create call on invalid root/offset and successful
+5. Effective-Job tests prove exact four-env order/values/fieldRef,
+   default/custom parity, template non-mutation, and fail-closed cases.
+6. Job-adapter tests prove no create call on invalid root/scenario seed or
+   offset and successful
    create otherwise.
 7. `go test -race` for all changed operator/SM packages succeeds.
 8. `make test-fast` succeeds.
 9. Manifest `make test-smoke ...` succeeds 15/15 with clean teardown; record run
-   ID and verify at least one rendered runner Job contains the three variables
+   ID and verify at least one rendered runner Job contains the four variables
    without exposing Secret data.
 10. Added-line private-infrastructure and credential scans are empty.
 11. Commit HEAD and orchestration trailers are reported.

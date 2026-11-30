@@ -1,4 +1,4 @@
-# Slice D1 — Root-seed API and scenario-seed contract
+# Slice D1 — Root/scenario seed API, wire, and persistence contract
 
 Normative and self-contained for its worker. Read order:
 [../FEATURE.md](../FEATURE.md) §§1–7, especially D1/D2 and §§7.1–7.2;
@@ -7,135 +7,210 @@ contradiction that repository inspection cannot resolve, stop and ask through
 the orchestration ask channel.
 
 This is wave W1 and may run in parallel with D3. D2 cannot start until D1 is
-reviewed and landed because D2 consumes the new API field.
+reviewed and landed because D2 consumes the two persisted seed columns.
 
 ## Target
 
-Sole ownership of:
+Sole ownership of the cross-component seed data contract:
 
-- `experiment-operator/api/alpha4/simulationexperiment_types.go`;
-- generated alpha4 deepcopy and CRD artifacts required by that API change;
-- the byte-identical Helm CRD copy under `charts/cbse/crds/`;
-- alpha4 API/CRD/controller tests whose fixtures construct a
-  `SimulationExperiment`;
-- `test/e2e/manifests/experiment.yaml` only to add the canonical root seed;
-- reference EDS `seed_policy` value-domain implementation/tests;
-- Translator Detail DB `seed_policy` validation/tests;
-- generated-verification tests needed to preserve CRD/chart lockstep.
+- `experiment-operator/api/alpha4/` root-seed API and tests;
+- generated alpha4 deepcopy/CRD artifacts and the byte-identical Helm CRD copy;
+- alpha4 fixtures/manifests that construct a `SimulationExperiment`;
+- reference Scenario Detail DB schema;
+- reference EDS recipe storage, API/UI, scenario-batch wire, and tests;
+- Scenario Manager project registration, EDS scenario-record wire validation,
+  admitted-batch mapping, `project`/`scenario_status` schema, intake,
+  projections, and tests required to persist the two seeds;
+- Translator Detail DB lookup/generator contract only to consume the renamed
+  model-parameter view and stop baking a second seed copy;
+- mock EDS/wire fixtures and generated-verification tests directly affected by
+  the renamed contract.
 
-No Scenario Manager, effective Job, runner-base, generated runner, Result DB,
-PPS, harness flow, chart template, or product-documentation changes. No
-`devlog/**` edits.
+No effective Job/runtime environment injection, runner-base derivation,
+generated runner execution/result persistence, PPS, Helm templates, product
+documentation, or `devlog/**` edits.
 
 ## Change
 
-### D1.1 Root-seed API
+### D1.1 Required immutable experiment root seed
 
-Add required `RandomnessSpec` to `SimulationExperimentSpec`:
+Add required API shape:
+
+```yaml
+spec:
+  randomness:
+    rootSeed: 123456789
+```
 
 ```go
 type RandomnessSpec struct {
-    // +kubebuilder:validation:Required
-    // +kubebuilder:validation:Minimum=0
-    // +kubebuilder:validation:Maximum=9223372036854775807
+    // Required; 0..math.MaxInt64.
     RootSeed *int64 `json:"rootSeed"`
 }
 ```
 
-Add required:
+`spec.randomness` and `rootSeed` are required. The complete randomness object is
+immutable through CEL. Zero and MaxInt64 are valid. Missing legacy data remains
+observable as nil and fails closed. There is no generated-root mode and no
+derivation selector.
 
-```go
-Randomness RandomnessSpec `json:"randomness"`
+Regenerate artifacts through repository entry points and keep the chart CRD copy
+byte-identical. Update the canonical e2e CR with root seed `123456789`.
+
+### D1.2 Rename `seed_policy` to `scenario_seed`
+
+This is a breaking rename with no alias or dual-write period. Preserve the same
+reference EDS user workflow—create a seed entry and reference it from a recipe—
+but rename every public/storage concept:
+
+```text
+seed_policy               -> scenario_seed
+seed_policy_id            -> scenario_seed_id
+public.seed_policy        -> public.scenario_seed
+simulation_parameters.seed_policy -> simulation_parameters.scenario_seed
 ```
 
-The pointer is deliberate: runtime code can distinguish absent legacy data from
-explicit zero. Add a spec-level CEL rule making `randomness` immutable after
-creation with the established delete-and-recreate message style.
+Use PostgreSQL `BIGINT` and Go `int64`, accepted range
+`0..9223372036854775807`. The four baseline values remain `1001..1004` under the
+new names. Update EDS API/UI JSON, in-memory design types, recipe locator SQL,
+view projection, grants, tests, and Translator SQL documentation accordingly.
 
-Do not add defaults, generated-seed mode, nullable behavior, a string form, a
-`derivationVersion`, or status copy of the seed.
+The scenario seed is required. EDS and SM do not generate one. Reusing a seed is
+allowed and intentionally aligns indexed streams across scenarios.
 
-### D1.2 CRD and fixtures
+### D1.3 Publish the resolved scenario seed explicitly
 
-Regenerate the operator artifacts using the repository's existing generation
-entry point. The chart CRD copy remains byte-identical. The OpenAPI schema must:
+The EDS resolves each scenario's recipe before publishing and adds required
+integer field:
 
-- require `spec.randomness`;
-- require `spec.randomness.rootSeed`;
-- encode integer/int64 with minimum zero and maximum MaxInt64;
-- include the immutability CEL rule;
-- contain no derivation-version field.
+```json
+{
+  "priority": 1,
+  "number_of_reps": 40,
+  "recipe_info": {"parameterset_id": 5},
+  "scenario_seed": 7001,
+  "confidence_metric": 0.5
+}
+```
 
-Update every owned test fixture to use explicit values. Use `123456789` in the
-canonical e2e experiment. Unit fixtures may use zero to prove zero is valid.
+Both EDS and SM wire types validate the exact field and signed-63-bit range.
+Unknown/missing/null/string/negative/out-of-range forms are permanent batch
+validation failures. `recipe_info` remains the model recipe locator; SM does not
+query the Scenario Detail DB.
 
-Add admission/schema tests proving missing randomness, missing rootSeed,
-negative values, values above MaxInt64, and mutation are rejected while zero
-and MaxInt64 are accepted.
+The EDS must publish the value resolved from the saved Detail DB view, not trust
+an unsaved UI-only value. A changed recipe after an earlier published scenario
+affects only later scenario records; each accepted SM row retains its snapshot.
 
-### D1.3 Existing `seed_policy` becomes scenario seed
+### D1.4 Persist each seed at its correct Core DB scope
 
-Preserve all public JSON, SQL, and Go field names. Tighten and document the
-reference value domain as `0..2147483647`:
+Add the exact Core DB columns:
 
-- EDS rejects values outside the range at its API/store validation seam;
-- Translator Detail DB lookup rejects a value outside the range defensively;
-- PostgreSQL `INTEGER` remains the storage type;
-- baseline values `1001..1004` remain unchanged;
-- recipe shape remains `seed_policy_id` and view column remains `seed_policy`.
+```sql
+-- project table: one value per experiment
+root_seed BIGINT NOT NULL CHECK (root_seed >= 0)
 
-Add boundary tests for zero, MaxInt32, negative, and overflow. Do not add a
-parallel `scenario_seed` table/column/recipe key and do not impose uniqueness:
-reusing a scenario seed is the intentional common-random-number mechanism.
+-- scenario_status table: one value per scenario
+scenario_seed BIGINT NOT NULL CHECK (scenario_seed >= 0)
+```
 
-### D1.4 Compatibility behavior
+The informer project-registration path reads and validates the live CR root
+seed and calls a root-seed-aware registration operation. A new project row
+stores `(project_namespace, project_name, root_seed)`. Conflict on namespace and
+name is idempotent only when the stored and supplied root seeds are equal; a
+mismatch fails closed without overwriting scientific identity.
 
-New objects without the field are rejected by the CRD. An old stored object may
-be decoded with `RootSeed == nil`; D1 does not invent runtime behavior for it.
-D2 must fail effective-Job construction closed for nil. Do not silently map nil
-to zero.
+The admitted EDS batch path obtains the same validated root seed from its live
+experiment lifecycle gate and passes it into persistence. This lets an
+informer/intake race create or verify the project row transactionally. A
+finalization-only batch follows the same rule; there is no rootless project-row
+creation path.
+
+Each wire `scenario_seed` maps into `ScenarioIntakeRecord`, and
+`InsertScenarioBatch` writes it in the same atomic multi-row insert as that
+scenario's existing fields. The insert references the root-seed-verified
+project row; it does not duplicate `root_seed` into `scenario_status`.
+
+Schema validation requires exact `int8`/not-null shape on both tables. The
+`project` table now has exactly `id`, `project_namespace`, `project_name`, and
+`root_seed`. Old project/scenario tables without the columns remain
+incompatible—no ALTER migration or backfill is introduced. This is an explicit
+pre-release reset: destroy the old SM/Core DB installation and recreate it with
+the new schema.
+
+Runner-start and other required projections expose `RootSeed int64` from
+`project.root_seed` and `ScenarioSeed int64` from
+`scenario_status.scenario_seed` through the existing join. Do not store either
+seed in the status subresource, labels, annotations, NATS subjects, or Secrets.
+
+### D1.5 Remove the Translator's second seed source
+
+The Translator continues resolving model parameters through
+`parameterset_id`, but generated `scenario.json` no longer contains a seed. The
+runner will receive the canonical persisted seeds from SM in D2. Remove
+`SeedPolicy`/`ScenarioSeed` from the model-parameter lookup result and generated
+scenario file while keeping the renamed Detail DB view available to EDS.
+
+This avoids a race where a mutable recipe locator could produce a baked seed
+that differs from the scenario seed already accepted and persisted by SM.
 
 ## Constraints
 
-- API is alpha4-only; do not create alpha5 or conversion webhooks.
+- API remains alpha4-only; no conversion webhook or alpha5.
+- No compatibility alias for `seed_policy` in API, JSON, SQL, result fields, or
+  generated files.
+- No old-Core-DB migration path. Do not add nullable transitional columns,
+  backfill logic, or schema-version branching.
+- No optional scenario seed and no SM seed generator.
+- Do not change arrival/service/duration parameters, priorities, confidence
+  metric, repetition limits, or PPS semantics.
+- The SM lifecycle admission remains authoritative; root-seed retrieval must not
+  bypass terminal/deleting experiment behavior.
 - Generated CRD files are generated, never manually diverged.
-- Chart CRD copy is exact.
-- Do not change model parameters, baseline rows, recipe locator keys, or PPS.
-- Do not add root seed to labels, annotations, logs, status, Secrets, or database
-  credentials. It is CR spec provenance only in this slice.
-- No private infrastructure strings.
-- `make test-fast` and manifest smoke are mandatory under `AGENTS.md` because
-  API/CRD and experiment manifest change.
+- No private infrastructure or credential material.
+- `make test-fast` and manifest smoke are mandatory because API/CRD, wire,
+  persistence, image, and experiment manifest paths change.
 - Commit only on the dispatched child branch with orchestration trailers.
 - FEATURE.md §6 applies verbatim.
 
 ## Ownership
 
-D1 owns the API and scenario-seed domain only. D2 owns runtime injection; D3
-owns derivation; D4 owns result provenance. If repository generation requires a
-file outside Target, stop and ask before editing it.
+D1 owns seed definition, transport, project/scenario persistence, and durable
+intake. D2 owns injection of all four values into the effective Job template;
+D3 owns effective-seed derivation; D4 owns model RNG/results. If informer or
+batch admission cannot expose the live root seed without a new dependency seam,
+stop and ask rather than caching it process-locally.
 
 ## Observable acceptance
 
 1. First checkpoint attestation:
-   `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` prints
-   `ai.forge/qwen3.8-27b-nvfp4`.
-2. `git status --short` contains only Target paths.
-3. API unit tests prove requiredness, range, zero/MaxInt64 acceptance, and
-   immutability.
-4. EDS/Translator targeted tests prove exact `seed_policy` boundaries and
-   unchanged recipe/view names.
-5. Repository generation command succeeds; generated diff is stable on a
-   second run.
-6. Operator and chart CRD files are byte-identical.
-7. `rg -n 'derivationVersion|scenario_seed'` over API/CRD/EDS schema paths has
-   no new field/schema result.
-8. `make test-fast` succeeds.
-9. `make test-smoke KUBECONFIG=... CBSE_EXPECTED_CONTEXT=k3s-test ...` succeeds
-   15/15 with immutable images and clean teardown; record run ID.
-10. Added-line private-infrastructure/credential scan is empty.
-11. Commit receipt names branch HEAD and orchestration trailers.
+   `printf '%s/%s thinking=%s\n' "$PI_PROVIDER" "$PI_MODEL" "${PI_REASONING_LEVEL:-unset}"`
+   reports provider/model `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking
+   level is recorded but not constrained.
+2. Diff contains only Target paths.
+3. API tests prove requiredness, range, zero/MaxInt64 acceptance, and
+   immutability; CRD/chart copies are byte-identical.
+4. Repository-wide active-contract search finds no `seed_policy` or
+   `seed_policy_id` outside explicit historical migration prose/fixtures.
+5. EDS tests prove the unchanged entry→recipe user flow under renamed fields,
+   exact range, required seed, saved-view resolution, and exact wire bytes.
+6. SM tests prove missing/invalid scenario seeds are poison, root seed comes
+   from the live CR, project registration is equal-value idempotent and
+   mismatch-rejecting, and every scenario seed enters its atomic scenario row.
+7. Core DB schema/integration tests prove exact `project.root_seed BIGINT NOT
+   NULL` and `scenario_status.scenario_seed BIGINT NOT NULL`, join projections,
+   finalization-only registration, informer/intake race behavior, and
+   incompatibility of old tables.
+8. Translator tests prove generated scenario files contain model parameters but
+   no seed and the Detail DB model lookup no longer returns one.
+9. Generation is stable on a second run; all targeted race/integration tests
+   succeed.
+10. `make test-fast` succeeds.
+11. Manifest smoke succeeds 15/15 with immutable images and clean teardown;
+    Core DB evidence shows one expected root seed in the project row and the
+    expected scenario seed in every associated scenario row.
+12. Added-line private/credential scan is empty; commit HEAD/trailers reported.
 
-Completion requires one `worker_done` with explicit outcome, task/dispatch IDs,
-attestation, evidence 1–11, modified files, smoke run ID, and report path.
-Unavailable mandatory smoke is `verification-blocked`.
+Completion requires one `worker_done` with evidence 1–12, modified files,
+smoke run ID, image digests, and report path. Unavailable mandatory smoke is
+`verification-blocked`.

@@ -13,30 +13,46 @@ runner/result contract.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
-| D1 — root-seed API and scenario-seed contract | W1 | none | **incomplete** | specification only | implementation worker after user approval |
-| D3 — runner-base derivation Facade | W1 | none | **incomplete** | specification only | implementation worker after user approval |
+| D1 — root-seed API and scenario-seed contract | W1 | none | **incomplete** | approved specification | dispatch implementation worker |
+| D3 — runner-base derivation Facade | W1 | none | **incomplete** | approved specification | dispatch implementation worker |
 | D2 — Scenario Manager replication coordinates | W2 | D1 | **incomplete** | specification only | blocked on D1 |
-| D4 — reference runner and idempotent results | W3 | D2, D3 | **incomplete** | specification only | blocked on D2/D3 |
+| D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only | blocked on D2/D3 |
 | D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only | blocked on D4 |
 | D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
 
-## Pinned draft contracts awaiting approval
+## Pinned contracts
 
 1. Required immutable `spec.randomness.rootSeed`, range `0..MaxInt64`, no
-   generated mode.
-2. Existing `seed_policy` is the scenario seed; no new schema field; reuse is
-   allowed for explicit common-random-number coupling across scenarios.
+   generated mode; SM snapshots it once in `project.root_seed` and verifies the
+   same value on idempotent registration/intake.
+2. `seed_policy`/`seed_policy_id` are retired and renamed to required
+   `scenario_seed`/`scenario_seed_id` in the same EDS entry/recipe workflow. EDS
+   publishes the resolved seed explicitly and SM persists it in
+   `scenario_status.scenario_seed`; SM does not generate a missing scenario
+   seed. Reuse remains the explicit common-random-number mechanism.
 3. Global replication index is cumulative completed count before the wave plus
    Kubernetes completion index.
-4. Runtime variables are `CBSE_ROOT_SEED`, `CBSE_REPLICATION_OFFSET`, and
-   `CBSE_COMPLETION_INDEX`.
-5. Base-image derivation is `cbse-hmac-sha256-u63-v1` with the exact bytes and
-   golden vectors in FEATURE.md.
+4. SM injects `CBSE_ROOT_SEED`, `CBSE_SCENARIO_SEED`, and
+   `CBSE_REPLICATION_OFFSET` into the effective Job template; it injects
+   `CBSE_COMPLETION_INDEX` there as a Downward API field projection. The initial
+   offset is explicitly zero.
+5. Base-image derivation is approved as `cbse-sha256-u63-v1`: SHA-256 over the
+   exact 24-byte `uint64be(root) || uint64be(scenario) || uint64be(index)`
+   payload, with the first eight digest bytes masked to U63; literal golden
+   vectors are in FEATURE.md.
 6. Result identity is scenario table plus global replication index.
-7. Identical same-index retries are idempotent; conflicting retries fail closed.
-8. Legacy append-only result tables are rejected, not migrated by runner Pods.
-9. Final proof uses one immutable image set through manifest and Helm smoke and
-   compares normalized seed manifests across different experiment recreations.
+7. Runners append every execution attempt. The reference PPS groups by
+   replication index, keeps the lowest-`id` row as canonical, excludes equal
+   later payloads, and rejects/reports differing later scientific/provenance
+   payloads from the sample without modifying rows or replacing the first.
+8. Legacy result tables missing the required replication-index/provenance shape
+   are rejected, not migrated by runner Pods.
+9. PPS evaluates all available results across all completed waves, ordered by
+   global `replication_index`; it never evaluates only the latest Job's rows.
+10. This pre-release schema break has no migration/backfill path: old SM/Core
+    DB installations are destroyed and recreated.
+11. Final proof uses one immutable image set through manifest and Helm smoke and
+    compares normalized seed manifests across different experiment recreations.
 
 ## Planned orchestration DAG
 
@@ -47,8 +63,9 @@ W1: D3 ────────────────────┴─> W3: D
 ```
 
 D1 and D3 have disjoint targets and may dispatch together. Every implementation
-slice receives an independent `ai.forge/glm` review on its exact HEAD before
-feature-branch landing. Review fixes return to the same worktree and receive a
+slice receives an independent `mistral/mistral-large-4` review at Pi thinking
+level `high` on its exact HEAD before feature-branch landing. Review fixes
+return to the same worktree and receive a
 new review round. Three review rounds on one slice is the escalation limit.
 
 ## Branch and landing policy
@@ -68,7 +85,7 @@ new review round. Three review rounds on one slice is the escalation limit.
 | D1 | required | required | no | CRD/chart byte identity |
 | D2 | required | required | no | exact Job runtime variables |
 | D3 | required | required | no | base image digest + golden vectors |
-| D4 | required | required | no | provenance + idempotent result rows |
+| D4 | required | required | no | provenance + append-only attempts + PPS normalization |
 | D5 | required | required | required | same-image cross-run seed-manifest equality |
 | D6 | required | no | no | links/content/hygiene |
 
@@ -80,14 +97,16 @@ All cluster commands require explicit `KUBECONFIG` and
 
 1. Confirm branch `D4NS3U/experiment-replicatability` is clean and contains the
    approved devlog package.
-2. Confirm user approval of the nine pinned contracts above.
-3. Commit the manager-authored specification package if requested/appropriate;
-   do not dispatch workers against uncommitted ambiguous specs.
+2. Confirm the eleven pinned contracts above remain synchronized with the
+   approved feature specification.
+3. Confirm the approved manager-authored specification package is committed and
+   pushed; do not dispatch workers against uncommitted specs.
 4. Create one Orca Run for the feature.
 5. Create D1 and D3 Tasks with their complete slice text and start both W1 pi
    workers using explicit model argv `ai.forge/qwen3.8-27b-nvfp4`.
 6. Require first-checkpoint model attestation and orchestration commit trailers.
-7. Independently review each completed W1 branch with `ai.forge/glm`.
+7. Independently review each completed W1 branch with
+   `mistral/mistral-large-4` at Pi thinking level `high`.
 8. Land approved W1 work on the feature branch, update this ledger, then release
    settled terminals/worktrees before opening D2.
 

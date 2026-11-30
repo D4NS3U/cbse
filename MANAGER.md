@@ -42,22 +42,28 @@ The reviewer re-runs the task's acceptance recipes itself from a fresh shell —
 
 ## Worker model policy
 
-Model choice is lane-based. **Implementation workers** run on the **`qwen3.8-27b-nvfp4`** model served by the **`ai.forge`** provider (OpenAI-compatible endpoint, 512K context window, configured in the worker hosts' agent model configuration). **Review workers** run on **`glm`** from the same provider — independence requires a model that does not share the implementer's error distribution — so a reviewer's attestation must differ from the implementer it reviews. Never substitute another model unless the user explicitly names one for that dispatch.
+Model choice is lane-based. **Implementation workers** run on the **`qwen3.8-27b-nvfp4`** model served by the **`ai.forge`** provider (OpenAI-compatible endpoint, 512K context window, configured in the worker hosts' agent model configuration). **Review workers** run on **`mistral-large-4`** from the **`mistral`** provider with Pi thinking level **`high`** — independence requires a different provider/model family from the implementer, and the high reasoning level is part of the review-lane contract. Never substitute another model or thinking level unless the user explicitly names one for that dispatch.
 
 Enforcement differs by agent type. Orca's launch-time model selection exists only for some agents; for pi it is rejected outright (`invalid_argument: Agent pi does not support launch-time model selection`), so never pass `--model` on a pi launch.
 
-**Agents with launch-time selection (Claude, Codex, Cursor).** Pass `--model qwen3.8-27b-nvfp4` on every fresh `worker-start` for these agents and verify the receipt: `launch.requested` must equal `launch.effective`; never claim the model from the requested arguments alone. `--effort` (reasoning-effort preference) only when the model supports it; `--model` never combines with `--terminal` reuse. On these agents the review lane launches with the user's designated review model instead of `qwen3.8-27b-nvfp4`.
+**Agents with launch-time selection (Claude, Codex, Cursor).** Pass `--model qwen3.8-27b-nvfp4` on every fresh implementation `worker-start` for these agents and verify the receipt: `launch.requested` must equal `launch.effective`; never claim the model from the requested arguments alone. `--effort` (reasoning-effort preference) only when the model supports it; `--model` never combines with `--terminal` reuse. The standard review lane is Pi-based so the manager can enforce the exact `mistral/mistral-large-4` provider/model and `high` thinking level; do not substitute a launch-time-selection agent for review unless the user explicitly overrides the lane policy.
 
 **Pi-based workers (the standard agent for this repository).** Orca's launch-preference registry has no pi entry, so `--model` is structurally unavailable for pi Dispatches (`invalid_argument: Agent pi does not support launch-time model selection`) — never pass it. pi natively supports model selection, so the manager enforces the model with an explicit launch command and adopts the terminal as the worker:
 
 ```bash
+# Implementation lane
 orca terminal create --worktree current --title "<task name>" \
   --command "pi --model ai.forge/qwen3.8-27b-nvfp4" --json
+
+# Independent review lane
+orca terminal create --worktree current --title "<review task name>" \
+  --command "pi --model mistral/mistral-large-4 --thinking high" --json
+
 orca terminal wait --terminal <handle> --for tui-idle --timeout-ms 60000 --json
 orca orchestration worker-start --task <task_id> --terminal <handle> --worktree current --json
 ```
 
-The `pi --model <provider>/<model-id>` form names the model explicitly and outranks every settings default, so this path needs no project-trust decision. Implementers launch with `ai.forge/qwen3.8-27b-nvfp4`; review-lane workers launch with `ai.forge/glm`. Require the `tui-idle` wait to succeed before adoption, and pass the same worktree selector — the placement the [Delegation lanes](#delegation-lanes) prescribe — on create and adopt. Adoption via `worker-start --terminal <handle>` gives the Dispatch full supervised lifecycle ownership (`worker-stop`, `worker-read`, reuse, and release all apply). Prefer this path for every pi Dispatch whose model must be exact. Do not use `dispatch --inject` for model selection — it leaves the process unsupervised.
+The `pi --model <provider>/<model-id>` form names the model explicitly and outranks every settings default; `--thinking high` pins the reviewer's reasoning level. This path therefore needs no project-trust decision. Implementers launch with `ai.forge/qwen3.8-27b-nvfp4`; review-lane workers launch with `mistral/mistral-large-4 --thinking high`. Require the `tui-idle` wait to succeed before adoption, and pass the same worktree selector — the placement the [Delegation lanes](#delegation-lanes) prescribe — on create and adopt. Adoption via `worker-start --terminal <handle>` gives the Dispatch full supervised lifecycle ownership (`worker-stop`, `worker-read`, reuse, and release all apply). Prefer this path for every pi Dispatch whose model must be exact. Do not use `dispatch --inject` for model selection — it leaves the process unsupervised.
 
 **Plain pi launches without explicit argv** (e.g. `worker-start --agent pi` without a pre-made terminal, or a user-started pi) resolve the model from pi's own configuration instead:
 
@@ -72,14 +78,14 @@ Preconditions for any pi launch that relies on project settings — verify both,
 **Runtime attestation (replaces receipt verification for pi).** Every pi task spec must require the worker to run
 
 ```bash
-printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"
+printf '%s/%s thinking=%s\n' "$PI_PROVIDER" "$PI_MODEL" "${PI_REASONING_LEVEL:-unset}"
 ```
 
-at its first checkpoint and repeat the output in its `worker_done` executive summary. `PI_PROVIDER`/`PI_MODEL` are pi's actually selected model per shell command. Accept a settlement only when the reported line is the lane's mandated model — `ai.forge/qwen3.8-27b-nvfp4` for implementers, `ai.forge/glm` for reviewers — or a model the user explicitly named for that dispatch. A review verdict produced on the implementer's model violates lane separation: re-dispatch the reviewer. On mismatch: stop the Dispatch per [Kill](#kill), report to the user, and dispatch a replacement after the precondition is fixed. Never accept prose-only model claims.
+at its first checkpoint and repeat the output in its `worker_done` executive summary. `PI_PROVIDER`, `PI_MODEL`, and `PI_REASONING_LEVEL` are Pi's actually selected runtime values. Accept an implementation settlement only when the provider/model is `ai.forge/qwen3.8-27b-nvfp4` (its reported thinking level is recorded but not otherwise constrained). Accept a review settlement only when the complete attestation is `mistral/mistral-large-4 thinking=high`, unless the user explicitly named another model or level for that dispatch. A review verdict produced on the implementer's provider/model, on the wrong Mistral model, or below `high` violates lane separation: re-dispatch the reviewer. On mismatch: stop the Dispatch per [Kill](#kill), report to the user, and dispatch a replacement after the precondition is fixed. Never accept prose-only model claims.
 
-**Terminal reuse.** Reuse a settled terminal for a follow-up Dispatch only when it demonstrably runs on the mandated model — for pi, by its recorded attestation; for launch-time-selection agents, by `launch.effective`. Otherwise release it and start a fresh worker.
+**Terminal reuse.** Reuse a settled terminal for a follow-up Dispatch only when it demonstrably runs on the mandated lane configuration — for Pi, by its recorded provider/model/thinking attestation (review reuse requires `mistral/mistral-large-4 thinking=high`); for launch-time-selection implementation agents, by `launch.effective`. Otherwise release it and start a fresh worker.
 
-**Credentials.** The `ai.forge` credentials live in the agents' model configuration (for pi: `~/.pi/agent/models.json` and the credential store; the manager never copies them). Never embed, echo, or log API keys, and never paste key material into specs, prompts, or reports.
+**Credentials.** The `ai.forge` implementation credentials and `mistral` review credentials live in Pi's model/auth configuration and credential store; the manager never copies them. Never embed, echo, or log API keys, and never paste key material into specs, prompts, or reports.
 
 ## Spawn
 

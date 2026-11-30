@@ -46,7 +46,7 @@ credentials.
 Implement exactly:
 
 ```python
-DERIVATION_ID = "cbse-hmac-sha256-u63-v1"
+DERIVATION_ID = "cbse-sha256-u63-v1"
 
 @dataclass(frozen=True)
 class StreamDescriptor:
@@ -57,7 +57,7 @@ class StreamDescriptor:
     seed_derivation: str
 
 
-def derive_stream(scenario_seed, environ=None) -> StreamDescriptor:
+def derive_stream(environ=None) -> StreamDescriptor:
     ...
 ```
 
@@ -70,6 +70,7 @@ argument, RNG constructor, or mutable global state.
 `derive_stream` reads exactly:
 
 - `CBSE_ROOT_SEED`;
+- `CBSE_SCENARIO_SEED`;
 - `CBSE_REPLICATION_OFFSET`;
 - `CBSE_COMPLETION_INDEX`.
 
@@ -79,9 +80,8 @@ digit followed by digits) and within `0..9223372036854775807`. Reject missing,
 empty, sign-prefixed, whitespace-padded, fractional, hexadecimal, leading-zero,
 boolean, and out-of-range values.
 
-The explicit `scenario_seed` argument must be a Python `int` but not `bool`, in
-the same signed-63-bit range. Calculate offset + completion with explicit
-MaxInt64 overflow rejection.
+All four values use the same signed-63-bit domain. Calculate offset + completion
+with explicit MaxInt64 overflow rejection.
 
 Errors name the field and condition but never dump the entire environment.
 There is no fallback.
@@ -89,11 +89,13 @@ There is no fallback.
 ### D3.4 Exact derivation
 
 Implement FEATURE.md §7.5 byte-for-byte using only Python standard-library
-`hmac`, `hashlib`, and integer byte conversion/`struct`. The effective seed is
-always `0..MaxInt64`.
+`hashlib` and integer byte conversion/`struct`. Encode the three unsigned
+64-bit big-endian integers into one exact 24-byte payload, hash it with SHA-256,
+and mask the first eight digest bytes to signed-63-bit range. The effective seed
+is always `0..MaxInt64`.
 
 Unit tests include all six normative golden vectors and independent assertions
-for key/message byte layout. Do not generate expected values using the
+for exact payload byte layout. Do not generate expected values using the
 production function in the same assertion; expected digest/effective values are
 literal fixtures from FEATURE.md.
 
@@ -127,11 +129,12 @@ slice, that is a normative-spec question, not a D3 extension.
 
 ## Observable acceptance
 
-1. Runtime attestation is `ai.forge/qwen3.8-27b-nvfp4`.
+1. The MANAGER.md runtime attestation command reports provider/model
+   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff is limited to Target paths.
 3. Direct runner-base unit suite passes all six literal golden vectors.
-4. Negative matrix covers every malformed category, missing fields, scenario
-   type/range, and addition overflow.
+4. Negative matrix covers every malformed category, all four missing fields,
+   each field's range, and addition overflow.
 5. Repeated and parallel calls with separate mappings are deterministic and do
    not share mutable state.
 6. `rg` confirms no hostname/time/random/UUID derivation input and no
