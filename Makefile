@@ -18,7 +18,7 @@ CBSE_REGISTRY ?=
 TEST_IMAGE_VERSION ?= $(shell date -u +%-y.%-m.%-d)
 CBSE_IMAGE_COMPONENTS ?= exop,sm,eds-mock,eds,translator,runner-base,scenario-detail-database,pps
 
-.PHONY: help test-fast test-smoke test-helm-smoke test-e2e-retained publish-test-images test-diagnose test-clean test-tools helm-tools helm-lint helm-render test-helm-chart test-helm-lifecycle helm-image-values verify-generated
+.PHONY: help test-fast test-runner-base test-smoke test-helm-smoke test-e2e-retained publish-test-images test-diagnose test-clean test-tools helm-tools helm-lint helm-render test-helm-chart test-helm-lifecycle helm-image-values verify-generated
 
 help:
 	@echo "CBSE test commands:"
@@ -37,6 +37,7 @@ help:
 
 test-fast: verify-generated
 	$(TEST_DIR)/harness/test-harness.sh
+	$(MAKE) test-runner-base
 	$(MAKE) test-helm-chart
 	@unformatted="$$(gofmt -l $$(find experiment-operator scenario-manager component-templates/translator component-templates/post-processing-service component-templates/experimental-design-service $(TEST_DIR)/e2e -name '*.go' -type f))"; \
 	if [[ -n "$${unformatted}" ]]; then echo "Unformatted Go files:"; echo "$${unformatted}"; exit 1; fi
@@ -57,6 +58,12 @@ test-fast: verify-generated
 	cd experiment-operator && \
 	KUBEBUILDER_ASSETS="$$(./bin/setup-envtest use $$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}') --bin-dir "$(ROOT)/experiment-operator/bin" -p path)" \
 	go test ./...
+
+# Direct stdlib unit tests for the runner-base derivation facade
+# (component-templates/translator/runner-base/cbse_random.py). Runs with the
+# repository Python; needs no SimPy, Psycopg, Docker, network, or cluster.
+test-runner-base:
+	cd component-templates/translator/runner-base && python3 -m unittest -v test_cbse_random
 
 verify-generated:
 	$(MAKE) -C experiment-operator controller-gen
