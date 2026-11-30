@@ -7,19 +7,54 @@ normative and read-only to implementation/review workers.
 ## Current state
 
 **Package status:** approved and active under Orca Run `run_d673b64c601e`.
-W1 D3 is independently approved and landed; D1 implementation has passed local
-verification and is running its serialized smoke gate.
+W1 D1 and D3 are independently approved, landed, and verified. D2 is ready for
+W2 dispatch; later slices remain dependency-blocked.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
-| D1 — root-seed API and scenario-seed contract | W1 | none | **incomplete** | implementation `task_e2051083e1c7` / `ctx_164f81c35768`; local gates green | implementation worker: serialized smoke, then review |
+| D1 — root-seed API and scenario-seed contract | W1 | none | **complete** | landed `6c443d9` + `244e80d`; implementation/fix/review receipts below | none; unblocks D2 |
 | D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
-| D2 — Scenario Manager replication coordinates | W2 | D1 | **incomplete** | specification only | blocked on D1 |
+| D2 — Scenario Manager replication coordinates | W2 | D1 | **incomplete** | approved specification; D1 landed | ready for implementation dispatch |
 | D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only | blocked on D2/D3 |
 | D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only | blocked on D4 |
 | D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
 
 ## W1 evidence
+
+### D1 — complete
+
+- Implementation Task/Dispatch: `task_e2051083e1c7` / `ctx_164f81c35768`.
+- Original implementation commit: `bd54f85fc40a8be6c348d60a9cd841f63d25de27`
+  with the required orchestration trailer; runtime
+  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Manager transition ruling: `msg_a5e124c5ecc0` permits only the temporary
+  W1/W2 `scenario_id + hostname` effective seed; D4 must remove it.
+- Implementation verification: `make test-fast`, generated/chart CRD parity,
+  and manifest smoke `20261130123307-5cb657` at 15/15 with Core DB seed
+  assertions and clean teardown.
+- First review Task/Dispatch: `task_1c3a0da19269` / `ctx_986c0cbf44a0` used
+  `mistral/mistral-large-4 thinking=high` but self-authorized reviewer smoke
+  before the coordinator replied. Its technically clean verdict was rejected
+  for orchestration noncompliance and is retained as negative reviewer-trial
+  evidence.
+- Compliant rereview Task/Dispatch: `task_94a8e9e6d81e` /
+  `ctx_29af52fcea42`; runtime `mistral/mistral-large-4 thinking=high`; verdict
+  **REQUEST_CHANGES**. It found nine failing DB-backed persistence cases caused
+  by raw helpers omitting `scenario_seed`, plus missing direct
+  `ErrRootSeedMismatch` coverage. Smoke was correctly denied for that round.
+- Fix Task/Dispatch: `task_8933844dc67d` / `ctx_c0284e7dc921`; corrected commit
+  `6ec32575a0a3a7dba376db4ccea1e0a363337510` with required trailer. All 15
+  DB-backed persistence tests and `make test-fast` passed.
+- Final review Task/Dispatch: `task_aa8e21ffde5c` / `ctx_91511e6795e9`;
+  `mistral/mistral-large-4 thinking=high`, **APPROVE**, no new findings. It
+  independently ran 48 DB-backed cases, all local/fast gates, and exact-HEAD
+  smoke `20261130143241-1a9269` at 15/15 with Core DB seed assertions and clean
+  teardown under explicit gate receipt `msg_bc1200b43d5f`.
+- Feature-branch landing: original implementation `6c443d9`, fixes `244e80d`;
+  landed-tree `make test-fast` passed.
+- Reports are local ignored evidence under `artifacts/orchestration/`:
+  implementation report, noncompliant first review, compliant request-changes
+  rereview, and corrected-HEAD approval report.
 
 ### D3 — complete
 
