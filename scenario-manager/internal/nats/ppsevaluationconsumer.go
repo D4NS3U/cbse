@@ -105,7 +105,7 @@ func (c *PPSEvaluationConsumer) handlePPSEvaluation(ctx context.Context, subject
 
 	// Lifecycle gate: terminal -> ACK-and-discard; unavailable -> NAK; admitted
 	// -> delegate to the verdict workflow.
-	decision, err := c.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
+	decision, _, err := c.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
 	if err != nil {
 		return decisionNAK, fmt.Errorf("fetch experiment for gate: %w", err)
 	}

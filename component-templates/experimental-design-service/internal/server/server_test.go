@@ -38,7 +38,16 @@ type viewRow struct {
 	ArrivalRate    int
 	ServiceRate    int
 	RunDuration    int
-	SeedPolicy     int
+	ScenarioSeed   int64
+}
+
+// serverRecipeFKs is the fake's in-memory recipe locator row; the
+// scenario_seed FK is int64 (the entry table's id column is BIGINT).
+type serverRecipeFKs struct {
+	ArrivalRateID  int
+	ServiceRateID  int
+	RunDurationID  int
+	ScenarioSeedID int64
 }
 
 // fakeStore is the in-memory Store the server tests drive: it models the
@@ -49,22 +58,22 @@ type fakeStore struct {
 	mu         sync.Mutex
 	nextEntry  map[string]int
 	nextRecipe int
-	entries    map[string]map[int]int
-	recipes    map[int][4]int
+	entries    map[string]map[int]int64
+	recipes    map[int]serverRecipeFKs
 	view       map[int]viewRow
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		nextEntry: map[string]int{
-			recipestore.ParamArrivalRate: 5,
-			recipestore.ParamServiceRate: 5,
-			recipestore.ParamRunDuration: 5,
-			recipestore.ParamSeedPolicy:  5,
+			recipestore.ParamArrivalRate:  5,
+			recipestore.ParamServiceRate:  5,
+			recipestore.ParamRunDuration:  5,
+			recipestore.ParamScenarioSeed: 5,
 		},
 		nextRecipe: 5,
-		entries:    map[string]map[int]int{},
-		recipes:    map[int][4]int{},
+		entries:    map[string]map[int]int64{},
+		recipes:    map[int]serverRecipeFKs{},
 		view:       map[int]viewRow{},
 	}
 }
@@ -93,7 +102,7 @@ func (f *fakeStore) Save(_ context.Context, entries []recipestore.Entry, recipes
 		}
 		m := f.entries[e.Parameter]
 		if m == nil {
-			m = map[int]int{}
+			m = map[int]int64{}
 			f.entries[e.Parameter] = m
 		}
 		m[e.ID] = e.Value
@@ -105,17 +114,17 @@ func (f *fakeStore) Save(_ context.Context, entries []recipestore.Entry, recipes
 		if r.ParametersetID < 5 {
 			return 0, 0, fmt.Errorf("%w: id %d", recipestore.ErrReservedID, r.ParametersetID)
 		}
-		f.recipes[r.ParametersetID] = [4]int{r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.SeedPolicyID}
+		f.recipes[r.ParametersetID] = serverRecipeFKs{r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID}
 		if f.nextRecipe <= r.ParametersetID {
 			f.nextRecipe = r.ParametersetID + 1
 		}
 		// The view projection tracks the saved entries (live locators).
 		f.view[r.ParametersetID] = viewRow{
 			ParametersetID: r.ParametersetID,
-			ArrivalRate:    f.entries[recipestore.ParamArrivalRate][r.ArrivalRateID],
-			ServiceRate:    f.entries[recipestore.ParamServiceRate][r.ServiceRateID],
-			RunDuration:    f.entries[recipestore.ParamRunDuration][r.RunDurationID],
-			SeedPolicy:     f.entries[recipestore.ParamSeedPolicy][r.SeedPolicyID],
+			ArrivalRate:    int(f.entries[recipestore.ParamArrivalRate][r.ArrivalRateID]),
+			ServiceRate:    int(f.entries[recipestore.ParamServiceRate][r.ServiceRateID]),
+			RunDuration:    int(f.entries[recipestore.ParamRunDuration][r.RunDurationID]),
+			ScenarioSeed:   f.entries[recipestore.ParamScenarioSeed][int(r.ScenarioSeedID)],
 		}
 	}
 	return len(entries), len(recipes), nil
@@ -131,7 +140,7 @@ func (f *fakeStore) ViewRows(context.Context) ([]recipestore.ViewRow, error) {
 			ArrivalRate:    v.ArrivalRate,
 			ServiceRate:    v.ServiceRate,
 			RunDuration:    v.RunDuration,
-			SeedPolicy:     v.SeedPolicy,
+			ScenarioSeed:   v.ScenarioSeed,
 		})
 	}
 	return out, nil
@@ -252,14 +261,14 @@ func mustDecode(t *testing.T, w *httptest.ResponseRecorder, v any) {
 func designA(t *testing.T, app *App) {
 	t.Helper()
 	for param, value := range map[string]int{
-		"arrival_rate": 2, "service_rate": 4, "run_duration": 100, "seed_policy": 1001,
+		"arrival_rate": 2, "service_rate": 4, "run_duration": 100, "scenario_seed": 1001,
 	} {
 		w := do(t, app, http.MethodPost, "/api/entries", fmt.Sprintf(`{"parameter":%q,"value":%d}`, param, value))
 		if w.Code != http.StatusOK {
 			t.Fatalf("add entry %s: %d %s", param, w.Code, w.Body.String())
 		}
 	}
-	w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"seed_policy_id":5}`)
+	w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("add recipe: %d %s", w.Code, w.Body.String())
 	}
@@ -327,8 +336,8 @@ func TestEntryCreate(t *testing.T) {
 	if w := do(t, app, http.MethodPost, "/api/entries", `{"parameter":"arrival_rate","value":0}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("zero value = %d", w.Code)
 	}
-	if w := do(t, app, http.MethodPost, "/api/entries", `{"parameter":"seed_policy","value":-1}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("negative seed_policy = %d", w.Code)
+	if w := do(t, app, http.MethodPost, "/api/entries", `{"parameter":"scenario_seed","value":-1}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("negative scenario_seed = %d", w.Code)
 	}
 }
 
@@ -336,16 +345,16 @@ func TestEntryCreate(t *testing.T) {
 // entries assigned in this process.
 func TestRecipeCreate(t *testing.T) {
 	app, _ := newApp(t, newFakeStore(), readyReply)
-	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"seed_policy_id":5}`); w.Code != http.StatusBadRequest {
+	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("recipe before any entry = %d (want 400)", w.Code)
 	}
 	designA(t, app)
 	// designA already added a recipe; a second one is fresh.
-	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"seed_policy_id":5}`); w.Code != http.StatusOK {
+	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`); w.Code != http.StatusOK {
 		t.Fatalf("second recipe = %d %s", w.Code, w.Body.String())
 	}
 	// A FK that references no entry in this process is refused.
-	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":99,"service_rate_id":5,"run_duration_id":5,"seed_policy_id":5}`); w.Code != http.StatusBadRequest {
+	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":99,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("unassigned FK = %d (want 400)", w.Code)
 	}
 }
@@ -377,8 +386,8 @@ func TestPendingIDsAdvance(t *testing.T) {
 	}
 
 	// The recipe's other FKs need their entries (one each: service_rate,
-	// run_duration, seed_policy — each takes its first id, 5).
-	for _, p := range []string{"service_rate", "run_duration", "seed_policy"} {
+	// run_duration, scenario_seed — each takes its first id, 5).
+	for _, p := range []string{"service_rate", "run_duration", "scenario_seed"} {
 		w := do(t, app, http.MethodPost, "/api/entries", fmt.Sprintf(`{"parameter":%q,"value":8}`, p))
 		if w.Code != http.StatusOK {
 			t.Fatalf("entry %s = %d %s", p, w.Code, w.Body.String())
@@ -387,7 +396,7 @@ func TestPendingIDsAdvance(t *testing.T) {
 
 	// Two pending recipes before any Save: 5, 6.
 	for want := 5; want <= 6; want++ {
-		w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"seed_policy_id":5}`)
+		w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`)
 		if w.Code != http.StatusOK {
 			t.Fatalf("pending recipe %d = %d %s", want, w.Code, w.Body.String())
 		}
@@ -562,6 +571,11 @@ func TestStartSuccess(t *testing.T) {
 	if batch.Final || len(batch.Scenarios) != 1 || batch.Scenarios[0].RecipeInfo.ParametersetID != 5 {
 		t.Fatalf("published batch = %+v", batch)
 	}
+	// The published record carries the scenario seed resolved from the
+	// saved view (designA saved scenario_seed 1001 for parameterset 5).
+	if batch.Scenarios[0].ScenarioSeed != 1001 {
+		t.Fatalf("published scenario_seed = %d, want the saved-view value 1001", batch.Scenarios[0].ScenarioSeed)
+	}
 	// The flow state: started, the scenario published, the handshake ready.
 	st := getState(t, app)
 	if !st.Flow.Started || !st.Flow.Saved {
@@ -601,6 +615,50 @@ func TestStartOnlyPublishesUnpublished(t *testing.T) {
 	}
 	if len(batch.Scenarios) != 1 || batch.Scenarios[0].Priority != 2 {
 		t.Fatalf("second batch must contain exactly the new scenario: %+v", batch.Scenarios)
+	}
+}
+
+// TestStartScenarioSeedResolvesFromSavedView covers the saved-view
+// resolution property: a recipe change after a previously published
+// scenario only affects subsequent scenario records, and each accepted
+// record keeps its own snapshot. designA publishes scenario 5 with seed
+// 1001; a fresh recipe 6 (new scenario_seed entry 7777) then publishes
+// scenario 6 with 7777 — the first record keeps 1001.
+func TestStartScenarioSeedResolvesFromSavedView(t *testing.T) {
+	app, nc := newApp(t, newFakeStore(), readyReply)
+	designA(t, app)
+	do(t, app, http.MethodPost, "/api/save", "")
+	if w := do(t, app, http.MethodPost, "/api/start", ""); w.Code != http.StatusOK {
+		t.Fatalf("first start = %d %s", w.Code, w.Body.String())
+	}
+	_, firstData := nc.lastPublish()
+	first, err := wire.DecodeScenarioBatch([]byte(firstData))
+	if err != nil {
+		t.Fatalf("first batch payload: %v", err)
+	}
+	if len(first.Scenarios) != 1 || first.Scenarios[0].ScenarioSeed != 1001 {
+		t.Fatalf("first record must carry seed 1001: %+v", first.Scenarios)
+	}
+
+	// A changed recipe: a fresh scenario_seed entry (7777) and recipe 6.
+	do(t, app, http.MethodPost, "/api/entries", `{"parameter":"scenario_seed","value":7777}`)
+	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":6}`); w.Code != http.StatusOK {
+		t.Fatalf("recipe 6 = %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, app, http.MethodPost, "/api/scenarios", `{"priority":3,"number_of_reps":40,"confidence_metric":0.7,"parameterset_id":6}`); w.Code != http.StatusOK {
+		t.Fatalf("scenario 6 = %d %s", w.Code, w.Body.String())
+	}
+	do(t, app, http.MethodPost, "/api/save", "")
+	if w := do(t, app, http.MethodPost, "/api/start", ""); w.Code != http.StatusOK {
+		t.Fatalf("second start = %d %s", w.Code, w.Body.String())
+	}
+	_, secondData := nc.lastPublish()
+	second, err := wire.DecodeScenarioBatch([]byte(secondData))
+	if err != nil {
+		t.Fatalf("second batch payload: %v", err)
+	}
+	if len(second.Scenarios) != 1 || second.Scenarios[0].ScenarioSeed != 7777 {
+		t.Fatalf("second record must carry the changed recipe's seed 7777: %+v", second.Scenarios)
 	}
 }
 

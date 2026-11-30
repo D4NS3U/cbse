@@ -12,26 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure local-PRNG seed derivation for the reference runner.
+"""Transitional local-PRNG seed derivation for the reference runner.
 
-The runner derives a local PRNG seed from the baked seed policy and the runtime
-hostname so the same hostname produces a stable seed and different hostnames
-produce different seeds. The seed is a non-negative 63-bit integer suitable for
-``random.Random``. This module has no third-party dependencies so it can be
-unit-tested without simpy or psycopg.
+TRANSITIONAL W1/W2 COMPATIBILITY (orchestration decision msg_a5e124c5ecc0,
+2026-11-30): the canonical scenario seed is published by the EDS on the wire,
+persisted by the Scenario Manager, and delivered to the runner Job in a later
+slice; the final derivation is the base-image ``cbse_random`` facade
+(cbse-sha256-u63-v1 over root seed, scenario seed, and global replication
+index). Until that path exists, the reference runner derives a local PRNG seed
+from the baked ``scenario_id`` and the runtime hostname so the same hostname
+produces a stable seed and different hostnames produce different seeds. This
+is a narrowly scoped W1/W2 compatibility measure, not scientific provenance
+and not a new seed contract: it carries no root or scenario seed and must be
+replaced by the base-image derivation. The seed is a non-negative 63-bit
+integer suitable for ``random.Random``. This module has no third-party
+dependencies so it can be unit-tested without simpy or psycopg.
 """
 
 import hashlib
 
 
-def derive_seed(seed_policy, hostname):
-    """Return a stable 63-bit seed derived from seed_policy and hostname.
+def derive_seed(scenario_id, hostname):
+    """Return a stable 63-bit seed derived from scenario_id and hostname.
 
-    Raises ``SystemExit`` on an empty hostname. The seed is the first eight
-    bytes of sha256("<seed_policy>:<hostname>") interpreted big-endian and
-    masked to 63 bits.
+    Raises ``SystemExit`` when the baked scenario_id is absent or not a
+    positive integer, or when the hostname is empty. The seed is the first
+    eight bytes of sha256("<scenario_id>:<hostname>") interpreted big-endian
+    and masked to 63 bits.
     """
+    if not isinstance(scenario_id, int) or isinstance(scenario_id, bool) or scenario_id <= 0:
+        raise SystemExit("baked scenario_id must be a positive integer (transitional derivation)")
     if not hostname:
         raise SystemExit("runtime hostname must not be empty")
-    digest = hashlib.sha256("{}:{}".format(seed_policy, hostname).encode("utf-8")).digest()
+    digest = hashlib.sha256("{}:{}".format(scenario_id, hostname).encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF

@@ -9,7 +9,7 @@ running system:
 - a **small web UI** (served on the CR's port, fronted by the CR's Service)
   where the user designs the experiment: **parameter entries** (values of the
   simulation's four varyable parameters — `arrival_rate`, `service_rate`,
-  `run_duration`, `seed_policy`) and the **scenarios** (each with
+  `run_duration`, `scenario_seed`) and the **scenarios** (each with
   `priority`, `number_of_reps`, `confidence_metric`, and a **recipe** — the
   explicit composition locating one entry row per parameter);
 - an explicit **"Save Experiment"** action — the entries and the recipes
@@ -143,7 +143,7 @@ retries, PubAck loss) as a 502.
 | `GET /` | the embedded UI: the state panel + the four action areas (Design / Save Experiment / Start Experiment / Finish Experiment); after a successful Finish the Start and Finish controls are disabled client-side (the server also enforces it) |
 | `GET /api/state` | `{design:{entries,recipes,scenarios},flow:{saved,started,finalized,last_handshake,last_publish},db_rows}` — the design, the derived flow state, and the full `simulation_parameters` view projection (all rows, baseline included) |
 | `POST /api/entries` | `{parameter, value}` → `{id}` — an in-memory assignment per the id rules (the value-domain check applies) |
-| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id}` (all must reference entries assigned in this process) → `{parameterset_id}` |
+| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id}` (all must reference entries assigned in this process) → `{parameterset_id}` |
 | `POST /api/scenarios` | `{priority > 0, number_of_reps 1..100000, confidence_metric finite > 0, parameterset_id}` (the recipe must be in this process) → appends an unpublished scenario |
 | `DELETE /api/scenarios/<index>` | removes an **unpublished** scenario; a published one is refused (it already exists in the SM) |
 | `POST /api/save` | the single-transaction save (entries + recipes) → `{saved_entries, saved_recipes}` |
@@ -155,7 +155,7 @@ retries, PubAck loss) as a 502.
 The Detail DB is the EDS's only store; the write surface is exactly the
 entry tables and `recipes`. At startup the EDS **self-provisions** the
 canonical six objects (ruled R3): the four per-parameter entry tables
-(`arrival_rate`, `service_rate`, `run_duration`, `seed_policy`), the
+(`arrival_rate`, `service_rate`, `run_duration`, `scenario_seed`), the
 `recipes` locator table, and the `simulation_parameters` **view** over the
 join — `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` (the only
 valid idempotent view form in PostgreSQL — `CREATE VIEW IF NOT EXISTS`
@@ -176,9 +176,14 @@ user-pre-created host schema). No baseline INSERTs on the dynamic branch.
   assigned).
 - **Value domains** (mirroring the DDL CHECKs, refused at the API):
   `arrival_rate`/`service_rate`/`run_duration` positive integers;
-  `seed_policy` integer ≥ 0.
-- The `simulation_parameters` view keeps the Translator's landed lookup
-  working unchanged (view-transparent).
+  `scenario_seed` a required integer in `0..9223372036854775807` (stored as
+  PostgreSQL `BIGINT`; the EDS never invents a missing value).
+- **Saved-view resolution**: Start resolves each scenario's recipe from the
+  *saved* `simulation_parameters` view and publishes the resolved integer
+  `scenario_seed` explicitly in the scenario record; a changed recipe after an
+  earlier published scenario affects only later scenario records. The view is
+  what the Scenario Manager's seed and the published seed are sourced from, so
+  the EDS never publishes an unsaved UI-only value.
 
 The in-memory design state is the process's design: a restart starts with
 an empty design (the ruled in-memory state); the saved rows remain in the

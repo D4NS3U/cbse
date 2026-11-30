@@ -81,15 +81,19 @@ func TestAvailabilityReplyGolden(t *testing.T) {
 // TestScenarioBatchGoldenNonFinal is the golden-JSON wire test for the
 // non-final scenario batch: the canonical payload decodes field-for-field,
 // re-marshals byte-for-byte, and marshals WITHOUT the final field
-// (the omitempty behavior of the contract).
+// (the omitempty behavior of the contract). The per-scenario scenario_seed
+// is the required resolved seed published alongside the recipe locator.
 func TestScenarioBatchGoldenNonFinal(t *testing.T) {
-	const golden = `{"batch_id":"eds-exp-1","project":"exp","scenarios":[{"priority":1,"number_of_reps":20,"recipe_info":{"parameterset_id":5},"confidence_metric":0.91},{"priority":2,"number_of_reps":30,"recipe_info":{"parameterset_id":6},"confidence_metric":0.5}]}`
+	const golden = `{"batch_id":"eds-exp-1","project":"exp","scenarios":[{"priority":1,"number_of_reps":20,"recipe_info":{"parameterset_id":5},"scenario_seed":7001,"confidence_metric":0.91},{"priority":2,"number_of_reps":30,"recipe_info":{"parameterset_id":6},"scenario_seed":7002,"confidence_metric":0.5}]}`
 	batch, err := DecodeScenarioBatch([]byte(golden))
 	if err != nil {
 		t.Fatalf("decode golden: %v", err)
 	}
 	if batch.BatchID != "eds-exp-1" || batch.Project != "exp" || len(batch.Scenarios) != 2 || batch.Final {
 		t.Fatalf("fields = %+v", batch)
+	}
+	if batch.Scenarios[0].ScenarioSeed != 7001 || batch.Scenarios[1].ScenarioSeed != 7002 {
+		t.Fatalf("scenario seeds = %d, %d; want 7001, 7002", batch.Scenarios[0].ScenarioSeed, batch.Scenarios[1].ScenarioSeed)
 	}
 	if err := ValidateBatch(batch, testIdentity); err != nil {
 		t.Fatalf("golden batch fails validation: %v", err)
@@ -223,7 +227,7 @@ func TestReplyErrorHardError(t *testing.T) {
 // descriptive error.
 func TestBatchIdentityMismatchPoison(t *testing.T) {
 	batch := ScenarioBatch{BatchID: "b1", Project: "other-project", Scenarios: []ScenarioRecord{{
-		Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9,
+		Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9,
 	}}}
 	err := ValidateBatch(&batch, testIdentity)
 	if err == nil {
@@ -235,29 +239,66 @@ func TestBatchIdentityMismatchPoison(t *testing.T) {
 }
 
 // TestScenarioRecordValidation covers the per-scenario domain contract:
-// priority, reps range, parameterset_id, and the finite-positive metric.
+// priority, reps range, parameterset_id, the scenario-seed range
+// (0..9223372036854775807; zero and MaxInt64 are valid), and the
+// finite-positive metric.
 func TestScenarioRecordValidation(t *testing.T) {
-	valid := ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9}
+	valid := ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid record fails: %v", err)
+	}
+	// The range endpoints are admitted: zero and MaxInt64 are valid seeds.
+	for _, seed := range []int64{0, math.MaxInt64} {
+		rec := valid
+		rec.ScenarioSeed = seed
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("scenario seed %d must be valid: %v", seed, err)
+		}
 	}
 	cases := []struct {
 		name   string
 		record ScenarioRecord
 	}{
-		{"zero priority", ScenarioRecord{Priority: 0, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9}},
-		{"negative priority", ScenarioRecord{Priority: -1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9}},
-		{"reps below min", ScenarioRecord{Priority: 1, NumberOfReps: 0, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9}},
-		{"reps above max", ScenarioRecord{Priority: 1, NumberOfReps: MaxReps + 1, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.9}},
-		{"zero parameterset", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 0}, ConfidenceMetric: 0.9}},
-		{"zero metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0}},
-		{"nan metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: math.NaN()}},
-		{"inf metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ConfidenceMetric: math.Inf(1)}},
+		{"zero priority", ScenarioRecord{Priority: 0, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}},
+		{"negative priority", ScenarioRecord{Priority: -1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}},
+		{"reps below min", ScenarioRecord{Priority: 1, NumberOfReps: 0, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}},
+		{"reps above max", ScenarioRecord{Priority: 1, NumberOfReps: MaxReps + 1, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}},
+		{"zero parameterset", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 0}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}},
+		{"negative scenario seed", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: -1, ConfidenceMetric: 0.9}},
+		{"zero metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0}},
+		{"nan metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: math.NaN()}},
+		{"inf metric", ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: math.Inf(1)}},
 	}
 	for _, tc := range cases {
 		if err := tc.record.Validate(); err == nil {
 			t.Fatalf("%s: must fail", tc.name)
 		}
+	}
+}
+
+// TestScenarioSeedWireForms pins the required-field wire behavior: the
+// integer seed marshals as a JSON number, and a string-form seed is a decode
+// failure (the SM treats the same forms as permanent batch validation
+// failures).
+func TestScenarioSeedWireForms(t *testing.T) {
+	record := ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 7001, ConfidenceMetric: 0.5}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const golden = `{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5},"scenario_seed":7001,"confidence_metric":0.5}`
+	if string(data) != golden {
+		t.Fatalf("marshal = %s; want %s", data, golden)
+	}
+
+	// A string-form seed is not an integer: decoding fails.
+	var rec ScenarioRecord
+	if err := json.Unmarshal([]byte(`{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5},"scenario_seed":"7001","confidence_metric":0.5}`), &rec); err == nil {
+		t.Fatal("string scenario_seed must fail to decode")
+	}
+	// An out-of-range (non-64-bit) seed is not an int64: decoding fails.
+	if err := json.Unmarshal([]byte(`{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5},"scenario_seed":9223372036854775808,"confidence_metric":0.5}`), &rec); err == nil {
+		t.Fatal("out-of-range scenario_seed must fail to decode")
 	}
 }
 

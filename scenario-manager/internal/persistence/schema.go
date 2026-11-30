@@ -28,11 +28,15 @@ import (
 // ALTER TABLE repair: an incompatible table returns ErrSchemaIncompatible so
 // startup fails before the informer, NATS consumers, or selector starts.
 //
-// The project table has exactly three columns (id, project_namespace,
-// project_name) with a UNIQUE (project_namespace, project_name) constraint and
-// no mutable status, component-count, or experiment-UID columns. The
+// The project table has exactly four columns (id, project_namespace,
+// project_name, root_seed) with a UNIQUE (project_namespace, project_name)
+// constraint and no mutable status, component-count, or experiment-UID
+// columns; root_seed is the experiment's immutable scientific identity
+// (BIGINT NOT NULL, range 0..9223372036854775807). The
 // scenario_status table requires the translation_publish_started_at TIMESTAMPTZ
-// NULL column alongside the core scenario columns and a single-column FK
+// NULL column alongside the core scenario columns, the scenario_seed column
+// (BIGINT NOT NULL, the per-scenario seed the EDS published and the Scenario
+// Manager persisted; one value per scenario), and a single-column FK
 // project_id -> project.id ON DELETE CASCADE. The round bookkeeping columns
 // (runner_round, round_reps, round_computed_reps) and the evaluation
 // publication guards (evaluation_attempts, evaluation_publish_started_at,
@@ -61,6 +65,7 @@ func EnsureSchema(ctx context.Context, db DB) error {
 		id SERIAL PRIMARY KEY,
 		project_namespace TEXT NOT NULL,
 		project_name TEXT NOT NULL,
+		root_seed BIGINT NOT NULL CHECK (root_seed >= 0),
 		CONSTRAINT %s_namespace_name_key UNIQUE (project_namespace, project_name)
 	)`, projectTable, projectTable)
 	if _, err := db.ExecContext(ctx, createProject); err != nil {
@@ -108,6 +113,7 @@ func EnsureSchema(ctx context.Context, db DB) error {
 			confidence_metric DOUBLE PRECISION,
 			runner_round INTEGER NOT NULL DEFAULT 1,
 			round_reps INTEGER NOT NULL,
+			scenario_seed BIGINT NOT NULL CHECK (scenario_seed >= 0),
 			round_computed_reps INTEGER NOT NULL DEFAULT 0,
 			evaluation_attempts INTEGER NOT NULL DEFAULT 0,
 			evaluation_publish_started_at TIMESTAMPTZ,
@@ -131,11 +137,13 @@ func tableExists(ctx context.Context, db DB, table string) (bool, error) {
 	return exists, err
 }
 
-// validateProjectTable enforces the alpha4 project contract: exactly the three
-// columns id, project_namespace, project_name with the stated types and
-// nullability, a sole id primary key backed by a generated sequence, and a
-// UNIQUE (project_namespace, project_name) constraint. Any extra column (e.g.
-// legacy number_of_components, status, experiment_uid) is incompatible.
+// validateProjectTable enforces the alpha4 project contract: exactly the four
+// columns id, project_namespace, project_name, root_seed with the stated
+// types and nullability, a sole id primary key backed by a generated sequence,
+// and a UNIQUE (project_namespace, project_name) constraint. Any extra column
+// (e.g. legacy number_of_components, status, experiment_uid) is
+// incompatible; a table missing root_seed is a pre-seed-contract table and
+// fails startup (there is deliberately no ALTER migration).
 func validateProjectTable(ctx context.Context, db DB, table string) error {
 	columns, err := loadTableColumns(ctx, db, table)
 	if err != nil {
@@ -149,21 +157,22 @@ func validateProjectTable(ctx context.Context, db DB, table string) error {
 		{"id", "int4", true},
 		{"project_namespace", "text", true},
 		{"project_name", "text", true},
+		{"root_seed", "int8", true},
 	}
 	for _, c := range required {
 		if err := requireColumn(table, columns, c.name, c.typ, c.notNull); err != nil {
 			return err
 		}
 	}
-	// Exactly the three columns; any extra column is a legacy/incompatible table.
-	if len(columns) != 3 {
+	// Exactly the four columns; any extra column is a legacy/incompatible table.
+	if len(columns) != 4 {
 		extras := make([]string, 0, len(columns))
 		for name := range columns {
-			if name != "id" && name != "project_namespace" && name != "project_name" {
+			if name != "id" && name != "project_namespace" && name != "project_name" && name != "root_seed" {
 				extras = append(extras, name)
 			}
 		}
-		return incompatible(table, "project table must have exactly id, project_namespace, project_name; extra columns: %s", strings.Join(extras, ", "))
+		return incompatible(table, "project table must have exactly id, project_namespace, project_name, root_seed; extra columns: %s", strings.Join(extras, ", "))
 	}
 	if err := validateSoleIDPrimaryKey(ctx, db, table); err != nil {
 		return err
@@ -179,10 +188,12 @@ func validateProjectTable(ctx context.Context, db DB, table string) error {
 
 // validateScenarioStatusTable enforces the alpha4 scenario_status contract. It
 // requires the alpha4 translation_publish_started_at TIMESTAMPTZ NULL column
-// and a single-column FK project_id -> project.id ON DELETE CASCADE, plus the
-// additive round bookkeeping columns (runner_round, round_reps,
-// round_computed_reps) and the evaluation publication guards
-// (evaluation_attempts, evaluation_publish_started_at,
+// and a single-column FK project_id -> project.id ON DELETE CASCADE, the
+// scenario_seed BIGINT NOT NULL column (the per-scenario seed persisted from
+// the EDS wire; a table missing or mis-typing it is a pre-seed-contract
+// table and fails startup), plus the additive round bookkeeping columns
+// (runner_round, round_reps, round_computed_reps) and the evaluation
+// publication guards (evaluation_attempts, evaluation_publish_started_at,
 // evaluation_request_published_at). A table missing or mis-typing any of them
 // is incompatible (fresh per-experiment Core DBs make migration a non-goal).
 func validateScenarioStatusTable(ctx context.Context, db DB, table, projectTable string) error {
@@ -211,6 +222,7 @@ func validateScenarioStatusTable(ctx context.Context, db DB, table, projectTable
 		{"confidence_metric", "float8", false},
 		{"runner_round", "int4", true},
 		{"round_reps", "int4", true},
+		{"scenario_seed", "int8", true},
 		{"round_computed_reps", "int4", true},
 		{"evaluation_attempts", "int4", true},
 		{"evaluation_publish_started_at", "timestamptz", false},

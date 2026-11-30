@@ -35,16 +35,16 @@ func TestMarkFinalizedValidation(t *testing.T) {
 
 	// Empty or blank namespace/project is rejected before SQL access (the
 	// guard shared with RegisterProject / ProjectIDByNamespaceAndName).
-	if err := MarkFinalized(ctx, db, "", "proj"); err == nil {
+	if err := MarkFinalized(ctx, db, "", "proj", 123456789); err == nil {
 		t.Fatal("empty namespace: want error")
 	}
-	if err := MarkFinalized(ctx, db, "ns", ""); err == nil {
+	if err := MarkFinalized(ctx, db, "ns", "", 123456789); err == nil {
 		t.Fatal("empty project: want error")
 	}
-	if err := MarkFinalized(ctx, db, "   ", "proj"); err == nil {
+	if err := MarkFinalized(ctx, db, "   ", "proj", 123456789); err == nil {
 		t.Fatal("blank namespace: want error")
 	}
-	if err := MarkFinalized(ctx, db, "ns", "  "); err == nil {
+	if err := MarkFinalized(ctx, db, "ns", "  ", 123456789); err == nil {
 		t.Fatal("blank project: want error")
 	}
 }

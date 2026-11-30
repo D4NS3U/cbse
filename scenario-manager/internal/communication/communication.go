@@ -115,11 +115,56 @@ type ScenarioBatch struct {
 
 // ScenarioRecord is the per-scenario subset provided by the EDS. The Scenario
 // Manager fills the remaining scenario_status columns on insert.
+//
+// ScenarioSeed is the required integer scenario seed the EDS resolved from the
+// saved simulation_parameters view before publishing (0..9223372036854775807);
+// the EDS never invents a missing value. UnmarshalJSON applies the strict wire
+// check, so a missing, null, string, fractional, negative, or out-of-range
+// scenario_seed is permanent batch validation failure before any decode
+// result is usable.
 type ScenarioRecord struct {
 	Priority         int             `json:"priority"`
 	NumberOfReps     int             `json:"number_of_reps"`
 	RecipeInfo       json.RawMessage `json:"recipe_info,omitempty"`
+	ScenarioSeed     int64           `json:"scenario_seed"`
 	ConfidenceMetric *float64        `json:"confidence_metric,omitempty"`
+}
+
+// scenarioRecordWire is the decode shape for the strict scenario_seed check.
+// A *int64 distinguishes an absent or null scenario_seed (nil) from a present
+// integer; Go's JSON number decoding rejects string and fractional forms, and
+// a value beyond the int64 range is an overflow decode error.
+type scenarioRecordWire struct {
+	Priority         int             `json:"priority"`
+	NumberOfReps     int             `json:"number_of_reps"`
+	RecipeInfo       json.RawMessage `json:"recipe_info"`
+	ScenarioSeed     *int64          `json:"scenario_seed"`
+	ConfidenceMetric *float64        `json:"confidence_metric"`
+}
+
+// UnmarshalJSON decodes one scenario record and applies the strict
+// scenario_seed wire contract: the field must be present, an integer (not a
+// string, fraction, or null), and in 0..9223372036854775807. Any violation is
+// ErrBatchValidation (permanent poison: the caller ACKs the delivery and
+// inserts no rows). The other fields keep their landed leniency (absent maps
+// to the zero value / nil).
+func (r *ScenarioRecord) UnmarshalJSON(data []byte) error {
+	var w scenarioRecordWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return fmt.Errorf("%w: %v", ErrBatchValidation, err)
+	}
+	if w.ScenarioSeed == nil {
+		return fmt.Errorf("%w: scenario_seed must be a present integer (missing or null)", ErrBatchValidation)
+	}
+	if *w.ScenarioSeed < 0 {
+		return fmt.Errorf("%w: scenario_seed %d must be in 0..9223372036854775807", ErrBatchValidation, *w.ScenarioSeed)
+	}
+	r.Priority = w.Priority
+	r.NumberOfReps = w.NumberOfReps
+	r.RecipeInfo = w.RecipeInfo
+	r.ScenarioSeed = *w.ScenarioSeed
+	r.ConfidenceMetric = w.ConfidenceMetric
+	return nil
 }
 
 // ScenarioBatchAck reports how many scenarios were persisted from the batch.

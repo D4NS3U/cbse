@@ -22,23 +22,34 @@ import (
 	"testing"
 )
 
+// recipeFKs is the fake's recipes locator row: one FK per parameter. The
+// scenario_seed FK is int64: the scenario_seed entry table's id column is
+// BIGINT.
+type recipeFKs struct {
+	ArrivalRateID  int
+	ServiceRateID  int
+	RunDurationID  int
+	ScenarioSeedID int64
+}
+
 // fakeModel is the in-memory relation model the fake DB maintains: the four
 // per-parameter entry tables (id -> value) and the recipes locator table
-// (parameterset_id -> [arrival, service, run, seed] FK ids).
+// (parameterset_id -> per-parameter FK ids). Values are int64 so the
+// scenario_seed domain (0..9223372036854775807) is representable.
 type fakeModel struct {
 	objects map[string]bool
-	entries map[string]map[int]int
-	recipes map[int][4]int
+	entries map[string]map[int]int64
+	recipes map[int]recipeFKs
 }
 
 func newFakeModel() *fakeModel {
 	return &fakeModel{
 		objects: map[string]bool{},
-		entries: map[string]map[int]int{
+		entries: map[string]map[int]int64{
 			ParamArrivalRate: {}, ParamServiceRate: {},
-			ParamRunDuration: {}, ParamSeedPolicy: {},
+			ParamRunDuration: {}, ParamScenarioSeed: {},
 		},
-		recipes: map[int][4]int{},
+		recipes: map[int]recipeFKs{},
 	}
 }
 
@@ -47,17 +58,19 @@ func newFakeModel() *fakeModel {
 // true, the baseline rows 1-4 are present in all five tables.
 func precreatedSchema(seed bool) *fakeModel {
 	m := newFakeModel()
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		m.objects[obj] = true
 	}
 	if !seed {
 		return m
 	}
-	m.entries[ParamArrivalRate] = map[int]int{1: 2, 2: 3, 3: 4, 4: 5}
-	m.entries[ParamServiceRate] = map[int]int{1: 4, 2: 5, 3: 7, 4: 8}
-	m.entries[ParamRunDuration] = map[int]int{1: 100, 2: 120, 3: 150, 4: 180}
-	m.entries[ParamSeedPolicy] = map[int]int{1: 1001, 2: 1002, 3: 1003, 4: 1004}
-	m.recipes = map[int][4]int{1: {1, 1, 1, 1}, 2: {2, 2, 2, 2}, 3: {3, 3, 3, 3}, 4: {4, 4, 4, 4}}
+	m.entries[ParamArrivalRate] = map[int]int64{1: 2, 2: 3, 3: 4, 4: 5}
+	m.entries[ParamServiceRate] = map[int]int64{1: 4, 2: 5, 3: 7, 4: 8}
+	m.entries[ParamRunDuration] = map[int]int64{1: 100, 2: 120, 3: 150, 4: 180}
+	m.entries[ParamScenarioSeed] = map[int]int64{1: 1001, 2: 1002, 3: 1003, 4: 1004}
+	m.recipes = map[int]recipeFKs{
+		1: {1, 1, 1, 1}, 2: {2, 2, 2, 2}, 3: {3, 3, 3, 3}, 4: {4, 4, 4, 4},
+	}
 	return m
 }
 
@@ -67,7 +80,7 @@ func (m *fakeModel) clone() *fakeModel {
 		c.objects[k] = v
 	}
 	for table, rows := range m.entries {
-		cp := map[int]int{}
+		cp := map[int]int64{}
 		for id, val := range rows {
 			cp[id] = val
 		}
@@ -84,14 +97,14 @@ func (m *fakeModel) clone() *fakeModel {
 func (m *fakeModel) viewRows() []ViewRow {
 	var out []ViewRow
 	for id, fks := range m.recipes {
-		a, ok1 := m.entries[ParamArrivalRate][fks[0]]
-		s, ok2 := m.entries[ParamServiceRate][fks[1]]
-		d, ok3 := m.entries[ParamRunDuration][fks[2]]
-		p, ok4 := m.entries[ParamSeedPolicy][fks[3]]
+		a, ok1 := m.entries[ParamArrivalRate][fks.ArrivalRateID]
+		s, ok2 := m.entries[ParamServiceRate][fks.ServiceRateID]
+		d, ok3 := m.entries[ParamRunDuration][fks.RunDurationID]
+		p, ok4 := m.entries[ParamScenarioSeed][int(fks.ScenarioSeedID)]
 		if !ok1 || !ok2 || !ok3 || !ok4 {
 			continue
 		}
-		out = append(out, ViewRow{ParametersetID: id, ArrivalRate: a, ServiceRate: s, RunDuration: d, SeedPolicy: p})
+		out = append(out, ViewRow{ParametersetID: id, ArrivalRate: int(a), ServiceRate: int(s), RunDuration: int(d), ScenarioSeed: p})
 	}
 	// Deterministic order by parameterset_id (mirrors ORDER BY).
 	for i := 1; i < len(out); i++ {
@@ -171,9 +184,9 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		f.record(sql)
 		m.objects[ParamRunDuration] = true
 		return nil, nil
-	case sql == ddlSeedPolicy:
+	case sql == ddlScenarioSeed:
 		f.record(sql)
-		m.objects[ParamSeedPolicy] = true
+		m.objects[ParamScenarioSeed] = true
 		return nil, nil
 	case sql == ddlRecipes:
 		f.record(sql)
@@ -228,7 +241,7 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 	// Entry insert (CHECK value-domain, PRIMARY KEY uniqueness).
 	if strings.HasPrefix(sql, "INSERT INTO public.") && strings.HasSuffix(sql, " (id, value) VALUES ($1, $2)") {
 		table := strings.TrimSuffix(strings.TrimPrefix(sql, "INSERT INTO public."), " (id, value) VALUES ($1, $2)")
-		id, value := toInt(args[0]), toInt(args[1])
+		id, value := toInt(args[0]), toInt64(args[1])
 		f.record(sql)
 		if id <= 0 {
 			return nil, fmt.Errorf("fake: check constraint failed (id > 0)")
@@ -245,7 +258,7 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 	// Entry update (CHECK value-domain on the new value).
 	if strings.HasPrefix(sql, "UPDATE public.") && strings.HasSuffix(sql, " SET value = $2 WHERE id = $1") {
 		table := strings.TrimSuffix(strings.TrimPrefix(sql, "UPDATE public."), " SET value = $2 WHERE id = $1")
-		id, value := toInt(args[0]), toInt(args[1])
+		id, value := toInt(args[0]), toInt64(args[1])
 		f.record(sql)
 		if err := domainErr(table, value); err != nil {
 			return nil, err
@@ -258,9 +271,9 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 	}
 
 	// Recipe insert (PRIMARY KEY, FOREIGN KEYs).
-	if sql == "INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id) VALUES ($1, $2, $3, $4, $5)" {
+	if sql == "INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id) VALUES ($1, $2, $3, $4, $5)" {
 		id := toInt(args[0])
-		fks := [4]int{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt(args[4])}
+		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4])}
 		f.record(sql)
 		if id <= 0 {
 			return nil, fmt.Errorf("fake: check constraint failed (parameterset_id > 0)")
@@ -275,9 +288,9 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		return nil, nil
 	}
 	// Recipe update (FOREIGN KEYs on the new FK values).
-	if sql == "UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, seed_policy_id = $5 WHERE parameterset_id = $1" {
+	if sql == "UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5 WHERE parameterset_id = $1" {
 		id := toInt(args[0])
-		fks := [4]int{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt(args[4])}
+		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4])}
 		f.record(sql)
 		if _, ok := m.recipes[id]; !ok {
 			return nil, nil
@@ -294,7 +307,7 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		f.record(sql)
 		var out [][]any
 		for _, v := range m.viewRows() {
-			out = append(out, []any{v.ParametersetID, v.ArrivalRate, v.ServiceRate, v.RunDuration, v.SeedPolicy})
+			out = append(out, []any{v.ParametersetID, v.ArrivalRate, v.ServiceRate, v.RunDuration, v.ScenarioSeed})
 		}
 		return out, nil
 	}
@@ -320,8 +333,8 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 }
 
 // domainErr mirrors the DDL CHECKs (PG enforces them on INSERT and UPDATE).
-func domainErr(table string, value int) error {
-	if table == ParamSeedPolicy {
+func domainErr(table string, value int64) error {
+	if table == ParamScenarioSeed {
 		if value < 0 {
 			return fmt.Errorf("fake: check constraint failed (value >= 0)")
 		}
@@ -334,12 +347,18 @@ func domainErr(table string, value int) error {
 }
 
 // fksOK mirrors the recipes FK constraints.
-func fksOK(m *fakeModel, fks [4]int) error {
-	tables := []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy}
-	for i, table := range tables {
-		if _, ok := m.entries[table][fks[i]]; !ok {
-			return fmt.Errorf("fake: insert or update on table \"recipes\" violates foreign key constraint (%s_id=%d)", table, fks[i])
-		}
+func fksOK(m *fakeModel, fks recipeFKs) error {
+	if _, ok := m.entries[ParamArrivalRate][fks.ArrivalRateID]; !ok {
+		return fmt.Errorf("fake: insert or update on table \"recipes\" violates foreign key constraint (arrival_rate_id=%d)", fks.ArrivalRateID)
+	}
+	if _, ok := m.entries[ParamServiceRate][fks.ServiceRateID]; !ok {
+		return fmt.Errorf("fake: insert or update on table \"recipes\" violates foreign key constraint (service_rate_id=%d)", fks.ServiceRateID)
+	}
+	if _, ok := m.entries[ParamRunDuration][fks.RunDurationID]; !ok {
+		return fmt.Errorf("fake: insert or update on table \"recipes\" violates foreign key constraint (run_duration_id=%d)", fks.RunDurationID)
+	}
+	if _, ok := m.entries[ParamScenarioSeed][int(fks.ScenarioSeedID)]; !ok {
+		return fmt.Errorf("fake: insert or update on table \"recipes\" violates foreign key constraint (scenario_seed_id=%d)", fks.ScenarioSeedID)
 	}
 	return nil
 }
@@ -350,6 +369,16 @@ func toInt(v any) int {
 		return n
 	case int64:
 		return int(n)
+	}
+	panic(fmt.Sprintf("fake: unexpected arg type %T", v))
+}
+
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case int:
+		return int64(n)
+	case int64:
+		return n
 	}
 	panic(fmt.Sprintf("fake: unexpected arg type %T", v))
 }
@@ -464,6 +493,8 @@ func (r *fakeRows) Scan(dest ...any) error {
 		switch p := d.(type) {
 		case *int:
 			*p = toInt(row[i])
+		case *int64:
+			*p = toInt64(row[i])
 		default:
 			return fmt.Errorf("fake: unsupported scan target %T", d)
 		}
@@ -521,7 +552,7 @@ func TestEnsureSchemaFreshDB(t *testing.T) {
 	if err := store.EnsureSchema(context.Background()); err != nil {
 		t.Fatalf("ensure schema: %v", err)
 	}
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		if !db.model.objects[obj] {
 			t.Fatalf("object %q not created", obj)
 		}
@@ -538,7 +569,7 @@ func TestEnsureSchemaFreshDB(t *testing.T) {
 func TestNextIDFloorAndAssignment(t *testing.T) {
 	empty := fresh()
 	// Simulate a self-provisioned empty schema (no rows).
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		empty.model.objects[obj] = true
 	}
 	store := New("h", 5432, "u", "p", "d", empty)
@@ -590,7 +621,7 @@ func TestNextIDFloorAndAssignment(t *testing.T) {
 // reaches the database.
 func TestSaveRefusedReservedID(t *testing.T) {
 	db := fresh()
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		db.model.objects[obj] = true
 	}
 	store := New("h", 5432, "u", "p", "d", db)
@@ -608,7 +639,7 @@ func TestSaveRefusedReservedID(t *testing.T) {
 
 	_, _, err = store.Save(ctx,
 		nil,
-		[]Recipe{{ParametersetID: 2, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, SeedPolicyID: 5}})
+		[]Recipe{{ParametersetID: 2, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5}})
 	if err == nil {
 		t.Fatalf("recipe id 2 must be refused")
 	}
@@ -623,7 +654,7 @@ func TestSaveRefusedReservedID(t *testing.T) {
 // DDL CHECKs): zero/negative values are refused before any write.
 func TestSaveOutOfDomainValue(t *testing.T) {
 	db := fresh()
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		db.model.objects[obj] = true
 	}
 	store := New("h", 5432, "u", "p", "d", db)
@@ -631,14 +662,34 @@ func TestSaveOutOfDomainValue(t *testing.T) {
 	if _, _, err := store.Save(ctx, []Entry{{Parameter: ParamArrivalRate, ID: 5, Value: 0}}, nil); err == nil {
 		t.Fatalf("zero arrival_rate must be refused")
 	}
-	if _, _, err := store.Save(ctx, []Entry{{Parameter: ParamSeedPolicy, ID: 5, Value: -1}}, nil); err == nil {
-		t.Fatalf("negative seed_policy must be refused")
+	if _, _, err := store.Save(ctx, []Entry{{Parameter: ParamScenarioSeed, ID: 5, Value: -1}}, nil); err == nil {
+		t.Fatalf("negative scenario_seed must be refused")
 	}
 	if _, _, err := store.Save(ctx, []Entry{{Parameter: "bogus", ID: 5, Value: 1}}, nil); err == nil {
 		t.Fatalf("unknown parameter must be refused")
 	}
 	if got := len(db.executed()); got != 0 {
 		t.Fatalf("refused save must not reach the database, executed %d statements", got)
+	}
+}
+
+// TestSaveScenarioSeedRange covers the scenario_seed BIGINT domain: zero and
+// MaxInt64 are admitted, and the value round-trips the saved view at full
+// width.
+func TestSaveScenarioSeedRange(t *testing.T) {
+	for _, seed := range []int64{0, 9223372036854775807} {
+		db := fresh()
+		for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
+			db.model.objects[obj] = true
+		}
+		store := New("h", 5432, "u", "p", "d", db)
+		ctx := context.Background()
+		if _, _, err := store.Save(ctx, []Entry{{Parameter: ParamScenarioSeed, ID: 5, Value: seed}}, nil); err != nil {
+			t.Fatalf("scenario_seed %d must be admitted: %v", seed, err)
+		}
+		if db.model.entries[ParamScenarioSeed][5] != seed {
+			t.Fatalf("saved scenario_seed = %d, want %d", db.model.entries[ParamScenarioSeed][5], seed)
+		}
 	}
 }
 
@@ -649,7 +700,7 @@ func TestSaveOutOfDomainValue(t *testing.T) {
 // one transaction.
 func TestSaveSingleTransactionUpserts(t *testing.T) {
 	db := fresh()
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		db.model.objects[obj] = true
 	}
 	store := New("h", 5432, "u", "p", "d", db)
@@ -661,16 +712,16 @@ func TestSaveSingleTransactionUpserts(t *testing.T) {
 			{Parameter: ParamArrivalRate, ID: 5, Value: 2},
 			{Parameter: ParamServiceRate, ID: 5, Value: 4},
 			{Parameter: ParamRunDuration, ID: 5, Value: 100},
-			{Parameter: ParamSeedPolicy, ID: 5, Value: 1001},
+			{Parameter: ParamScenarioSeed, ID: 5, Value: 1001},
 		},
-		[]Recipe{{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, SeedPolicyID: 5}})
+		[]Recipe{{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5}})
 	if err != nil {
 		t.Fatalf("first save: %v", err)
 	}
 	if n != 4 || m != 1 {
 		t.Fatalf("first save counts = %d/%d, want 4/1", n, m)
 	}
-	if db.model.entries[ParamArrivalRate][5] != 2 || db.model.recipes[5] != [4]int{5, 5, 5, 5} {
+	if db.model.entries[ParamArrivalRate][5] != 2 || db.model.recipes[5] != (recipeFKs{5, 5, 5, 5}) {
 		t.Fatalf("first save did not land: %+v", db.model)
 	}
 
@@ -682,11 +733,11 @@ func TestSaveSingleTransactionUpserts(t *testing.T) {
 			{Parameter: ParamArrivalRate, ID: 5, Value: 3},
 			{Parameter: ParamServiceRate, ID: 5, Value: 5},
 			{Parameter: ParamRunDuration, ID: 5, Value: 120},
-			{Parameter: ParamSeedPolicy, ID: 5, Value: 1002},
+			{Parameter: ParamScenarioSeed, ID: 5, Value: 1002},
 		},
 		[]Recipe{
-			{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, SeedPolicyID: 5},
-			{ParametersetID: 6, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, SeedPolicyID: 5},
+			{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5},
+			{ParametersetID: 6, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5},
 		})
 	if err != nil {
 		t.Fatalf("second save: %v", err)
@@ -711,7 +762,7 @@ func TestSaveSingleTransactionUpserts(t *testing.T) {
 // writes in the same save do not land.
 func TestSaveRollbackOnMidTransactionFailure(t *testing.T) {
 	db := fresh()
-	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy, "recipes", "simulation_parameters"} {
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		db.model.objects[obj] = true
 	}
 	db.injectFail("INSERT INTO public.recipes")
@@ -720,7 +771,7 @@ func TestSaveRollbackOnMidTransactionFailure(t *testing.T) {
 
 	_, _, err := store.Save(ctx,
 		[]Entry{{Parameter: ParamArrivalRate, ID: 5, Value: 2}},
-		[]Recipe{{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, SeedPolicyID: 5}})
+		[]Recipe{{ParametersetID: 5, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5}})
 	if err == nil {
 		t.Fatalf("injected failure must surface")
 	}

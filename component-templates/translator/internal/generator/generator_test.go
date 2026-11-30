@@ -111,7 +111,7 @@ func TestValidateRecipe(t *testing.T) {
 func TestGenerateWritesBuildContext(t *testing.T) {
 	g := NewExampleGenerator()
 	g.Connector = fakeConnector{conn: func() (detaildb.Rows, error) {
-		return &fakeRows{rows: [][]int{{2, 4, 100, 1001}}}, nil
+		return &fakeRows{rows: [][]int{{2, 4, 100}}}, nil
 	}}
 	ws := t.TempDir()
 	detail := dbconfig.DatabaseConfig{Host: "127.0.0.1", Port: 5432, DBName: "detaildb", User: "du", Password: "dpswd"}
@@ -149,8 +149,20 @@ func TestGenerateWritesBuildContext(t *testing.T) {
 	if err := json.Unmarshal(sj, &sm); err != nil {
 		t.Fatal(err)
 	}
-	if sm["scenario_id"] != 7 || sm["parameterset_id"] != 1 || sm["arrival_rate"] != 2 || sm["seed_policy"] != 1001 {
-		t.Fatalf("scenario.json = %v", sm)
+	if sm["scenario_id"] != 7 || sm["parameterset_id"] != 1 || sm["arrival_rate"] != 2 || sm["service_rate"] != 4 || sm["run_duration"] != 100 {
+		t.Fatalf("scenario.json model parameters = %v", sm)
+	}
+	// The generated scenario file carries model parameters but no seed:
+	// the scenario seed travels on the EDS wire, is persisted by the
+	// Scenario Manager, and is delivered to the runner by SM; the generated
+	// image must not bake a second seed copy.
+	if len(sm) != 5 {
+		t.Fatalf("scenario.json must carry exactly the five model fields: %v", sm)
+	}
+	for key := range sm {
+		if strings.Contains(key, "seed") {
+			t.Fatalf("scenario.json must not carry a seed field, got %q", key)
+		}
 	}
 	rj, err := os.ReadFile(filepath.Join(ws, "runner", "resultdb.json"))
 	if err != nil {
@@ -177,7 +189,7 @@ func TestGenerateBadRecipeFailsBeforeLookup(t *testing.T) {
 	g := NewExampleGenerator()
 	g.Connector = fakeConnector{conn: func() (detaildb.Rows, error) {
 		calls++
-		return &fakeRows{rows: [][]int{{2, 4, 100, 1001}}}, nil
+		return &fakeRows{rows: [][]int{{2, 4, 100}}}, nil
 	}}
 	err := g.Generate(context.Background(), GenerationInput{
 		ScenarioID:         1,
