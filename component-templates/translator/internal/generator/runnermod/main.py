@@ -14,11 +14,21 @@
 
 """Runner entrypoint for the reference example generator.
 
-Reads the baked scenario parameters and Result DB connection, derives a local
-PRNG seed from the seed policy and the runtime hostname, runs the single-server
-queue, and inserts one JSONB result. It starts the baked scenario without
-command, arguments, or environment variables from SM and obtains its Pod
-hostname from the container runtime with socket.gethostname().
+Reads the baked scenario parameters and Result DB connection, runs the
+single-server queue, and inserts one JSONB result. It starts the baked
+scenario without command, arguments, or environment variables from SM and
+obtains its Pod hostname from the container runtime with socket.gethostname().
+
+TRANSITIONAL W1/W2 COMPATIBILITY (orchestration decision msg_a5e124c5ecc0,
+2026-11-30): the generated scenario.json no longer carries a seed - the
+canonical scenario seed is persisted by the Scenario Manager and delivered to
+the runner Job in a later slice, with the effective seed derived by the
+base-image ``cbse_random`` facade (cbse-sha256-u63-v1). Until that path
+exists, this runner derives its local PRNG seed from the baked scenario_id
+and the runtime hostname (see seed.py). This is a narrowly scoped W1/W2
+compatibility measure, not scientific provenance and not a new seed contract;
+the final provenance fields (root seed, scenario seed, replication index,
+derivation, RNG algorithm) are added by the later runner slice.
 """
 
 import json
@@ -44,8 +54,14 @@ def main():
     scenario = load_json(SCENARIO_PATH)
     db_config = load_json(RESULTDB_PATH)
 
+    # The baked scenario_id is the runner's own identity for the
+    # transitional derivation; its absence is a permanent failure.
+    if "scenario_id" not in scenario:
+        sys.stderr.write("baked scenario_id must not be absent\n")
+        sys.exit(1)
+
     hostname = socket.gethostname()
-    effective_seed = derive_seed(scenario["seed_policy"], hostname)
+    effective_seed = derive_seed(scenario["scenario_id"], hostname)
     rng = random.Random(effective_seed)
 
     completed, mean_wait = model.run(

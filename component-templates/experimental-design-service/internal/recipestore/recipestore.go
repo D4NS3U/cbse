@@ -43,14 +43,14 @@ import (
 // The four varyable parameters of the reference simulation, by their literal
 // table names (ruled R2).
 const (
-	ParamArrivalRate = "arrival_rate"
-	ParamServiceRate = "service_rate"
-	ParamRunDuration = "run_duration"
-	ParamSeedPolicy  = "seed_policy"
+	ParamArrivalRate  = "arrival_rate"
+	ParamServiceRate  = "service_rate"
+	ParamRunDuration  = "run_duration"
+	ParamScenarioSeed = "scenario_seed"
 )
 
 // allParameters is the fixed parameter set, in canonical order.
-var allParameters = []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamSeedPolicy}
+var allParameters = []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed}
 
 // ErrReservedID is the clean refusal for any write targeting ids 1-4: the
 // seeded reference baseline is read-only in all five tables and the EDS
@@ -64,29 +64,33 @@ var ErrReservedID = errors.New("ids 1-4 are the read-only reference baseline; th
 // by the IF NOT EXISTS form, the view by OR REPLACE (the only valid
 // idempotent view form in PostgreSQL — CREATE VIEW IF NOT EXISTS does not
 // exist; verified live against the locked postgres image).
+//
+// The scenario_seed entry table is BIGINT end to end (id and value):
+// the accepted scenario-seed range is 0..9223372036854775807, so the
+// locator FK and the view projection are BIGINT as well.
 const (
-	ddlArrivalRate = "CREATE TABLE IF NOT EXISTS public.arrival_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
-	ddlServiceRate = "CREATE TABLE IF NOT EXISTS public.service_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
-	ddlRunDuration = "CREATE TABLE IF NOT EXISTS public.run_duration (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
-	ddlSeedPolicy  = "CREATE TABLE IF NOT EXISTS public.seed_policy  (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value >= 0));"
-	ddlRecipes     = "CREATE TABLE IF NOT EXISTS public.recipes (\n" +
+	ddlArrivalRate  = "CREATE TABLE IF NOT EXISTS public.arrival_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
+	ddlServiceRate  = "CREATE TABLE IF NOT EXISTS public.service_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
+	ddlRunDuration  = "CREATE TABLE IF NOT EXISTS public.run_duration (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));"
+	ddlScenarioSeed = "CREATE TABLE IF NOT EXISTS public.scenario_seed (id BIGINT PRIMARY KEY CHECK (id > 0), value BIGINT NOT NULL CHECK (value >= 0));"
+	ddlRecipes      = "CREATE TABLE IF NOT EXISTS public.recipes (\n" +
 		"    parameterset_id INTEGER PRIMARY KEY CHECK (parameterset_id > 0),\n" +
 		"    arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),\n" +
 		"    service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),\n" +
 		"    run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),\n" +
-		"    seed_policy_id  INTEGER NOT NULL REFERENCES public.seed_policy(id)\n" +
+		"    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id)\n" +
 		");"
 	ddlView = "CREATE OR REPLACE VIEW public.simulation_parameters AS\n" +
 		"    SELECT r.parameterset_id,\n" +
 		"           a.value AS arrival_rate,\n" +
 		"           s.value AS service_rate,\n" +
 		"           d.value AS run_duration,\n" +
-		"           p.value AS seed_policy\n" +
+		"           p.value AS scenario_seed\n" +
 		"    FROM public.recipes r\n" +
 		"    JOIN public.arrival_rate a ON a.id = r.arrival_rate_id\n" +
 		"    JOIN public.service_rate  s ON s.id = r.service_rate_id\n" +
 		"    JOIN public.run_duration  d ON d.id = r.run_duration_id\n" +
-		"    JOIN public.seed_policy   p ON p.id = r.seed_policy_id;"
+		"    JOIN public.scenario_seed p ON p.id = r.scenario_seed_id;"
 )
 
 // canonicalDDL is the self-provision statement list in dependency order.
@@ -94,37 +98,40 @@ var canonicalDDL = []string{
 	ddlArrivalRate,
 	ddlServiceRate,
 	ddlRunDuration,
-	ddlSeedPolicy,
+	ddlScenarioSeed,
 	ddlRecipes,
 	ddlView,
 }
 
 // Entry is one design entry: a value in one of the four per-parameter
-// tables, addressed by its EDS-assigned id.
+// tables, addressed by its EDS-assigned id. Value is int64 so the
+// scenario_seed domain (0..9223372036854775807) is representable.
 type Entry struct {
 	Parameter string
 	ID        int
-	Value     int
+	Value     int64
 }
 
 // Recipe is one recipe locator row: one FK per parameter locating the entry
-// rows the scenario resolves against.
+// rows the scenario resolves against. ScenarioSeedID is int64: the
+// scenario_seed entry table's id column is BIGINT.
 type Recipe struct {
 	ParametersetID int
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
-	SeedPolicyID   int
+	ScenarioSeedID int64
 }
 
 // ViewRow is one row of the simulation_parameters view projection:
-// parameterset_id, arrival_rate, service_rate, run_duration, seed_policy.
+// parameterset_id, arrival_rate, service_rate, run_duration, scenario_seed.
+// ScenarioSeed is int64: the view projects the BIGINT scenario_seed value.
 type ViewRow struct {
 	ParametersetID int
 	ArrivalRate    int
 	ServiceRate    int
 	RunDuration    int
-	SeedPolicy     int
+	ScenarioSeed   int64
 }
 
 // Rows is the row-set returned by Conn.Query and Tx.Query.
@@ -191,15 +198,16 @@ func parameterTable(parameter string) (string, error) {
 }
 
 // ValueDomain applies the DDL CHECKs as the API-level domain rule:
-// arrival_rate/service_rate/run_duration are positive integers, seed_policy
-// is an integer >= 0. It also rejects an unknown parameter name.
-func ValueDomain(parameter string, value int) error {
+// arrival_rate/service_rate/run_duration are positive integers, scenario_seed
+// is an integer in 0..9223372036854775807 (BIGINT). It also rejects an
+// unknown parameter name.
+func ValueDomain(parameter string, value int64) error {
 	if _, err := parameterTable(parameter); err != nil {
 		return err
 	}
-	if parameter == ParamSeedPolicy {
+	if parameter == ParamScenarioSeed {
 		if value < 0 {
-			return fmt.Errorf("seed_policy value %d must be >= 0", value)
+			return fmt.Errorf("scenario_seed value %d must be >= 0", value)
 		}
 		return nil
 	}
@@ -422,21 +430,21 @@ func upsertRecipe(ctx context.Context, tx Tx, r Recipe) error {
 	}
 	if exists {
 		if err := tx.Exec(ctx,
-			"UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, seed_policy_id = $5 WHERE parameterset_id = $1",
-			r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.SeedPolicyID); err != nil {
+			"UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5 WHERE parameterset_id = $1",
+			r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID); err != nil {
 			return fmt.Errorf("update recipe: %w", err)
 		}
 		return nil
 	}
 	if err := tx.Exec(ctx,
-		"INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id) VALUES ($1, $2, $3, $4, $5)",
-		r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.SeedPolicyID); err != nil {
+		"INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id) VALUES ($1, $2, $3, $4, $5)",
+		r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID); err != nil {
 		return fmt.Errorf("insert recipe: %w", err)
 	}
 	return nil
 }
 
-const viewSelectSQL = "SELECT parameterset_id, arrival_rate, service_rate, run_duration, seed_policy FROM public.simulation_parameters ORDER BY parameterset_id"
+const viewSelectSQL = "SELECT parameterset_id, arrival_rate, service_rate, run_duration, scenario_seed FROM public.simulation_parameters ORDER BY parameterset_id"
 
 // ViewRows returns the full simulation_parameters view projection — all
 // rows, baseline included — for the API's db_rows surface.
@@ -454,7 +462,7 @@ func (s *Store) ViewRows(ctx context.Context) ([]ViewRow, error) {
 	var out []ViewRow
 	for rows.Next() {
 		var v ViewRow
-		if err := rows.Scan(&v.ParametersetID, &v.ArrivalRate, &v.ServiceRate, &v.RunDuration, &v.SeedPolicy); err != nil {
+		if err := rows.Scan(&v.ParametersetID, &v.ArrivalRate, &v.ServiceRate, &v.RunDuration, &v.ScenarioSeed); err != nil {
 			return nil, fmt.Errorf("recipestore: view rows: %w", err)
 		}
 		out = append(out, v)

@@ -23,15 +23,23 @@ import (
 	"github.com/D4NS3U/cbse/scenario-manager/internal/subject"
 )
 
-func TestScenarioBatchDecodesLegacyFixture(t *testing.T) {
-	// Existing payload fixtures must continue to decode without namespace or
-	// UID fields.
-	raw := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"k":"v"}}]}`
+func TestScenarioBatchDecodeRequiresScenarioSeed(t *testing.T) {
+	// The renamed wire contract: scenario_seed is a required integer field.
+	// A pre-rename fixture without it is permanent poison (ErrBatchValidation),
+	// not a decode with a zero seed.
+	legacy := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"k":"v"}}]}`
+	var legacyBatch ScenarioBatch
+	if err := json.Unmarshal([]byte(legacy), &legacyBatch); !errors.Is(err, ErrBatchValidation) {
+		t.Fatalf("a batch without scenario_seed must be poison, err = %v", err)
+	}
+
+	// The renamed fixture decodes and carries the seed.
+	raw := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"k":"v"},"scenario_seed":7001}]}`
 	var batch ScenarioBatch
 	if err := json.Unmarshal([]byte(raw), &batch); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if batch.Project != "smoke" || len(batch.Scenarios) != 1 || batch.Scenarios[0].NumberOfReps != 10 {
+	if batch.Project != "smoke" || len(batch.Scenarios) != 1 || batch.Scenarios[0].NumberOfReps != 10 || batch.Scenarios[0].ScenarioSeed != 7001 {
 		t.Fatalf("decoded batch = %+v", batch)
 	}
 	// Non-JSON identity fields are zero after decode.
@@ -75,6 +83,61 @@ func TestValidateBatchReps(t *testing.T) {
 		if !c.ok && !errors.Is(err, ErrBatchValidation) {
 			t.Errorf("case %d: err = %v; want ErrBatchValidation", i, err)
 		}
+	}
+}
+
+// TestScenarioRecordScenarioSeedWireForms proves the exact scenario_seed wire
+// contract on the SM side: the field is required and integer-typed in
+// 0..9223372036854775807. Unknown/missing/null/string/fractional/negative/
+// out-of-range forms are permanent batch validation failures; zero and
+// MaxInt64 are valid.
+func TestScenarioRecordScenarioSeedWireForms(t *testing.T) {
+	decode := func(scenarioSeedJSON string) (*ScenarioRecord, error) {
+		rec := "{\"priority\":1,\"number_of_reps\":10"
+		if scenarioSeedJSON != "" {
+			rec += "," + scenarioSeedJSON
+		}
+		rec += "}"
+		var r ScenarioRecord
+		err := json.Unmarshal([]byte(rec), &r)
+		return &r, err
+	}
+
+	for name, form := range map[string]string{
+		"missing":      ``,
+		"null":         `"scenario_seed":null`,
+		"string":       `"scenario_seed":"7001"`,
+		"fractional":   `"scenario_seed":7001.5`,
+		"negative":     `"scenario_seed":-1`,
+		"out-of-range": `"scenario_seed":9223372036854775808`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decode(form)
+			if !errors.Is(err, ErrBatchValidation) {
+				t.Fatalf("%s scenario_seed must be poison, err = %v", name, err)
+			}
+		})
+	}
+
+	cases := []struct {
+		name string
+		form string
+		want int64
+	}{
+		{name: "zero", form: `"scenario_seed":0`, want: 0},
+		{name: "positive", form: `"scenario_seed":7001`, want: 7001},
+		{name: "max", form: `"scenario_seed":9223372036854775807`, want: 9223372036854775807},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := decode(c.form)
+			if err != nil {
+				t.Fatalf("%s scenario_seed must decode, err = %v", c.name, err)
+			}
+			if r.ScenarioSeed != c.want {
+				t.Fatalf("decoded scenario_seed = %d, want %d", r.ScenarioSeed, c.want)
+			}
+		})
 	}
 }
 
@@ -342,12 +405,14 @@ func TestScenarioBatchGoldenWireNonFinalHasNoFinalField(t *testing.T) {
 			Priority:         1,
 			NumberOfReps:     10,
 			RecipeInfo:       json.RawMessage(`{"parameterset_id":1}`),
+			ScenarioSeed:     7001,
 			ConfidenceMetric: func() *float64 { f := 0.91; return &f }(),
 		}},
 	}
 	// final absent or false is not final: the marshaled form has no final
-	// field at all.
-	assertExactWire(t, batch, `{"batch_id":"b1","project":"smoke-project","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":1},"confidence_metric":0.91}]}`)
+	// field at all; scenario_seed is always present (the required integer
+	// seed, marshaled even at zero).
+	assertExactWire(t, batch, `{"batch_id":"b1","project":"smoke-project","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":1},"scenario_seed":7001,"confidence_metric":0.91}]}`)
 }
 
 func TestScenarioBatchGoldenWireFinalizationBatch(t *testing.T) {
@@ -360,10 +425,10 @@ func TestScenarioBatchGoldenWireFinalizationBatch(t *testing.T) {
 	withScenarios := ScenarioBatch{
 		BatchID:   "fin2",
 		Project:   "smoke-project",
-		Scenarios: []ScenarioRecord{{Priority: 1, NumberOfReps: 2, RecipeInfo: json.RawMessage(`{"parameterset_id":5}`)}},
+		Scenarios: []ScenarioRecord{{Priority: 1, NumberOfReps: 2, RecipeInfo: json.RawMessage(`{"parameterset_id":5}`), ScenarioSeed: 7001}},
 		Final:     true,
 	}
-	assertExactWire(t, withScenarios, `{"batch_id":"fin2","project":"smoke-project","scenarios":[{"priority":1,"number_of_reps":2,"recipe_info":{"parameterset_id":5}}],"final":true}`)
+	assertExactWire(t, withScenarios, `{"batch_id":"fin2","project":"smoke-project","scenarios":[{"priority":1,"number_of_reps":2,"recipe_info":{"parameterset_id":5},"scenario_seed":7001}],"final":true}`)
 
 	// Decode round-trip of the canonical finalization batch.
 	var decoded ScenarioBatch

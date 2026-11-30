@@ -123,7 +123,7 @@ func newTestPublisher(t *testing.T, conn *fakeConn, dialFails int) *Publisher {
 
 func testRecords() []wire.ScenarioRecord {
 	return []wire.ScenarioRecord{{
-		Priority: 1, NumberOfReps: 20, RecipeInfo: wire.RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.91,
+		Priority: 1, NumberOfReps: 20, RecipeInfo: wire.RecipeInfo{ParametersetID: 5}, ConfidenceMetric: 0.91, ScenarioSeed: 1001,
 	}}
 }
 

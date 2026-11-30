@@ -83,13 +83,15 @@ const (
 // connection and JetStream context, the controller-runtime client used to
 // fetch the live experiment for the lifecycle gate, the EDS batch insert
 // function, the finalization marker functions (mark and read), and the
-// translator-ready semantic handler.
+// translator-ready semantic handler. The insert and mark functions carry the
+// experiment root seed so project registration verifies the stored scientific
+// identity (there is no rootless project-row creation path).
 type Adapters struct {
 	nc            *natsgo.Conn
 	js            natsgo.JetStreamContext
 	k8s           client.Client
-	insertBatch   func(ctx context.Context, namespace, project string, records []persistence.ScenarioIntakeRecord) (int, error)
-	markFinalized func(ctx context.Context, namespace, project string) error
+	insertBatch   func(ctx context.Context, namespace, project string, rootSeed int64, records []persistence.ScenarioIntakeRecord) (int, error)
+	markFinalized func(ctx context.Context, namespace, project string, rootSeed int64) error
 	isFinalized   func(ctx context.Context, namespace, project string) (bool, error)
 	readyHandler  communication.TranslatorReadyHandler
 }
@@ -105,11 +107,11 @@ func NewAdapters(nc *natsgo.Conn, js natsgo.JetStreamContext, k8s client.Client,
 		nc:  nc,
 		js:  js,
 		k8s: k8s,
-		insertBatch: func(ctx context.Context, namespace, project string, records []persistence.ScenarioIntakeRecord) (int, error) {
-			return persistence.InsertScenarioBatch(ctx, db, namespace, project, records)
+		insertBatch: func(ctx context.Context, namespace, project string, rootSeed int64, records []persistence.ScenarioIntakeRecord) (int, error) {
+			return persistence.InsertScenarioBatch(ctx, db, namespace, project, rootSeed, records)
 		},
-		markFinalized: func(ctx context.Context, namespace, project string) error {
-			return persistence.MarkFinalized(ctx, db, namespace, project)
+		markFinalized: func(ctx context.Context, namespace, project string, rootSeed int64) error {
+			return persistence.MarkFinalized(ctx, db, namespace, project, rootSeed)
 		},
 		isFinalized: func(ctx context.Context, namespace, project string) (bool, error) {
 			return persistence.IsFinalized(ctx, db, namespace, project)
@@ -133,16 +135,31 @@ func (a *Adapters) fetchExperiment(ctx context.Context, namespace, project strin
 	return exp, nil
 }
 
-// admit fetches the live experiment and applies the lifecycle gate. It returns
-// AdmitTerminal for a gone experiment (NotFound maps to AdmitExperiment(nil)),
-// the live decision for a fetched experiment, and a non-nil error only for a
-// transient lookup failure.
-func (a *Adapters) admit(ctx context.Context, namespace, project string) (lifecycle.AdmitDecision, error) {
+// admit fetches the live experiment and applies the lifecycle gate. It
+// returns the AdmitTerminal decision for a gone experiment (NotFound maps to
+// AdmitExperiment(nil)), the live decision for a fetched experiment, and —
+// when the experiment is admitted — the validated root seed read from the
+// live CR (lifecycle.RootSeedOf) so the batch path persists the scientific
+// identity sourced from the live object. A non-nil error is either a
+// transient lookup failure (the caller NAKs) or
+// lifecycle.ErrRootSeedAbsent for an admitted experiment without a root seed
+// (legacy stored data: permanent, the caller ACKs-and-discards because there
+// is no rootless project-row creation path and retrying cannot change the
+// live CR).
+func (a *Adapters) admit(ctx context.Context, namespace, project string) (lifecycle.AdmitDecision, int64, error) {
 	exp, err := a.fetchExperiment(ctx, namespace, project)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return lifecycle.AdmitExperiment(exp), nil
+	decision := lifecycle.AdmitExperiment(exp)
+	if !decision.IsAdmitted() {
+		return decision, 0, nil
+	}
+	rootSeed, err := lifecycle.RootSeedOf(exp)
+	if err != nil {
+		return decision, 0, err
+	}
+	return decision, rootSeed, nil
 }
 
 // edsConsumerOptions returns the JetStream subscribe options that attach to the

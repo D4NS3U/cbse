@@ -7,6 +7,8 @@ metadata:
     cbse.terministic.de/test-run: CBSE_RUN_ID
 spec:
   defaultServiceType: ClusterIP
+  randomness:
+    rootSeed: 123456789
   detailDatabase:
     image: CBSE_DETAIL_DB_IMAGE
     dbname: simulation_db

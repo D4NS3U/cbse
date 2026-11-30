@@ -38,11 +38,16 @@ import (
 
 // LookupResult is the one validated parameter row returned by a successful
 // lookup.
+//
+// The lookup returns only the model parameters. The scenario seed is not part
+// of the model-parameter view consumption: it is published by the EDS on the
+// scenario-batch wire and persisted by the Scenario Manager, and the runner
+// receives the canonical persisted seed from SM (the generated scenario.json
+// carries no seed copy).
 type LookupResult struct {
 	ArrivalRate int
 	ServiceRate int
 	RunDuration int
-	SeedPolicy  int
 }
 
 // Conn is the query-capable PostgreSQL connection the lookup uses for one
@@ -80,7 +85,7 @@ var transientRetryDelay = 30 * time.Second
 
 // lookupSQL is the single predefined parameterized SQL statement the generator
 // owns. It is schema-qualified and depends on no search_path.
-const lookupSQL = "SELECT arrival_rate, service_rate, run_duration, seed_policy " +
+const lookupSQL = "SELECT arrival_rate, service_rate, run_duration " +
 	"FROM public.simulation_parameters WHERE parameterset_id = $1"
 
 // Lookup runs the predefined parameter lookup for parametersetID against the
@@ -142,7 +147,7 @@ func attemptLookup(ctx context.Context, endpoint databaseendpoint.Endpoint, para
 	for rows.Next() {
 		count++
 		if count == 1 {
-			if err := rows.Scan(&res.ArrivalRate, &res.ServiceRate, &res.RunDuration, &res.SeedPolicy); err != nil {
+			if err := rows.Scan(&res.ArrivalRate, &res.ServiceRate, &res.RunDuration); err != nil {
 				return LookupResult{}, fmt.Errorf("detail db scan: %w", err), false // NULL or non-integer is a permanent result failure
 			}
 			if err := validateValues(res); err != nil {
@@ -175,9 +180,6 @@ func validateValues(r LookupResult) error {
 	}
 	if r.RunDuration <= 0 {
 		return fmt.Errorf("detail db: run_duration %d must be > 0", r.RunDuration)
-	}
-	if r.SeedPolicy < 0 {
-		return fmt.Errorf("detail db: seed_policy %d must be >= 0", r.SeedPolicy)
 	}
 	return nil
 }

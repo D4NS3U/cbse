@@ -110,11 +110,15 @@ type RecipeInfo struct {
 }
 
 // ScenarioRecord is the per-scenario subset the EDS provides; the Scenario
-// Manager fills the remaining scenario_status columns on insert.
+// Manager fills the remaining scenario_status columns on insert. ScenarioSeed
+// is the required integer scenario seed the EDS resolved from the saved
+// simulation_parameters view before publishing (0..9223372036854775807);
+// the EDS never invents a missing value.
 type ScenarioRecord struct {
 	Priority         int        `json:"priority"`
 	NumberOfReps     int        `json:"number_of_reps"`
 	RecipeInfo       RecipeInfo `json:"recipe_info"`
+	ScenarioSeed     int64      `json:"scenario_seed"`
 	ConfidenceMetric float64    `json:"confidence_metric"`
 }
 
@@ -264,7 +268,8 @@ func ReplyError(reply *AvailabilityReply) (subject string, reason string, ok boo
 // process identity: batch_id non-empty, project exactly equal to the
 // identity project (a mismatch is poison), and every scenario record within
 // the landed domain (priority > 0, number_of_reps in [MinReps, MaxReps],
-// parameterset_id > 0, confidence_metric finite and > 0).
+// parameterset_id > 0, scenario_seed in 0..9223372036854775807,
+// confidence_metric finite and > 0).
 func ValidateBatch(b *ScenarioBatch, id Identity) error {
 	if b == nil {
 		return errors.New("scenario batch is nil")
@@ -285,7 +290,9 @@ func ValidateBatch(b *ScenarioBatch, id Identity) error {
 
 // Validate applies the per-scenario domain contract: priority > 0,
 // number_of_reps in [MinReps, MaxReps] (the SM's landed guard),
-// parameterset_id > 0, and confidence_metric finite and > 0.
+// parameterset_id > 0, scenario_seed in 0..9223372036854775807 (the
+// int64 range; the EDS resolved it from the saved view, so a missing
+// value cannot reach this method), and confidence_metric finite and > 0.
 func (s *ScenarioRecord) Validate() error {
 	if s == nil {
 		return errors.New("scenario record is nil")
@@ -298,6 +305,9 @@ func (s *ScenarioRecord) Validate() error {
 	}
 	if s.RecipeInfo.ParametersetID <= 0 {
 		return fmt.Errorf("recipe_info.parameterset_id %d must be > 0", s.RecipeInfo.ParametersetID)
+	}
+	if s.ScenarioSeed < 0 {
+		return fmt.Errorf("scenario_seed %d must be in 0..9223372036854775807", s.ScenarioSeed)
 	}
 	if !isFinitePositive(s.ConfidenceMetric) {
 		return fmt.Errorf("confidence_metric %v must be finite and > 0", s.ConfidenceMetric)

@@ -29,23 +29,34 @@ import (
 // evaluation_attempts=0, container_image=NULL, translation_*_at=NULL,
 // evaluation_*_at=NULL). round_reps is inserted explicitly as the round-1
 // value: number_of_reps, so every later round reads a single round_reps column.
+// ScenarioSeed is the required integer scenario seed the EDS resolved from the
+// saved simulation_parameters view and published on the wire
+// (0..9223372036854775807); the communication-layer strict wire validation has
+// already refused missing, null, string, or out-of-range forms as permanent
+// poison before this record exists.
 type ScenarioIntakeRecord struct {
 	Priority         int
 	NumberOfReps     int
 	RecipeInfo       json.RawMessage
 	ConfidenceMetric *float64
+	ScenarioSeed     int64
 }
 
-// InsertScenarioBatch registers the (namespace, project) pair idempotently and
-// inserts every intake record as a Created scenario_status row in a single
-// statement. It returns the number of rows inserted.
+// InsertScenarioBatch registers the (namespace, project) pair idempotently
+// with the experiment's root seed and inserts every intake record as a
+// Created scenario_status row in a single statement. It returns the number of
+// rows inserted.
 //
 // The project is registered with RegisterProject so the namespace/name pair
-// exists before the FK-bearing scenario rows are inserted. A nil recipe_info or
-// confidence_metric is inserted as NULL. number_of_reps is stored verbatim; the
-// communication-layer rep-range guard (MinReps..MaxReps) has already rejected
-// out-of-range batches as permanent poison before this function is called.
-func InsertScenarioBatch(ctx context.Context, db DB, namespace, project string, records []ScenarioIntakeRecord) (int, error) {
+// exists before the FK-bearing scenario rows are inserted; the registration
+// verifies the stored root seed against the supplied one (idempotent for an
+// equal seed, failing closed on a mismatch). There is no rootless
+// project-row creation path. A nil recipe_info or confidence_metric is
+// inserted as NULL. number_of_reps and scenario_seed are stored verbatim; the
+// communication-layer rep-range and scenario-seed guards (MinReps..MaxReps,
+// 0..9223372036854775807) have already rejected invalid batches as permanent
+// poison before this function is called.
+func InsertScenarioBatch(ctx context.Context, db DB, namespace, project string, rootSeed int64, records []ScenarioIntakeRecord) (int, error) {
 	namespace = strings.TrimSpace(namespace)
 	project = strings.TrimSpace(project)
 	if namespace == "" || project == "" {
@@ -58,7 +69,7 @@ func InsertScenarioBatch(ctx context.Context, db DB, namespace, project string, 
 		return 0, fmt.Errorf("db must not be nil")
 	}
 
-	projectID, err := RegisterProject(ctx, db, namespace, project)
+	projectID, err := RegisterProject(ctx, db, namespace, project, rootSeed)
 	if err != nil {
 		return 0, fmt.Errorf("register project %s/%s: %w", namespace, project, err)
 	}
@@ -70,17 +81,19 @@ func InsertScenarioBatch(ctx context.Context, db DB, namespace, project string, 
 	// publication timestamps, the two evaluation publication timestamps,
 	// runner_round (round 1), and container_image. round_reps is the only
 	// round column the intake supplies: the round-1 requested count equals
-	// number_of_reps.
+	// number_of_reps. scenario_seed is the per-scenario seed persisted at
+	// scenario scope; the root seed stays at project scope and is not
+	// duplicated into scenario_status.
 	values := make([]string, 0, len(records))
-	args := make([]interface{}, 0, len(records)*7)
+	args := make([]interface{}, 0, len(records)*8)
 	placeholder := 1
 	for _, r := range records {
-		values = append(values, fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d)", placeholder, placeholder+1, placeholder+2, placeholder+3, placeholder+4, placeholder+5, placeholder+6))
-		args = append(args, projectID, ScenarioStateCreated, r.Priority, r.NumberOfReps, r.NumberOfReps, r.RecipeInfo, r.ConfidenceMetric)
-		placeholder += 7
+		values = append(values, fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d)", placeholder, placeholder+1, placeholder+2, placeholder+3, placeholder+4, placeholder+5, placeholder+6, placeholder+7))
+		args = append(args, projectID, ScenarioStateCreated, r.Priority, r.NumberOfReps, r.NumberOfReps, r.RecipeInfo, r.ConfidenceMetric, r.ScenarioSeed)
+		placeholder += 8
 	}
 	query := fmt.Sprintf(`
-		INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, recipe_info, confidence_metric)
+		INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, recipe_info, confidence_metric, scenario_seed)
 		VALUES %s`,
 		table, strings.Join(values, ", "))
 

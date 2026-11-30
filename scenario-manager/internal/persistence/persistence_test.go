@@ -177,10 +177,10 @@ func TestProjectIdentValidation(t *testing.T) {
 	if _, err := ProjectIDByNamespaceAndName(ctx, db, "ns", ""); err == nil {
 		t.Fatal("empty project: want error")
 	}
-	if _, err := RegisterProject(ctx, db, "", "p"); err == nil {
+	if _, err := RegisterProject(ctx, db, "", "p", 123456789); err == nil {
 		t.Fatal("empty namespace: want error")
 	}
-	if _, err := RegisterProject(ctx, db, "ns", ""); err == nil {
+	if _, err := RegisterProject(ctx, db, "ns", "", 123456789); err == nil {
 		t.Fatal("empty project: want error")
 	}
 	if err := DeleteProjectByNamespaceAndName(ctx, db, "", "p"); err == nil {

@@ -165,14 +165,15 @@ type productionMessenger interface {
 
 // NewProductionDispatcher builds a Dispatcher with the production dependencies
 // bound to the alpha4 library: a DBProjectStore over the persistence store, a
-// registerProject closure over persistence.RegisterProject, and the three
+// registerProject closure over persistence.RegisterProject (carrying the
+// live-CR root seed supplied by the informer dispatch), and the three
 // canonical JetStream stream names from the NATS package for deletion-cleanup
 // purges. It is a convenience for the app wiring so the informer and the
 // dispatcher share the same store and DB.
 func NewProductionDispatcher(k8s client.Client, store persistence.Store, msg productionMessenger) *Dispatcher {
 	projectStore := lifecycle.DBProjectStore{Store: store}
-	d := NewDispatcher(k8s, projectStore, msg, func(ctx context.Context, namespace, project string) error {
-		_, err := persistence.RegisterProject(ctx, store, namespace, project)
+	d := NewDispatcher(k8s, projectStore, msg, func(ctx context.Context, namespace, project string, rootSeed int64) error {
+		_, err := persistence.RegisterProject(ctx, store, namespace, project, rootSeed)
 		return err
 	})
 	d.edsStreamName = nats.EDSStreamName

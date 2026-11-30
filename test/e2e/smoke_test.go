@@ -129,9 +129,9 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 	// in each entry table - the baseline ids 1-4 stay read-only), two
 	// recipes (parameterset_ids 5 and 6), and two scenarios per batch across
 	// two batches. Recipe 5 (arrival_rate 4, service_rate 8, run_duration
-	// 100, seed_policy 1005) carries the met-path scenarios (priority 1,
+	// 100, scenario_seed 1005) carries the met-path scenarios (priority 1,
 	// 40 reps - the met verdict lands single-wave); recipe 6 (arrival_rate
-	// 5, service_rate 9, run_duration 120, seed_policy 1006) carries the
+	// 5, service_rate 9, run_duration 120, scenario_seed 1006) carries the
 	// loop-path scenarios (priority 2, 1 rep - deterministically not-met on
 	// wave 1 via the degenerate n<2 rule, topped up by the PPS). No scenario
 	// references the seeded baseline rows 1-4.
@@ -146,7 +146,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			parameter string
 			value     int
 		}{
-			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"seed_policy", 1005},
+			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"scenario_seed", 1005},
 		} {
 			ids5[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
 			Expect(ids5[pair.parameter]).To(Equal(5), "the first %s entry must take id 5", pair.parameter)
@@ -155,14 +155,14 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			parameter string
 			value     int
 		}{
-			{"arrival_rate", 5}, {"service_rate", 9}, {"run_duration", 120}, {"seed_policy", 1006},
+			{"arrival_rate", 5}, {"service_rate", 9}, {"run_duration", 120}, {"scenario_seed", 1006},
 		} {
 			ids6[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
 			Expect(ids6[pair.parameter]).To(Equal(6), "the second %s entry must take id 6", pair.parameter)
 		}
-		recipe5 := edsAddRecipe(base, ids5["arrival_rate"], ids5["service_rate"], ids5["run_duration"], ids5["seed_policy"])
+		recipe5 := edsAddRecipe(base, ids5["arrival_rate"], ids5["service_rate"], ids5["run_duration"], ids5["scenario_seed"])
 		Expect(recipe5).To(Equal(5))
-		recipe6 := edsAddRecipe(base, ids6["arrival_rate"], ids6["service_rate"], ids6["run_duration"], ids6["seed_policy"])
+		recipe6 := edsAddRecipe(base, ids6["arrival_rate"], ids6["service_rate"], ids6["run_duration"], ids6["scenario_seed"])
 		Expect(recipe6).To(Equal(6))
 		// The two batch-1 scenarios: the met-path and the loop-path shapes.
 		edsAddScenario(base, 1, 40, 0.91, recipe5)
@@ -181,9 +181,9 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		Expect(queryDetailDatabase("SELECT id, value FROM public.arrival_rate ORDER BY id")).To(Equal("1|2\n2|3\n3|4\n4|5\n5|4\n6|5"))
 		Expect(queryDetailDatabase("SELECT id, value FROM public.service_rate ORDER BY id")).To(Equal("1|4\n2|5\n3|7\n4|8\n5|8\n6|9"))
 		Expect(queryDetailDatabase("SELECT id, value FROM public.run_duration ORDER BY id")).To(Equal("1|100\n2|120\n3|150\n4|180\n5|100\n6|120"))
-		Expect(queryDetailDatabase("SELECT id, value FROM public.seed_policy ORDER BY id")).To(Equal("1|1001\n2|1002\n3|1003\n4|1004\n5|1005\n6|1006"))
-		Expect(queryDetailDatabase("SELECT parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id FROM public.recipes ORDER BY parameterset_id")).To(Equal("1|1|1|1|1\n2|2|2|2|2\n3|3|3|3|3\n4|4|4|4|4\n5|5|5|5|5\n6|6|6|6|6"))
-		Expect(queryDetailDatabase("SELECT parameterset_id, arrival_rate, service_rate, run_duration, seed_policy FROM public.simulation_parameters ORDER BY parameterset_id")).To(Equal("1|2|4|100|1001\n2|3|5|120|1002\n3|4|7|150|1003\n4|5|8|180|1004\n5|4|8|100|1005\n6|5|9|120|1006"))
+		Expect(queryDetailDatabase("SELECT id, value FROM public.scenario_seed ORDER BY id")).To(Equal("1|1001\n2|1002\n3|1003\n4|1004\n5|1005\n6|1006"))
+		Expect(queryDetailDatabase("SELECT parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id FROM public.recipes ORDER BY parameterset_id")).To(Equal("1|1|1|1|1\n2|2|2|2|2\n3|3|3|3|3\n4|4|4|4|4\n5|5|5|5|5\n6|6|6|6|6"))
+		Expect(queryDetailDatabase("SELECT parameterset_id, arrival_rate, service_rate, run_duration, scenario_seed FROM public.simulation_parameters ORDER BY parameterset_id")).To(Equal("1|2|4|100|1001\n2|3|5|120|1002\n3|4|7|150|1003\n4|5|8|180|1004\n5|4|8|100|1005\n6|5|9|120|1006"))
 
 		// 4. Start Experiment (batch 1): the pre-flight passes, the
 		// availability handshake completes, and the two scenarios publish.
@@ -258,9 +258,29 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		}
 
 		writeDatabaseArtifact(queryDatabase(fmt.Sprintf(
-			"SELECT ss.id, ss.state, ss.priority, ss.number_of_reps, ss.recipe_info->>'parameterset_id' FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.id",
+			"SELECT ss.id, ss.state, ss.priority, ss.number_of_reps, ss.recipe_info->>'parameterset_id', ss.scenario_seed FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.id",
 			project,
 		)))
+
+		// The D1 seed-contract evidence: the single project row carries the
+		// canonical fixture root seed, and every batch-1 scenario row carries
+		// the scenario seed the EDS resolved from the saved Detail DB view
+		// (recipe 5 -> scenario_seed 1005, recipe 6 -> scenario_seed 1006, in
+		// scenario-id order).
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT root_seed FROM project WHERE project_name='%s'",
+				project,
+			))
+		}, 2*time.Minute, 2*time.Second).Should(Equal("123456789"),
+			"project.root_seed must be the canonical fixture root seed")
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.scenario_seed FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.id",
+				project,
+			))
+		}, 2*time.Minute, 2*time.Second).Should(Equal("1005\n1006"),
+			"batch-1 scenario seeds must be the EDS-published values in scenario order")
 	})
 
 	// Reference end-to-end smoke: the smoke path runs the real alpha4 reference
@@ -397,7 +417,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		// baseline rows 1-4), so the result assertions below verify the
 		// exact API-driven lookup parameters.
 		detailRow := queryDetailDatabase(fmt.Sprintf(
-			"SELECT arrival_rate, service_rate, run_duration, seed_policy FROM public.simulation_parameters WHERE parameterset_id=%s",
+			"SELECT arrival_rate, service_rate, run_duration, scenario_seed FROM public.simulation_parameters WHERE parameterset_id=%s",
 			parametersetID,
 		))
 		Expect(detailRow).NotTo(HavePrefix("query-error"))
@@ -407,7 +427,26 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		expectArrivalRate := detailParts[0]
 		expectServiceRate := detailParts[1]
 		expectRunDuration := detailParts[2]
-		expectSeedPolicy := detailParts[3]
+		expectScenarioSeed := detailParts[3]
+
+		// The Core DB seed evidence (the D1 seed contract): the driven
+		// scenario's persisted scenario_seed equals the Detail DB view value
+		// the EDS resolved and published, and the project row carries the
+		// single canonical root seed from the experiment spec.
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.scenario_seed FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.id=%s",
+				project, scenarioID,
+			))
+		}, 2*time.Minute, 2*time.Second).Should(Equal(expectScenarioSeed),
+			"scenario_status.scenario_seed must equal the Detail DB view value (%s) for scenario %s", expectScenarioSeed, scenarioID)
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT root_seed FROM project WHERE project_name='%s'",
+				project,
+			))
+		}, 2*time.Minute, 2*time.Second).Should(Equal("123456789"),
+			"project.root_seed must be the canonical fixture root seed")
 
 		// 6. Query scenario_<id>_results from the Result DB and assert exactly
 		// number_of_reps rows in the no-failure path.
@@ -418,11 +457,14 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		Expect(rowCountRaw).To(Equal(strconv.Itoa(numberOfReps)),
 			"%s row count != number_of_reps (%d); table: %s", resultTable, numberOfReps, resultTable)
 
-		// Each row must carry parameterset_id, the four lookup parameters, the
-		// derived effective_seed, and the result fields. effective_seed must
-		// be distinct across the normal no-retry repetitions.
+		// Each row must carry parameterset_id, the three lookup parameters,
+		// the derived effective_seed, and the result fields. The transitional
+		// result carries no seed field (the scenario seed lives in the Core
+		// DB; the final provenance fields arrive with the base-image
+		// derivation). effective_seed must be distinct across the normal
+		// no-retry repetitions.
 		resultRows := queryResultDatabase(fmt.Sprintf(
-			"SELECT result->>'parameterset_id', result->>'arrival_rate', result->>'service_rate', result->>'run_duration', result->>'seed_policy', result->>'effective_seed', result->>'completed_customers', result->>'mean_wait_time' FROM %s ORDER BY id",
+			"SELECT result->>'parameterset_id', result->>'arrival_rate', result->>'service_rate', result->>'run_duration', result->>'effective_seed', result->>'completed_customers', result->>'mean_wait_time' FROM %s ORDER BY id",
 			resultTable,
 		))
 		Expect(resultRows).NotTo(HavePrefix("query-error"))
@@ -433,18 +475,17 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		effectiveSeeds := map[string]struct{}{}
 		for _, row := range rows {
 			cols := strings.Split(row, "|")
-			Expect(cols).To(HaveLen(8), "result row missing expected fields: %q", row)
+			Expect(cols).To(HaveLen(7), "result row missing expected fields: %q", row)
 			Expect(cols[0]).To(Equal(parametersetID), "parameterset_id mismatch: got %q want %q", cols[0], parametersetID)
 			Expect(cols[1]).To(Equal(expectArrivalRate), "arrival_rate mismatch: got %q want %q", cols[1], expectArrivalRate)
 			Expect(cols[2]).To(Equal(expectServiceRate), "service_rate mismatch: got %q want %q", cols[2], expectServiceRate)
 			Expect(cols[3]).To(Equal(expectRunDuration), "run_duration mismatch: got %q want %q", cols[3], expectRunDuration)
-			Expect(cols[4]).To(Equal(expectSeedPolicy), "seed_policy mismatch: got %q want %q", cols[4], expectSeedPolicy)
-			Expect(cols[5]).NotTo(BeEmpty(), "effective_seed must be present: %q", row)
-			Expect(cols[6]).NotTo(BeEmpty(), "completed_customers must be present: %q", row)
-			Expect(cols[7]).NotTo(BeEmpty(), "mean_wait_time must be present: %q", row)
-			Expect(effectiveSeeds).NotTo(HaveKey(cols[5]),
-				"effective_seed %q is not distinct across repetitions", cols[5])
-			effectiveSeeds[cols[5]] = struct{}{}
+			Expect(cols[4]).NotTo(BeEmpty(), "effective_seed must be present: %q", row)
+			Expect(cols[5]).NotTo(BeEmpty(), "completed_customers must be present: %q", row)
+			Expect(cols[6]).NotTo(BeEmpty(), "mean_wait_time must be present: %q", row)
+			Expect(effectiveSeeds).NotTo(HaveKey(cols[4]),
+				"effective_seed %q is not distinct across repetitions", cols[4])
+			effectiveSeeds[cols[4]] = struct{}{}
 		}
 		Expect(effectiveSeeds).To(HaveLen(numberOfReps),
 			"expected %d distinct effective seeds, got %d", numberOfReps, len(effectiveSeeds))
@@ -1280,7 +1321,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			parameter string
 			value     int
 		}{
-			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"seed_policy", 1005},
+			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"scenario_seed", 1005},
 		} {
 			ids5[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
 			Expect(ids5[pair.parameter]).To(Equal(5))
@@ -1289,13 +1330,13 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			parameter string
 			value     int
 		}{
-			{"arrival_rate", 5}, {"service_rate", 9}, {"run_duration", 120}, {"seed_policy", 1006},
+			{"arrival_rate", 5}, {"service_rate", 9}, {"run_duration", 120}, {"scenario_seed", 1006},
 		} {
 			ids6[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
 			Expect(ids6[pair.parameter]).To(Equal(6))
 		}
-		recipe5 := edsAddRecipe(base, ids5["arrival_rate"], ids5["service_rate"], ids5["run_duration"], ids5["seed_policy"])
-		recipe6 := edsAddRecipe(base, ids6["arrival_rate"], ids6["service_rate"], ids6["run_duration"], ids6["seed_policy"])
+		recipe5 := edsAddRecipe(base, ids5["arrival_rate"], ids5["service_rate"], ids5["run_duration"], ids5["scenario_seed"])
+		recipe6 := edsAddRecipe(base, ids6["arrival_rate"], ids6["service_rate"], ids6["run_duration"], ids6["scenario_seed"])
 		Expect(recipe5).To(Equal(5))
 		Expect(recipe6).To(Equal(6))
 		edsAddScenario(base, 1, 40, 0.91, recipe5)
@@ -1817,14 +1858,14 @@ func edsAddEntry(base, parameter string, value int) int {
 
 // edsAddRecipe posts POST /api/recipes and returns the EDS-assigned
 // parameterset_id (>= 5).
-func edsAddRecipe(base string, arrivalRateID, serviceRateID, runDurationID, seedPolicyID int) int {
+func edsAddRecipe(base string, arrivalRateID, serviceRateID, runDurationID, scenarioSeedID int) int {
 	code, data := edsDo(base, http.MethodPost, "/api/recipes", map[string]any{
-		"arrival_rate_id": arrivalRateID,
-		"service_rate_id": serviceRateID,
-		"run_duration_id": runDurationID,
-		"seed_policy_id":  seedPolicyID,
+		"arrival_rate_id":  arrivalRateID,
+		"service_rate_id":  serviceRateID,
+		"run_duration_id":  runDurationID,
+		"scenario_seed_id": scenarioSeedID,
 	})
-	Expect(code).To(Equal(http.StatusOK), "POST /api/recipes (%d,%d,%d,%d) refused (HTTP %d): %s", arrivalRateID, serviceRateID, runDurationID, seedPolicyID, code, data)
+	Expect(code).To(Equal(http.StatusOK), "POST /api/recipes (%d,%d,%d,%d) refused (HTTP %d): %s", arrivalRateID, serviceRateID, runDurationID, scenarioSeedID, code, data)
 	var out struct {
 		ParametersetID int `json:"parameterset_id"`
 	}

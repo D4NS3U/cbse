@@ -17,10 +17,12 @@ package nats
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
 	"github.com/D4NS3U/cbse/scenario-manager/internal/communication"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/persistence"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/subject"
 	natsgo "github.com/nats-io/nats.go"
@@ -81,6 +83,15 @@ func (c *EDSBatchConsumer) Start(ctx context.Context) error {
 // silent-discard behavior). It is pure with respect to the transport: it takes
 // the raw subject and payload and returns the decision and ack, so it can be
 // unit-tested without a NATS server.
+//
+// Permanent poison (ACK, no insert): invalid subject shape, invalid identity
+// tokens, subject/payload mismatch, an out-of-range number_of_reps, or a
+// scenario_seed in a missing, null, string, fractional, negative, or
+// out-of-range form (the strict wire decode refuses it). An admitted
+// experiment without a root seed (legacy stored data) is also permanent
+// poison: there is no rootless project-row creation path. A terminal
+// experiment is ACK-and-discard; an unavailable experiment or a transient
+// dependency failure is NAK.
 func (c *EDSBatchConsumer) HandleEDSBatch(ctx context.Context, subjectStr string, data []byte) (deliveryDecision, communication.ScenarioBatchAck, error) {
 	parsed, err := subject.Parse(subjectStr)
 	if err != nil {
@@ -113,9 +124,14 @@ func (c *EDSBatchConsumer) HandleEDSBatch(ctx context.Context, subjectStr string
 
 	// Lifecycle gate: a terminal experiment is ACK-and-discard; an unavailable
 	// experiment is NAK; an admitted experiment takes the finalization-aware
-	// intake below.
-	decision, err := c.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
+	// intake below. An admitted experiment without a root seed (legacy stored
+	// data) is permanent poison: there is no rootless project-row creation
+	// path, and retrying cannot change the live CR.
+	decision, rootSeed, err := c.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
 	if err != nil {
+		if errors.Is(err, lifecycle.ErrRootSeedAbsent) {
+			return decisionACK, communication.ScenarioBatchAck{}, fmt.Errorf("admitted experiment has no root seed (legacy data fails closed): %w", err)
+		}
 		return decisionNAK, communication.ScenarioBatchAck{}, fmt.Errorf("fetch experiment for gate: %w", err)
 	}
 	if decision.IsTerminal() {
@@ -133,6 +149,7 @@ func (c *EDSBatchConsumer) HandleEDSBatch(ctx context.Context, subjectStr string
 			NumberOfReps:     s.NumberOfReps,
 			RecipeInfo:       s.RecipeInfo,
 			ConfidenceMetric: s.ConfidenceMetric,
+			ScenarioSeed:     s.ScenarioSeed,
 		})
 	}
 
@@ -144,13 +161,16 @@ func (c *EDSBatchConsumer) HandleEDSBatch(ctx context.Context, subjectStr string
 		inserted := 0
 		if len(records) > 0 {
 			var err error
-			inserted, err = c.a.insertBatch(ctx, namespace, project, records)
+			inserted, err = c.a.insertBatch(ctx, namespace, project, rootSeed, records)
 			if err != nil {
-				// Transient database failure: NAK for redelivery.
+				// Transient database failure (or a root-seed mismatch): NAK for
+				// redelivery. A mismatch is permanent for this payload, but the
+				// insertBatch seam reports it indistinguishably from a transient
+				// failure; the delivery's bounded redeliveries end in discard.
 				return decisionNAK, communication.ScenarioBatchAck{}, fmt.Errorf("insert final scenario batch: %w", err)
 			}
 		}
-		if err := c.a.markFinalized(ctx, namespace, project); err != nil {
+		if err := c.a.markFinalized(ctx, namespace, project, rootSeed); err != nil {
 			return decisionNAK, communication.ScenarioBatchAck{}, fmt.Errorf("mark project finalized: %w", err)
 		}
 		return decisionACK, insertedBatchAck(batch, inserted), nil
@@ -175,7 +195,7 @@ func (c *EDSBatchConsumer) HandleEDSBatch(ctx context.Context, subjectStr string
 	}
 
 	// Not finalized: the landed insert path.
-	inserted, err := c.a.insertBatch(ctx, namespace, project, records)
+	inserted, err := c.a.insertBatch(ctx, namespace, project, rootSeed, records)
 	if err != nil {
 		// Transient database failure: NAK for redelivery.
 		return decisionNAK, communication.ScenarioBatchAck{}, fmt.Errorf("insert scenario batch: %w", err)

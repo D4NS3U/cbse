@@ -21,13 +21,14 @@ import result
 
 class TestResult(unittest.TestCase):
     def _scenario(self):
+        # The baked scenario.json no longer carries a seed
+        # (transitional W1/W2 state, decision msg_a5e124c5ecc0).
         return {
             "scenario_id": 7,
             "parameterset_id": 5,
             "arrival_rate": 10,
             "service_rate": 12,
             "run_duration": 100,
-            "seed_policy": "stable-seed",
         }
 
     def test_build_result_has_exact_fields(self):
@@ -40,7 +41,6 @@ class TestResult(unittest.TestCase):
         self.assertEqual(rec["arrival_rate"], 10)
         self.assertEqual(rec["service_rate"], 12)
         self.assertEqual(rec["run_duration"], 100)
-        self.assertEqual(rec["seed_policy"], "stable-seed")
         self.assertEqual(rec["effective_seed"], 12345)
         self.assertEqual(rec["completed_customers"], 8)
         self.assertEqual(rec["mean_wait_time"], 0.25)
@@ -50,6 +50,13 @@ class TestResult(unittest.TestCase):
         self.assertNotIn("scenario_id", rec)
         self.assertNotIn("host", rec)
         self.assertNotIn("password", rec)
+
+    def test_build_result_carries_no_seed_fields(self):
+        # The retired seed_policy field and any scenario/root seed field are
+        # absent from the transitional record; only effective_seed remains.
+        rec = result.build_result(self._scenario(), 0, 0.0, 1)
+        seed_like = [k for k in rec if "seed" in k]
+        self.assertEqual(seed_like, ["effective_seed"])
 
 
 if __name__ == "__main__":

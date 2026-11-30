@@ -68,7 +68,7 @@ type Dispatcher struct {
 	k8s             client.Client
 	store           lifecycle.ProjectStore
 	msg             lifecycle.MessagingCleaner
-	registerProject func(ctx context.Context, namespace, project string) error
+	registerProject func(ctx context.Context, namespace, project string, rootSeed int64) error
 	cadence         time.Duration
 	// edsStreamName and translatorStreamName are the canonical JetStream stream
 	// names passed to lifecycle.RunDeletionCleanup for the subject-filtered
@@ -93,7 +93,7 @@ type Dispatcher struct {
 // NewDispatcher constructs a Dispatcher. rootCtx is used to derive per-action
 // retry contexts so shutdown cancels every in-flight retry. It must be set
 // (via SetRootContext) before any event is dispatched.
-func NewDispatcher(k8s client.Client, store lifecycle.ProjectStore, msg lifecycle.MessagingCleaner, registerProject func(context.Context, string, string) error) *Dispatcher {
+func NewDispatcher(k8s client.Client, store lifecycle.ProjectStore, msg lifecycle.MessagingCleaner, registerProject func(context.Context, string, string, int64) error) *Dispatcher {
 	return &Dispatcher{
 		k8s:             k8s,
 		store:           store,
@@ -123,9 +123,10 @@ func (d *Dispatcher) SetRootContext(ctx context.Context) {
 }
 
 // HandleAdd processes an informer add event. For a non-deleting experiment it
-// installs the SM finalizer, re-gets the object, and registers the project
-// idempotently; if the re-get shows deletion has begun it runs deletion cleanup
-// instead and does not register. A nil or type-mismatched object is ignored.
+// installs the SM finalizer, re-gets the object, reads and validates the live
+// root seed, and registers the project idempotently with that seed; if the
+// re-get shows deletion has begun it runs deletion cleanup instead and does
+// not register. A nil or type-mismatched object is ignored.
 func (d *Dispatcher) HandleAdd(obj interface{}) {
 	exp, ok := obj.(*experimentalpha4.SimulationExperiment)
 	if !ok || exp == nil {
@@ -145,7 +146,15 @@ func (d *Dispatcher) HandleAdd(obj interface{}) {
 		d.dispatch(current, lifecycle.ActionDeletionCleanup)
 		return
 	}
-	if err := d.registerProject(ctx, current.Namespace, current.Name); err != nil {
+	// The root seed is sourced from the live (re-got) experiment so the
+	// persisted scientific identity always comes from the live object;
+	// missing legacy data (nil randomness/rootSeed) fails closed.
+	rootSeed, err := lifecycle.RootSeedOf(current)
+	if err != nil {
+		log.Printf("alpha4 informer add: root seed %s/%s: %v", current.Namespace, current.Name, err)
+		return
+	}
+	if err := d.registerProject(ctx, current.Namespace, current.Name, rootSeed); err != nil {
 		log.Printf("alpha4 informer add: register project %s/%s: %v", current.Namespace, current.Name, err)
 		return
 	}

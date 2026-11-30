@@ -23,16 +23,27 @@ import (
 // +kubebuilder:object:generate=true
 
 // SimulationExperimentSpec defines the desired state of an alpha4 experiment:
-// the detail and result PostgreSQL databases, the translator, and the three
+// the detail and result PostgreSQL databases, the translator, the three
 // scenario services (post-processing, experimental-design, and an optional
-// runner). The detailDatabase and resultDatabase fields are immutable after
-// creation (enforced by CEL); to change either, delete and recreate the
+// runner), and the required deterministic replication-stream randomness
+// coordinates. The detailDatabase and resultDatabase fields are immutable
+// after creation (enforced by CEL); to change either, delete and recreate the
 // SimulationExperiment so an in-flight experiment's data sources cannot move.
 // +kubebuilder:validation:XValidation:rule="self.detailDatabase == oldSelf.detailDatabase",message="spec.detailDatabase is immutable; delete and recreate the SimulationExperiment"
 // +kubebuilder:validation:XValidation:rule="self.resultDatabase == oldSelf.resultDatabase",message="spec.resultDatabase is immutable; delete and recreate the SimulationExperiment"
 type SimulationExperimentSpec struct {
 	// +kubebuilder:validation:Required
 	DetailDatabase DatabaseSpec `json:"detailDatabase"`
+
+	// Randomness pins the experiment's deterministic replication-stream
+	// identity: the required immutable root seed. It is required for newly
+	// admitted objects and immutable after creation (enforced by CEL);
+	// delete and recreate the SimulationExperiment to change it. A missing
+	// legacy value stays observable as a nil RootSeed and fails closed in
+	// the Scenario Manager instead of being treated as an explicit zero.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.randomness is immutable; delete and recreate the SimulationExperiment"
+	Randomness RandomnessSpec `json:"randomness"`
 
 	// +kubebuilder:validation:Required
 	ResultDatabase DatabaseSpec `json:"resultDatabase"`
@@ -55,6 +66,25 @@ type SimulationExperimentSpec struct {
 	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
 	// +kubebuilder:default=ClusterIP
 	DefaultServiceType ServiceType `json:"defaultServiceType,omitempty"`
+}
+
+// RandomnessSpec carries the experiment's deterministic replication-stream
+// root seed. The root seed is the experiment-level scientific identity the
+// Scenario Manager snapshots into the Core DB project row; together with the
+// per-scenario scenario seed and the replication index it deterministically
+// fixes every replication's random-number stream.
+//
+// +kubebuilder:validation:Required
+type RandomnessSpec struct {
+	// Required; 0..math.MaxInt64. Zero and MaxInt64 are valid root seeds.
+	// The pointer keeps a missing legacy value observable as nil so the
+	// Scenario Manager can fail closed instead of inventing a seed. The range
+	// is enforced with a CEL rule (not the Maximum/Minimum markers) because
+	// MaxInt64 is not exactly representable through the marker numeric
+	// pipeline and would be corrupted in the generated CRD.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="self >= 0 && self <= 9223372036854775807",message="spec.randomness.rootSeed must be in 0..9223372036854775807 (0..MaxInt64)"
+	RootSeed *int64 `json:"rootSeed"`
 }
 
 // ServiceType selects how a component Service is exposed on the cluster. It

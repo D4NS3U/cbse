@@ -38,12 +38,15 @@ func FinalizationTable() string { return FinalizationTableDefault }
 // The pair is registered with RegisterProject first: a finalization batch may
 // arrive for a not-yet-registered project (the finalization-only batch shape
 // carries no scenarios, and InsertScenarioBatch registers its project only as
-// a side effect of inserting at least one record). The marker row references
-// the project row with ON DELETE CASCADE, so its lifecycle follows the
+// a side effect of inserting at least one record). Registration follows the
+// same root-seed rule as scenario intake: a new row stores the supplied root
+// seed, and a conflict is idempotent only for an equal stored seed. There is
+// no rootless project-row creation path. The marker row references the
+// project row with ON DELETE CASCADE, so its lifecycle follows the
 // project's: DeleteProjectByNamespaceAndName removes the marker with the
 // project.
-func MarkFinalized(ctx context.Context, db DB, namespace, project string) error {
-	projectID, err := RegisterProject(ctx, db, namespace, project)
+func MarkFinalized(ctx context.Context, db DB, namespace, project string, rootSeed int64) error {
+	projectID, err := RegisterProject(ctx, db, namespace, project, rootSeed)
 	if err != nil {
 		return fmt.Errorf("mark project %s/%s finalized: %w", namespace, project, err)
 	}

@@ -16,10 +16,12 @@
 // against the checked-in initialization SQL so the ruled R2 design-layer
 // contract stays in lockstep with the repository-owned SQL: the four
 // per-parameter entry tables (arrival_rate, service_rate, run_duration,
-// seed_policy) with their id/value columns and CHECK constraints, the
+// scenario_seed) with their id/value columns and CHECK constraints (the
+// scenario_seed entry table is BIGINT end to end, accepted range
+// 0..9223372036854775807), the
 // recipes locator table (one foreign key per parameter), the
-// simulation_parameters view over their join with the exact legacy
-// projection, the explicit grants (the Translator's SELECT on the view and
+// simulation_parameters view over their join with the exact
+// renamed projection, the explicit grants (the Translator's SELECT on the view and
 // the EDS user's write access on the entry and recipes tables), and the four
 // immutable baseline rows (ids 1-4, read-only; the EDS id-space starts at 5).
 // The tests skip when the reference SQL file is absent.
@@ -59,7 +61,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS public.arrival_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));",
 		"CREATE TABLE IF NOT EXISTS public.service_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));",
 		"CREATE TABLE IF NOT EXISTS public.run_duration (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));",
-		"CREATE TABLE IF NOT EXISTS public.seed_policy  (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value >= 0));",
+		"CREATE TABLE IF NOT EXISTS public.scenario_seed (id BIGINT PRIMARY KEY CHECK (id > 0), value BIGINT NOT NULL CHECK (value >= 0));",
 	} {
 		if !strings.Contains(sql, table) {
 			t.Fatalf("missing entry table DDL: %q", table)
@@ -74,7 +76,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 		"arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),",
 		"service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),",
 		"run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),",
-		"seed_policy_id  INTEGER NOT NULL REFERENCES public.seed_policy(id)",
+		"scenario_seed_id  BIGINT NOT NULL REFERENCES public.scenario_seed(id)",
 	} {
 		if !strings.Contains(sql, line) {
 			t.Fatalf("missing recipes locator line: %q", line)
@@ -82,7 +84,9 @@ func TestSimulationParametersSchema(t *testing.T) {
 	}
 
 	// The view over recipes joined with the entry tables, with the exact
-	// legacy projection (the Translator's landed lookup is view-transparent).
+	// renamed projection (the scenario_seed column stays for the EDS's
+	// saved-view resolution; the Translator's landed lookup selects only the
+	// three model parameters and is view-transparent).
 	if !strings.Contains(sql, "CREATE OR REPLACE VIEW public.simulation_parameters AS") {
 		t.Fatal("must create the public.simulation_parameters view")
 	}
@@ -91,7 +95,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 		"a.value AS arrival_rate,",
 		"s.value AS service_rate,",
 		"d.value AS run_duration,",
-		"p.value AS seed_policy",
+		"p.value AS scenario_seed",
 	} {
 		if !strings.Contains(sql, col) {
 			t.Fatalf("missing view projection column: %q", col)
@@ -101,7 +105,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 		"JOIN public.arrival_rate a ON a.id = r.arrival_rate_id",
 		"JOIN public.service_rate  s ON s.id = r.service_rate_id",
 		"JOIN public.run_duration  d ON d.id = r.run_duration_id",
-		"JOIN public.seed_policy   p ON p.id = r.seed_policy_id",
+		"JOIN public.scenario_seed   p ON p.id = r.scenario_seed_id",
 	} {
 		if !strings.Contains(sql, join) {
 			t.Fatalf("missing view join: %q", join)
@@ -121,7 +125,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 		"GRANT SELECT, INSERT, UPDATE ON TABLE public.arrival_rate TO CURRENT_USER;",
 		"GRANT SELECT, INSERT, UPDATE ON TABLE public.service_rate TO CURRENT_USER;",
 		"GRANT SELECT, INSERT, UPDATE ON TABLE public.run_duration TO CURRENT_USER;",
-		"GRANT SELECT, INSERT, UPDATE ON TABLE public.seed_policy TO CURRENT_USER;",
+		"GRANT SELECT, INSERT, UPDATE ON TABLE public.scenario_seed TO CURRENT_USER;",
 		"GRANT SELECT, INSERT, UPDATE ON TABLE public.recipes TO CURRENT_USER;",
 	} {
 		if !strings.Contains(sql, table) {
@@ -132,7 +136,7 @@ func TestSimulationParametersSchema(t *testing.T) {
 
 // TestSimulationParametersRows asserts the four immutable baseline rows in
 // each of the five tables (ids 1-4, read-only in all five tables) with the
-// exact column ordering of the INSERTs. The view computes the legacy rows
+// exact column ordering of the INSERTs. The view computes the baseline rows
 // exactly; no EDS row (id >= 5) is seeded.
 func TestSimulationParametersRows(t *testing.T) {
 	sql := readSQL(t)
@@ -153,13 +157,13 @@ func TestSimulationParametersRows(t *testing.T) {
     (2, 120),
     (3, 150),
     (4, 180);`,
-		"public.seed_policy": `INSERT INTO public.seed_policy (id, value) VALUES
+		"public.scenario_seed": `INSERT INTO public.scenario_seed (id, value) VALUES
     (1, 1001),
     (2, 1002),
     (3, 1003),
     (4, 1004);`,
 		"public.recipes": `INSERT INTO public.recipes
-    (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id)
+    (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id)
 VALUES
     (1, 1, 1, 1, 1),
     (2, 2, 2, 2, 2),

@@ -28,27 +28,27 @@ func TestInsertScenarioBatchValidation(t *testing.T) {
 	var db DB
 
 	// Empty namespace or project is rejected without a DB round-trip.
-	if _, err := InsertScenarioBatch(ctx, db, "", "proj", nil); err == nil {
+	if _, err := InsertScenarioBatch(ctx, db, "", "proj", 123456789, nil); err == nil {
 		t.Fatal("empty namespace: want error")
 	}
-	if _, err := InsertScenarioBatch(ctx, db, "ns", "", nil); err == nil {
+	if _, err := InsertScenarioBatch(ctx, db, "ns", "", 123456789, nil); err == nil {
 		t.Fatal("empty project: want error")
 	}
-	if _, err := InsertScenarioBatch(ctx, db, "   ", "proj", nil); err == nil {
+	if _, err := InsertScenarioBatch(ctx, db, "   ", "proj", 123456789, nil); err == nil {
 		t.Fatal("blank namespace: want error")
 	}
 
 	// A nil DB with valid namespace/project is rejected before SQL access.
-	if _, err := InsertScenarioBatch(ctx, db, "ns", "proj", []ScenarioIntakeRecord{{Priority: 1, NumberOfReps: 1}}); err == nil {
+	if _, err := InsertScenarioBatch(ctx, db, "ns", "proj", 123456789, []ScenarioIntakeRecord{{Priority: 1, NumberOfReps: 1, ScenarioSeed: 1006}}); err == nil {
 		t.Fatal("nil db with records: want error")
 	}
 
 	// An empty record slice short-circuits to (0, nil) without touching the DB.
-	got, err := InsertScenarioBatch(ctx, db, "ns", "proj", nil)
+	got, err := InsertScenarioBatch(ctx, db, "ns", "proj", 123456789, nil)
 	if err != nil || got != 0 {
 		t.Fatalf("empty records: want (0, nil); got (%d, %v)", got, err)
 	}
-	got, err = InsertScenarioBatch(ctx, db, "ns", "proj", []ScenarioIntakeRecord{})
+	got, err = InsertScenarioBatch(ctx, db, "ns", "proj", 123456789, []ScenarioIntakeRecord{})
 	if err != nil || got != 0 {
 		t.Fatalf("empty record slice: want (0, nil); got (%d, %v)", got, err)
 	}
@@ -60,8 +60,9 @@ func TestInsertScenarioBatchValidation(t *testing.T) {
 		NumberOfReps:     3,
 		RecipeInfo:       json.RawMessage(`{"k":"v"}`),
 		ConfidenceMetric: nil,
+		ScenarioSeed:     1007,
 	}
-	if rec.Priority != 2 || rec.NumberOfReps != 3 {
+	if rec.Priority != 2 || rec.NumberOfReps != 3 || rec.ScenarioSeed != 1007 {
 		t.Fatal("record field mapping sanity check failed")
 	}
 }

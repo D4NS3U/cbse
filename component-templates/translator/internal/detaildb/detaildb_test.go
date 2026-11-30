@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -83,10 +84,12 @@ type fakeConn struct {
 	execErr error
 	queryFn func() (Rows, error)
 	closes  int
+	lastSQL string
 }
 
 func (c *fakeConn) Exec(context.Context, string, ...any) error { return c.execErr }
-func (c *fakeConn) Query(context.Context, string, ...any) (Rows, error) {
+func (c *fakeConn) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	c.lastSQL = sql
 	return c.queryFn()
 }
 func (c *fakeConn) Close(context.Context) error { c.closes++; return nil }
@@ -132,7 +135,7 @@ func setShortDelay(t *testing.T) {
 }
 
 func TestLookupSuccessOneRow(t *testing.T) {
-	rows := &fakeRows{rows: [][]any{{2, 4, 100, 1001}}}
+	rows := &fakeRows{rows: [][]any{{2, 4, 100}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connWith(func() (Rows, error) { return rows, nil }),
 	}}
@@ -140,12 +143,38 @@ func TestLookupSuccessOneRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lookup err = %v", err)
 	}
-	want := LookupResult{ArrivalRate: 2, ServiceRate: 4, RunDuration: 100, SeedPolicy: 1001}
+	// The model-parameter lookup returns only the three model parameters;
+	// the scenario seed is not part of the lookup result (it travels on the
+	// EDS wire and is persisted by the Scenario Manager).
+	want := LookupResult{ArrivalRate: 2, ServiceRate: 4, RunDuration: 100}
 	if res != want {
 		t.Fatalf("Lookup = %+v, want %+v", res, want)
 	}
 	if c.calls != 1 {
 		t.Fatalf("connects = %d, want 1", c.calls)
+	}
+}
+
+// TestLookupSQLExcludesScenarioSeed proves the predefined lookup statement no
+// longer selects a seed column: the seed is not a model parameter of the
+// lookup, and the generated scenario file carries no second seed copy.
+func TestLookupSQLExcludesScenarioSeed(t *testing.T) {
+	rows := &fakeRows{rows: [][]any{{2, 4, 100}}}
+	var seen *fakeConn
+	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
+		func(context.Context, string, int32, string, string, string) (Conn, error) {
+			seen = &fakeConn{queryFn: func() (Rows, error) { return rows, nil }}
+			return seen, nil
+		},
+	}}
+	if _, err := Lookup(context.Background(), sampleDB(), 1, testResolver{}, c); err != nil {
+		t.Fatalf("Lookup err = %v", err)
+	}
+	if seen == nil || strings.Contains(seen.lastSQL, "seed") {
+		t.Fatalf("lookup SQL must not select a seed column, got %q", seen.lastSQL)
+	}
+	if !strings.Contains(seen.lastSQL, "public.simulation_parameters") {
+		t.Fatalf("lookup SQL must target the renamed Detail DB view: %q", seen.lastSQL)
 	}
 }
 
@@ -163,7 +192,7 @@ func TestLookupNoRowPermanent(t *testing.T) {
 }
 
 func TestLookupMultipleRowsPermanent(t *testing.T) {
-	rows := &fakeRows{rows: [][]any{{2, 4, 100, 1001}, {3, 5, 120, 1002}}}
+	rows := &fakeRows{rows: [][]any{{2, 4, 100}, {3, 5, 120}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connWith(func() (Rows, error) { return rows, nil }),
 	}}
@@ -177,7 +206,7 @@ func TestLookupMultipleRowsPermanent(t *testing.T) {
 }
 
 func TestLookupNULLPermanent(t *testing.T) {
-	rows := &fakeRows{rows: [][]any{{2, nil, 100, 1001}}}
+	rows := &fakeRows{rows: [][]any{{2, nil, 100}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connWith(func() (Rows, error) { return rows, nil }),
 	}}
@@ -191,7 +220,7 @@ func TestLookupNULLPermanent(t *testing.T) {
 }
 
 func TestLookupConstraintViolationPermanent(t *testing.T) {
-	rows := &fakeRows{rows: [][]any{{0, 4, 100, 1001}}}
+	rows := &fakeRows{rows: [][]any{{0, 4, 100}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connWith(func() (Rows, error) { return rows, nil }),
 	}}
@@ -206,7 +235,7 @@ func TestLookupConstraintViolationPermanent(t *testing.T) {
 
 func TestLookupTransientRetryThenSuccess(t *testing.T) {
 	setShortDelay(t)
-	good := &fakeRows{rows: [][]any{{2, 4, 100, 1001}}}
+	good := &fakeRows{rows: [][]any{{2, 4, 100}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connWith(func() (Rows, error) { return nil, pgErr("08001") }),
 		connWith(func() (Rows, error) { return good, nil }),
@@ -255,7 +284,7 @@ func TestLookupPermanentNoRetry(t *testing.T) {
 
 func TestLookupConnectFailureRetries(t *testing.T) {
 	setShortDelay(t)
-	good := &fakeRows{rows: [][]any{{2, 4, 100, 1001}}}
+	good := &fakeRows{rows: [][]any{{2, 4, 100}}}
 	c := &scriptedConnector{connects: []func(context.Context, string, int32, string, string, string) (Conn, error){
 		connErr(errors.New("connection refused")),
 		connWith(func() (Rows, error) { return good, nil }),

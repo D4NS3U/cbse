@@ -141,6 +141,27 @@ func TestAlpha4CRDIsIsolatedAndStructural(t *testing.T) {
 
 	root := version.Schema.OpenAPIV3Schema
 	spec := requiredProperty(t, root, "spec")
+	randomness := requiredProperty(t, spec, "randomness")
+	requireSchemaRequired(t, spec, "randomness")
+	requireSchemaRequired(t, randomness, "rootSeed")
+	rootSeed := requiredProperty(t, randomness, "rootSeed")
+	if rootSeed.Format != "int64" {
+		t.Fatalf("randomness.rootSeed format = %q, want int64", rootSeed.Format)
+	}
+	// The 0..MaxInt64 range is enforced by a CEL rule, not Minimum/Maximum:
+	// MaxInt64 is not exactly representable through the marker numeric
+	// pipeline, so a Maximum marker would be corrupted in the generated CRD
+	// (and wrap to a negative constraint on some API-server versions).
+	if rootSeed.Minimum != nil || rootSeed.Maximum != nil {
+		t.Fatalf("randomness.rootSeed must use a CEL range rule, not Minimum/Maximum: min=%v max=%v", rootSeed.Minimum, rootSeed.Maximum)
+	}
+	if !hasValidation(rootSeed, "self >= 0 && self <= 9223372036854775807", "must be in 0..9223372036854775807") {
+		t.Fatal("randomness.rootSeed is missing the 0..MaxInt64 CEL range validation")
+	}
+	if !hasValidation(randomness, "self == oldSelf", "spec.randomness is immutable") {
+		t.Fatal("randomness is missing the whole-object immutability validation")
+	}
+
 	translator := requiredProperty(t, spec, "translator")
 	requireSchemaRequired(t, translator, "image", "repository", "baseimage", "builderImage", "registryAuthSecretRef")
 
@@ -416,6 +437,77 @@ func TestImmutableOptionalFieldPresence(t *testing.T) {
 	}
 }
 
+func TestRandomnessRequirednessAndRootSeedRange(t *testing.T) {
+	// spec.randomness is required: removing the whole object is rejected.
+	resource := newExperiment(nextName("randomness-missing"))
+	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(resource)
+	if err != nil {
+		t.Fatalf("convert experiment to unstructured: %v", err)
+	}
+	unstructured.RemoveNestedField(raw, "spec", "randomness")
+	_, err = testDynamic.Resource(simulationExperimentGVR()).Namespace(testNamespace).Create(
+		context.Background(), &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "randomness") {
+		t.Fatalf("missing spec.randomness error = %v, want required-field rejection", err)
+	}
+
+	// spec.randomness.rootSeed is required: removing only the seed is rejected.
+	resource = newExperiment(nextName("rootseed-missing"))
+	raw, err = runtime.DefaultUnstructuredConverter.ToUnstructured(resource)
+	if err != nil {
+		t.Fatalf("convert experiment to unstructured: %v", err)
+	}
+	unstructured.RemoveNestedField(raw, "spec", "randomness", "rootSeed")
+	_, err = testDynamic.Resource(simulationExperimentGVR()).Namespace(testNamespace).Create(
+		context.Background(), &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "rootSeed") {
+		t.Fatalf("missing spec.randomness.rootSeed error = %v, want required-field rejection", err)
+	}
+
+	// The range is 0..math.MaxInt64: both endpoints are admitted.
+	for _, seed := range []int64{0, 123456789, 9223372036854775807} {
+		resource := newExperiment(nextName("seed"))
+		resource.Spec.Randomness.RootSeed = int64Pointer(seed)
+		if err := testClient.Create(context.Background(), resource); err != nil {
+			t.Fatalf("root seed %d rejected: %v", seed, err)
+		}
+	}
+
+	// Below the range is rejected.
+	resource = newExperiment(nextName("seed-negative"))
+	resource.Spec.Randomness.RootSeed = int64Pointer(-1)
+	err = testClient.Create(context.Background(), resource)
+	if err == nil || !strings.Contains(err.Error(), "rootSeed") {
+		t.Fatalf("negative root seed error = %v, want range rejection", err)
+	}
+
+	// Above the int64 range is rejected by the typed decoder (the JSON
+	// number does not fit the int64 field).
+	raw, err = runtime.DefaultUnstructuredConverter.ToUnstructured(newExperiment(nextName("seed-overflow")))
+	if err != nil {
+		t.Fatalf("convert experiment to unstructured: %v", err)
+	}
+	if err := unstructured.SetNestedField(raw, float64(9223372036854775807)+2, "spec", "randomness", "rootSeed"); err != nil {
+		t.Fatalf("set out-of-range root seed: %v", err)
+	}
+	_, err = testDynamic.Resource(simulationExperimentGVR()).Namespace(testNamespace).Create(
+		context.Background(), &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "rootSeed") {
+		t.Fatalf("out-of-range root seed error = %v, want range rejection", err)
+	}
+}
+
+func TestImmutableRandomness(t *testing.T) {
+	// The complete randomness object is immutable: changing the root seed is
+	// rejected by the whole-object CEL rule.
+	expectImmutableRejection(t, "spec.randomness", func(resource *experimentalpha4.SimulationExperiment) {
+		resource.Spec.Randomness.RootSeed = int64Pointer(987654321)
+	})
+}
+
 func TestUnchangedImmutableFieldsAllowMetadataAndStatusUpdates(t *testing.T) {
 	ctx := context.Background()
 	resource := newExperiment(nextName("mutable"))
@@ -571,6 +663,7 @@ func newExperiment(name string) *experimentalpha4.SimulationExperiment {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: experimentalpha4.SimulationExperimentSpec{
 			DefaultServiceType: experimentalpha4.ServiceTypeClusterIP,
+			Randomness:         experimentalpha4.RandomnessSpec{RootSeed: int64Pointer(123456789)},
 			DetailDatabase:     databaseSpec("detail"),
 			ResultDatabase:     databaseSpec("result"),
 			Translator: experimentalpha4.TranslatorSpec{

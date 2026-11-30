@@ -241,7 +241,8 @@ def build_batch_payload(
               "priority": <int>,
               "number_of_reps": <int>,
               "recipe_info": {...},
-              "confidence_metric": <float>
+              "confidence_metric": <float>,
+              "scenario_seed": <int>
             }
           ]
         }
@@ -276,6 +277,10 @@ def build_batch_payload(
                 "number_of_reps": 40 if idx == 1 else 1,
                 "recipe_info": {"parameterset_id": parameterset_id},
                 "confidence_metric": round(0.90 + (idx * 0.01), 3),
+                # The wire contract carries the per-scenario seed (the EDS
+                # resolves it from the saved recipe); the mock derives it
+                # deterministically from its batch seed and index.
+                "scenario_seed": seed_base + idx,
             }
         )
 

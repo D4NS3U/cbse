@@ -123,20 +123,22 @@ type App struct {
 }
 
 // designEntry is one in-memory parameter entry (an EDS-assigned id >= 5 with
-// its current value).
+// its current value). Value is int64 so the scenario_seed domain
+// (0..9223372036854775807) is representable.
 type designEntry struct {
 	ID        int
 	Parameter string
-	Value     int
+	Value     int64
 }
 
-// designRecipe is one in-memory recipe locator row.
+// designRecipe is one in-memory recipe locator row. ScenarioSeedID is int64:
+// the scenario_seed entry table's id column is BIGINT.
 type designRecipe struct {
 	ParametersetID int
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
-	SeedPolicyID   int
+	ScenarioSeedID int64
 }
 
 // designScenario is one in-memory scenario bound to a recipe in this
@@ -187,15 +189,15 @@ type stateJSON struct {
 type entryJSON struct {
 	ID        int    `json:"id"`
 	Parameter string `json:"parameter"`
-	Value     int    `json:"value"`
+	Value     int64  `json:"value"`
 }
 
 type recipeJSON struct {
-	ParametersetID int `json:"parameterset_id"`
-	ArrivalRateID  int `json:"arrival_rate_id"`
-	ServiceRateID  int `json:"service_rate_id"`
-	RunDurationID  int `json:"run_duration_id"`
-	SeedPolicyID   int `json:"seed_policy_id"`
+	ParametersetID int   `json:"parameterset_id"`
+	ArrivalRateID  int   `json:"arrival_rate_id"`
+	ServiceRateID  int   `json:"service_rate_id"`
+	RunDurationID  int   `json:"run_duration_id"`
+	ScenarioSeedID int64 `json:"scenario_seed_id"`
 }
 
 type scenarioJSON struct {
@@ -208,11 +210,11 @@ type scenarioJSON struct {
 }
 
 type viewRowJSON struct {
-	ParametersetID int `json:"parameterset_id"`
-	ArrivalRate    int `json:"arrival_rate"`
-	ServiceRate    int `json:"service_rate"`
-	RunDuration    int `json:"run_duration"`
-	SeedPolicy     int `json:"seed_policy"`
+	ParametersetID int   `json:"parameterset_id"`
+	ArrivalRate    int   `json:"arrival_rate"`
+	ServiceRate    int   `json:"service_rate"`
+	RunDuration    int   `json:"run_duration"`
+	ScenarioSeed   int64 `json:"scenario_seed"`
 }
 
 // New returns the App over the deps. The in-memory design state is empty at
@@ -311,7 +313,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 			ArrivalRateID:  rc.ArrivalRateID,
 			ServiceRateID:  rc.ServiceRateID,
 			RunDurationID:  rc.RunDurationID,
-			SeedPolicyID:   rc.SeedPolicyID,
+			ScenarioSeedID: rc.ScenarioSeedID,
 		})
 	}
 	st.Design.Scenarios = make([]scenarioJSON, 0, len(a.scenarios))
@@ -344,7 +346,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 			ArrivalRate:    v.ArrivalRate,
 			ServiceRate:    v.ServiceRate,
 			RunDuration:    v.RunDuration,
-			SeedPolicy:     v.SeedPolicy,
+			ScenarioSeed:   v.ScenarioSeed,
 		})
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -354,7 +356,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 
 type addEntryBody struct {
 	Parameter string `json:"parameter"`
-	Value     int    `json:"value"`
+	Value     int64  `json:"value"`
 }
 
 // handleAddEntry assigns the next EDS id (MAX(id)+1, floor 5) for the
@@ -384,10 +386,10 @@ func (a *App) handleAddEntry(w http.ResponseWriter, r *http.Request) {
 // ---- POST /api/recipes ----
 
 type addRecipeBody struct {
-	ArrivalRateID int `json:"arrival_rate_id"`
-	ServiceRateID int `json:"service_rate_id"`
-	RunDurationID int `json:"run_duration_id"`
-	SeedPolicyID  int `json:"seed_policy_id"`
+	ArrivalRateID  int   `json:"arrival_rate_id"`
+	ServiceRateID  int   `json:"service_rate_id"`
+	RunDurationID  int   `json:"run_duration_id"`
+	ScenarioSeedID int64 `json:"scenario_seed_id"`
 }
 
 // handleAddRecipe assigns the next parameterset_id and adds the in-memory
@@ -410,15 +412,18 @@ func (a *App) handleAddRecipe(w http.ResponseWriter, r *http.Request) {
 		m[e.ID] = true
 	}
 	refers := func(param string, id int) bool { return own[param][id] }
+	// The scenario_seed entry id is BIGINT in the Detail DB; the in-process
+	// map is keyed by the Go int id the EDS assigned, so the cast is exact.
+	seedRefers := own[recipestore.ParamScenarioSeed][int(body.ScenarioSeedID)]
 	ok := refers(recipestore.ParamArrivalRate, body.ArrivalRateID) &&
 		refers(recipestore.ParamServiceRate, body.ServiceRateID) &&
 		refers(recipestore.ParamRunDuration, body.RunDurationID) &&
-		refers(recipestore.ParamSeedPolicy, body.SeedPolicyID)
+		seedRefers
 	a.mu.Unlock()
 	if !ok {
 		writeError(w, http.StatusBadRequest,
-			fmt.Sprintf("recipe must reference entries assigned in this process (got arrival_rate_id=%d service_rate_id=%d run_duration_id=%d seed_policy_id=%d)",
-				body.ArrivalRateID, body.ServiceRateID, body.RunDurationID, body.SeedPolicyID))
+			fmt.Sprintf("recipe must reference entries assigned in this process (got arrival_rate_id=%d service_rate_id=%d run_duration_id=%d scenario_seed_id=%d)",
+				body.ArrivalRateID, body.ServiceRateID, body.RunDurationID, body.ScenarioSeedID))
 		return
 	}
 	id, err := a.nextRecipeID(r.Context())
@@ -432,7 +437,7 @@ func (a *App) handleAddRecipe(w http.ResponseWriter, r *http.Request) {
 		ArrivalRateID:  body.ArrivalRateID,
 		ServiceRateID:  body.ServiceRateID,
 		RunDurationID:  body.RunDurationID,
-		SeedPolicyID:   body.SeedPolicyID,
+		ScenarioSeedID: body.ScenarioSeedID,
 	})
 	a.dirty = true
 	a.mu.Unlock()
@@ -537,7 +542,7 @@ func (a *App) handleSave(w http.ResponseWriter, r *http.Request) {
 			ArrivalRateID:  rc.ArrivalRateID,
 			ServiceRateID:  rc.ServiceRateID,
 			RunDurationID:  rc.RunDurationID,
-			SeedPolicyID:   rc.SeedPolicyID,
+			ScenarioSeedID: rc.ScenarioSeedID,
 		})
 	}
 	a.mu.Unlock()
@@ -568,7 +573,9 @@ type startResponse struct {
 // handleStart runs the Start action: the empty-delta refusal, the pre-flight
 // (every batch-referenced parameterset_id must resolve in the
 // simulation_parameters view, else a clean refusal naming the missing ids —
-// preventing the silent RecipeError stall), the handshake (declaring
+// preventing the silent RecipeError stall), the resolved scenario-seed
+// lookup (each published record carries the scenario seed read from the
+// saved view, never an unsaved UI-only value), the handshake (declaring
 // standard), and the publish of one batch containing exactly the
 // scenarios not yet published. Each Start runs the full retry skeleton
 // fresh. After finalization it is refused (irrevocable).
@@ -579,7 +586,6 @@ func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "experiment finalized; no further starts accepted (finalization is irrevocable)")
 		return
 	}
-	records := make([]wire.ScenarioRecord, 0, len(a.scenarios))
 	requested := make([]int, 0)
 	type deltaRef struct {
 		scenarioIdx int
@@ -598,12 +604,6 @@ func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, d := range deltas {
-		records = append(records, wire.ScenarioRecord{
-			Priority:         a.scenarios[d.scenarioIdx].Priority,
-			NumberOfReps:     a.scenarios[d.scenarioIdx].NumberOfReps,
-			RecipeInfo:       wire.RecipeInfo{ParametersetID: d.psid},
-			ConfidenceMetric: a.scenarios[d.scenarioIdx].ConfidenceMetric,
-		})
 		requested = append(requested, d.psid)
 	}
 	a.mu.Unlock()
@@ -619,6 +619,41 @@ func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Sprintf("pre-flight failed: parameterset_id(s) %v do not resolve in the simulation_parameters view; save the design first", miss))
 		return
 	}
+
+	// Resolve every published record's scenario seed from the saved view:
+	// the EDS publishes the value resolved from the Detail DB, not an
+	// unsaved UI-only value. A changed recipe after an earlier published
+	// scenario affects only later records; each accepted SM row keeps its
+	// own snapshot.
+	rows, err := a.deps.Store.ViewRows(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	seeds := make(map[int]int64, len(rows))
+	for _, v := range rows {
+		seeds[v.ParametersetID] = v.ScenarioSeed
+	}
+
+	a.mu.Lock()
+	records := make([]wire.ScenarioRecord, 0, len(deltas))
+	for _, d := range deltas {
+		seed, ok := seeds[d.psid]
+		if !ok {
+			a.mu.Unlock()
+			writeError(w, http.StatusInternalServerError,
+				fmt.Sprintf("pre-flight passed but parameterset_id %d carries no scenario_seed in the saved view; fail closed instead of publishing without a seed", d.psid))
+			return
+		}
+		records = append(records, wire.ScenarioRecord{
+			Priority:         a.scenarios[d.scenarioIdx].Priority,
+			NumberOfReps:     a.scenarios[d.scenarioIdx].NumberOfReps,
+			RecipeInfo:       wire.RecipeInfo{ParametersetID: d.psid},
+			ScenarioSeed:     seed,
+			ConfidenceMetric: a.scenarios[d.scenarioIdx].ConfidenceMetric,
+		})
+	}
+	a.mu.Unlock()
 
 	res, err := a.deps.Publisher.Start(r.Context(), records)
 	if err != nil {

@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,8 +54,10 @@ func fakeK8s(t *testing.T, objs ...client.Object) client.Client {
 }
 
 func phaseExperiment(namespace, name, phase string) *experimentalpha4.SimulationExperiment {
+	rootSeed := int64(123456789)
 	return &experimentalpha4.SimulationExperiment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID("uid-1")},
+		Spec:       experimentalpha4.SimulationExperimentSpec{Randomness: experimentalpha4.RandomnessSpec{RootSeed: &rootSeed}},
 		Status:     experimentalpha4.SimulationExperimentStatus{Phase: phase},
 	}
 }
@@ -68,15 +72,15 @@ func testAdapters(t *testing.T, k8s client.Client, insertErr error, readyStatus 
 	rr := &readyRecorder{status: readyStatus}
 	a := &Adapters{
 		k8s: k8s,
-		insertBatch: func(ctx context.Context, namespace, project string, records []persistence.ScenarioIntakeRecord) (int, error) {
-			ins.record(namespace, project, records)
+		insertBatch: func(ctx context.Context, namespace, project string, rootSeed int64, records []persistence.ScenarioIntakeRecord) (int, error) {
+			ins.record(namespace, project, rootSeed, records)
 			if ins.err != nil {
 				return 0, ins.err
 			}
 			return len(records), nil
 		},
-		markFinalized: func(ctx context.Context, namespace, project string) error {
-			fin.mark(namespace, project)
+		markFinalized: func(ctx context.Context, namespace, project string, rootSeed int64) error {
+			fin.mark(namespace, project, rootSeed)
 			return fin.markErr
 		},
 		isFinalized: func(ctx context.Context, namespace, project string) (bool, error) {
@@ -107,22 +111,24 @@ func (r *finalizationRecorder) lookup(namespace, project string) {
 	r.lookupCalls = append(r.lookupCalls, keyPair(namespace, project))
 }
 
-func (r *finalizationRecorder) mark(namespace, project string) {
-	r.markCalls = append(r.markCalls, keyPair(namespace, project))
+func (r *finalizationRecorder) mark(namespace, project string, rootSeed int64) {
+	r.markCalls = append(r.markCalls, fmt.Sprintf("%s/%d", keyPair(namespace, project), rootSeed))
 }
 
 type insertRecorder struct {
 	called    bool
 	namespace string
 	project   string
+	rootSeed  int64
 	records   []persistence.ScenarioIntakeRecord
 	err       error
 }
 
-func (r *insertRecorder) record(namespace, project string, records []persistence.ScenarioIntakeRecord) {
+func (r *insertRecorder) record(namespace, project string, rootSeed int64, records []persistence.ScenarioIntakeRecord) {
 	r.called = true
 	r.namespace = namespace
 	r.project = project
+	r.rootSeed = rootSeed
 	r.records = records
 }
 
@@ -459,9 +465,10 @@ func TestEDSBatchFinalWithScenariosInsertsAndFinalizes(t *testing.T) {
 	if !ins.called || len(ins.records) != 1 || ins.records[0].NumberOfReps != 10 {
 		t.Fatalf("insert not called as expected: %+v", ins)
 	}
-	// Then the project is durably finalized.
-	if len(fin.markCalls) != 1 || fin.markCalls[0] != "ns/proj" {
-		t.Fatalf("mark calls = %v; want one for ns/proj", fin.markCalls)
+	// Then the project is durably finalized (the mark carries the live-CR root
+	// seed: there is no rootless project-row creation path).
+	if len(fin.markCalls) != 1 || fin.markCalls[0] != "ns/proj/123456789" {
+		t.Fatalf("mark calls = %v; want one for ns/proj with the live-CR root seed", fin.markCalls)
 	}
 	// The ack is the normal inserted ack for the inserted count.
 	if ack.Status != communication.BatchAckStatusInserted || ack.BatchID != "fin" || ack.Received != 1 || ack.Inserted != 1 || ack.Reason != "" {
@@ -487,11 +494,99 @@ func TestEDSBatchFinalizationOnlyBatchRegistersAndMarks(t *testing.T) {
 	if ins.called {
 		t.Fatalf("finalization-only batch must not insert: %+v", ins)
 	}
-	if len(fin.markCalls) != 1 || fin.markCalls[0] != "ns/proj" {
-		t.Fatalf("mark calls = %v; want one for ns/proj (project registered by the mark)", fin.markCalls)
+	if len(fin.markCalls) != 1 || fin.markCalls[0] != "ns/proj/123456789" {
+		t.Fatalf("mark calls = %v; want one for ns/proj with the live-CR root seed (project registered by the mark)", fin.markCalls)
 	}
 	if ack.Status != communication.BatchAckStatusInserted || ack.Received != 0 || ack.Inserted != 0 || ack.Failed != 0 {
 		t.Fatalf("ack = %+v; want inserted received=0 inserted=0", ack)
+	}
+}
+
+// rawBatchPayload returns a scenario batch payload as raw JSON so the
+// scenario_seed wire form can be shaped exactly (missing, null, string,
+// fractional, negative, or out-of-range).
+func rawBatchPayload(project string, scenarioSeedJSON string) []byte {
+	scenario := `{"priority":1,"number_of_reps":10`
+	if scenarioSeedJSON != "" {
+		scenario += `,"scenario_seed":` + scenarioSeedJSON
+	}
+	scenario += `}`
+	return []byte(`{"batch_id":"b1","project":` + strconv.Quote(project) + `,"scenarios":[` + scenario + `]}`)
+}
+
+// TestEDSBatchScenarioSeedFormsArePoison proves the strict scenario_seed wire
+// contract: missing, null, string, fractional, negative, and out-of-range
+// forms are permanent batch validation failures (ACK, no insert).
+func TestEDSBatchScenarioSeedFormsArePoison(t *testing.T) {
+	for name, form := range map[string]string{
+		"missing":      ``,
+		"null":         `null`,
+		"string":       `"7001"`,
+		"fractional":   `7001.5`,
+		"negative":     `-1`,
+		"out-of-range": `9223372036854775808`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			k8s := fakeK8s(t, phaseExperiment("ns", "proj", lifecycle.PhaseInProgress))
+			a, ins, _, _ := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+			c := NewEDSBatchConsumer(a)
+			decision, _, err := c.HandleEDSBatch(context.Background(), subject.EDSBatchSubject("ns", "proj"), rawBatchPayload("proj", form))
+			if decision != decisionACK {
+				t.Fatalf("%s scenario_seed: decision = %v; want ACK poison (err=%v)", name, decision, err)
+			}
+			if ins.called {
+				t.Fatalf("%s scenario_seed: no insert may be attempted: %+v", name, ins)
+			}
+		})
+	}
+}
+
+// TestEDSBatchCarriesWireScenarioSeedToIntake proves the wire scenario_seed
+// reaches the intake record verbatim and the live-CR root seed reaches the
+// insert call.
+func TestEDSBatchCarriesWireScenarioSeedToIntake(t *testing.T) {
+	k8s := fakeK8s(t, phaseExperiment("ns", "proj", lifecycle.PhaseInProgress))
+	a, ins, _, _ := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c := NewEDSBatchConsumer(a)
+
+	decision, _, err := c.HandleEDSBatch(context.Background(), subject.EDSBatchSubject("ns", "proj"), rawBatchPayload("proj", "7001"))
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if decision != decisionACK {
+		t.Fatalf("decision = %v; want ACK", decision)
+	}
+	if !ins.called || len(ins.records) != 1 {
+		t.Fatalf("insert not called as expected: %+v", ins)
+	}
+	if ins.records[0].ScenarioSeed != 7001 {
+		t.Fatalf("intake scenario seed = %d; want the wire value 7001", ins.records[0].ScenarioSeed)
+	}
+	if ins.rootSeed != 123456789 {
+		t.Fatalf("insert root seed = %d; want the live CR value 123456789", ins.rootSeed)
+	}
+}
+
+// TestEDSBatchAdmittedWithoutRootSeedFailsClosed proves that an admitted
+// (InProgress) experiment whose live CR carries no root seed is permanent
+// poison: ACK-and-discard, no insert, and no rootless project-row creation
+// path.
+func TestEDSBatchAdmittedWithoutRootSeedFailsClosed(t *testing.T) {
+	exp := phaseExperiment("ns", "proj", lifecycle.PhaseInProgress)
+	exp.Spec.Randomness.RootSeed = nil // legacy stored data
+	k8s := fakeK8s(t, exp)
+	a, ins, _, _ := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c := NewEDSBatchConsumer(a)
+
+	decision, _, err := c.HandleEDSBatch(context.Background(), subject.EDSBatchSubject("ns", "proj"), batchPayload("proj", 10))
+	if err == nil {
+		t.Fatalf("missing root seed must surface an error: decision=%v", decision)
+	}
+	if decision != decisionACK {
+		t.Fatalf("decision = %v; want ACK (permanent, no retry)", decision)
+	}
+	if ins.called {
+		t.Fatalf("no insert may be attempted for a rootless admitted experiment: %+v", ins)
 	}
 }
 

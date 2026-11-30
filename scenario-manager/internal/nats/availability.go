@@ -84,7 +84,7 @@ func (r *EDSAvailabilityResponder) HandleAvailability(ctx context.Context, subje
 	notice.ProjectNamespace = identity.Namespace.String()
 	notice.ProjectName = identity.Project.String()
 
-	decision, err := r.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
+	decision, _, err := r.a.admit(ctx, identity.Namespace.String(), identity.Project.String())
 	if err != nil {
 		// Transient lookup failure: reply error so the EDS retries availability.
 		return errorReply("experiment lookup failed", notice.ExperimentType), err

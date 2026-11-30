@@ -15,6 +15,10 @@
 package lifecycle
 
 import (
+	"errors"
+	"fmt"
+	"math"
+
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 )
 
@@ -91,3 +95,31 @@ func (d AdmitDecision) IsAdmitted() bool { return d == Admit }
 
 // IsTerminal reports whether the decision is a permanent inactivation.
 func (d AdmitDecision) IsTerminal() bool { return d == AdmitTerminal }
+
+// ErrRootSeedAbsent is returned when a live experiment carries no root seed:
+// rootSeed is nil (legacy stored data — the pointer keeps a missing value
+// observable as nil). Missing legacy data fails closed; there is no
+// generated-root mode and no default.
+var ErrRootSeedAbsent = errors.New("experiment root seed is absent")
+
+// RootSeedOf reads and validates the live experiment's root seed
+// (spec.randomness.rootSeed). A nil experiment or a nil rootSeed (legacy
+// stored data — the pointer keeps a missing value observable as nil) fails
+// closed with ErrRootSeedAbsent; the value is range-checked defensively
+// against 0..math.MaxInt64. Both the informer project-registration path and
+// the EDS batch admission path source the root seed from the live CR through
+// this function so the persisted scientific identity always comes from the
+// live object, never from a process-local cache.
+func RootSeedOf(exp *experimentalpha4.SimulationExperiment) (int64, error) {
+	if exp == nil {
+		return 0, ErrRootSeedAbsent
+	}
+	if exp.Spec.Randomness.RootSeed == nil {
+		return 0, ErrRootSeedAbsent
+	}
+	seed := *exp.Spec.Randomness.RootSeed
+	if seed < 0 || seed > math.MaxInt64 {
+		return 0, fmt.Errorf("experiment root seed %d must be in 0..9223372036854775807", seed)
+	}
+	return seed, nil
+}
