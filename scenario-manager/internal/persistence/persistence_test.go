@@ -191,6 +191,26 @@ func TestProjectIdentValidation(t *testing.T) {
 	}
 }
 
+// TestRegisterProjectRootSeedGuards proves the root-seed guard that runs before
+// any database access and that the mismatch sentinel is a distinct, stable
+// error. A negative root seed is rejected up front (the range is
+// 0..9223372036854775807). The stored-versus-supplied mismatch comparison is
+// inherently DB-backed and is covered by
+// TestRegisterProjectRootSeedMismatchFailsClosed.
+func TestRegisterProjectRootSeedGuards(t *testing.T) {
+	var db DB
+	ctx := context.Background()
+	if _, err := RegisterProject(ctx, db, "ns", "p", -1); err == nil {
+		t.Fatal("negative root seed: want error before DB access")
+	}
+	if ErrRootSeedMismatch == nil {
+		t.Fatal("ErrRootSeedMismatch must be a non-nil sentinel")
+	}
+	if errors.Is(ErrRootSeedMismatch, ErrProjectNotFound) {
+		t.Fatal("ErrRootSeedMismatch must be distinct from ErrProjectNotFound")
+	}
+}
+
 func TestEnsureSchemaValidation(t *testing.T) {
 	if err := EnsureSchema(nil, nil); err == nil {
 		t.Fatal("nil ctx: want error")
