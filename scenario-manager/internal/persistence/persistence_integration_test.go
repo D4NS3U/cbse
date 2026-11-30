@@ -227,6 +227,71 @@ func TestEnsureSchemaCreatesValidatesAndPersists(t *testing.T) {
 	}
 }
 
+// TestRegisterProjectRootSeedMismatchFailsClosed proves the seed-contract
+// registration semantics against the real database: an equal root seed
+// re-registers idempotently (same id, no error), a differing root seed fails
+// closed with ErrRootSeedMismatch without overwriting the stored root seed,
+// and the original project row/identity is left unchanged.
+func TestRegisterProjectRootSeedMismatchFailsClosed(t *testing.T) {
+	db, _ := openTestDB(t)
+	ctx := context.Background()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	const ns, name = "seedns", "seedproj"
+	const firstSeed, otherSeed = int64(123456789), int64(987654321)
+
+	// Initial registration stores the first root seed.
+	id1, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("initial register: %v", err)
+	}
+
+	// Equal re-registration is idempotent: same id, no error.
+	id2, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("equal re-register: %v", err)
+	}
+	if id2 != id1 {
+		t.Fatalf("equal re-register returned %d; want %d", id2, id1)
+	}
+
+	// A differing root seed fails closed with the sentinel and must not
+	// overwrite the stored seed or change the row identity.
+	_, err = RegisterProject(ctx, db, ns, name, otherSeed)
+	if !errors.Is(err, ErrRootSeedMismatch) {
+		t.Fatalf("mismatch register err = %v; want ErrRootSeedMismatch", err)
+	}
+
+	var stored int64
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT root_seed FROM %s WHERE id = $1`, ProjectTable()), id1).Scan(&stored); err != nil {
+		t.Fatalf("select stored root_seed: %v", err)
+	}
+	if stored != firstSeed {
+		t.Fatalf("stored root_seed = %d after mismatch; want unchanged %d (no overwrite)", stored, firstSeed)
+	}
+
+	// The original row/identity is unchanged: the id still resolves and the
+	// namespace/name are intact.
+	got, err := ProjectIDByNamespaceAndName(ctx, db, ns, name)
+	if err != nil {
+		t.Fatalf("identity lookup after mismatch: %v", err)
+	}
+	if got != id1 {
+		t.Fatalf("identity after mismatch = %d; want unchanged %d", got, id1)
+	}
+
+	// The scientific identity is still re-registrable with its own seed.
+	id3, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("re-register after mismatch: %v", err)
+	}
+	if id3 != id1 {
+		t.Fatalf("re-register after mismatch returned %d; want %d", id3, id1)
+	}
+}
+
 func TestCancelAndRecoverUnpublishedClaims(t *testing.T) {
 	db, _ := openTestDB(t)
 	ctx := context.Background()
@@ -276,6 +341,13 @@ func TestCancelAndRecoverUnpublishedClaims(t *testing.T) {
 	}
 }
 
+// helperScenarioSeed is the deterministic scenario seed the raw test helpers
+// supply. scenario_status.scenario_seed is NOT NULL without a default, so every
+// direct scenario insert must provide a value. The production intake path
+// supplies the EDS-published per-scenario seed; these helpers bypass that path
+// and use a single valid, deterministic value.
+const helperScenarioSeed = int64(1001)
+
 // insertScenario inserts one scenario row in the given state and returns its id.
 // round_reps mirrors number_of_reps (the round-1 value) because the column is
 // NOT NULL without a default.
@@ -286,9 +358,9 @@ func insertScenario(ctx context.Context, db DB, projectID int, state string, rec
 	} else {
 		recipeArg = json.RawMessage(recipe)
 	}
-	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, recipe_info) VALUES ($1, $2, 0, 1, 1, 0, $3) RETURNING id`, ScenarioStatusTable())
+	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, recipe_info, scenario_seed) VALUES ($1, $2, 0, 1, 1, 0, $3, $4) RETURNING id`, ScenarioStatusTable())
 	var id int
-	err := db.QueryRowContext(ctx, query, projectID, state, recipeArg).Scan(&id)
+	err := db.QueryRowContext(ctx, query, projectID, state, recipeArg, helperScenarioSeed).Scan(&id)
 	return id, err
 }
 
@@ -697,9 +769,9 @@ func scenarioRoundColumns(t *testing.T, ctx context.Context, db DB, id int) (run
 // insertScenarioReps inserts one scenario row with a specific repetition count
 // (number_of_reps and round_reps both set to reps, the round-1 invariant).
 func insertScenarioReps(ctx context.Context, db DB, projectID int, state string, reps int) (int, error) {
-	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps) VALUES ($1, $2, 0, $3, $3, 0) RETURNING id`, ScenarioStatusTable())
+	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, scenario_seed) VALUES ($1, $2, 0, $3, $3, 0, $4) RETURNING id`, ScenarioStatusTable())
 	var id int
-	err := db.QueryRowContext(ctx, query, projectID, state, reps).Scan(&id)
+	err := db.QueryRowContext(ctx, query, projectID, state, reps, helperScenarioSeed).Scan(&id)
 	return id, err
 }
 
