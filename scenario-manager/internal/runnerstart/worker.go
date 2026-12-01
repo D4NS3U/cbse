@@ -120,6 +120,9 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 		Round:              proj.Round,
 		NumberOfReps:       proj.RoundReps,
 		ContainerImage:     proj.ContainerImage,
+		RootSeed:           proj.RootSeed,
+		ScenarioSeed:       proj.ScenarioSeed,
+		ReplicationOffset:  proj.NumberOfComputedReps,
 	})
 
 	switch res.Outcome {

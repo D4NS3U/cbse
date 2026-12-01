@@ -67,6 +67,7 @@ func newFakeStore(ids ...int) *fakeStore {
 			Round: 1, RoundReps: 4,
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
 			ProjectNamespace: "ns-x", ProjectName: "exp-x",
+			RootSeed: 123456789, ScenarioSeed: 1001,
 		}
 	}
 	return f
@@ -108,7 +109,8 @@ func (f *fakeStore) LoadProjection(ctx context.Context, scenarioID int) (*Projec
 		return &Projection{ID: scenarioID, TranslationAttempt: 1, NumberOfReps: 4,
 			Round: 1, RoundReps: 4,
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
-			ProjectNamespace: "ns-x", ProjectName: "exp-x"}, nil
+			ProjectNamespace: "ns-x", ProjectName: "exp-x",
+			RootSeed: 123456789, ScenarioSeed: 1001}, nil
 	}
 	cp := *p
 	return &cp, nil
@@ -185,7 +187,8 @@ func (f *fakeStore) addStarting(id int) {
 		f.projections[id] = &Projection{ID: id, TranslationAttempt: 1, NumberOfReps: 4,
 			Round: 1, RoundReps: 4,
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
-			ProjectNamespace: "ns-x", ProjectName: "exp-x"}
+			ProjectNamespace: "ns-x", ProjectName: "exp-x",
+			RootSeed: 123456789, ScenarioSeed: 1001}
 	}
 }
 
@@ -1088,6 +1091,106 @@ func TestRunnerStartLogsExactlyOnceOnTransientRetry(t *testing.T) {
 	}
 	if got[0].JobName != "job-s7" {
 		t.Errorf("jobName = %q", got[0].JobName)
+	}
+}
+
+// lastStartRequest returns the last recorded Start request for scenario id.
+func lastStartRequest(t *testing.T, adapter *fakeAdapter, id int) *scheduler.RunnerStartRequest {
+	t.Helper()
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	var req *scheduler.RunnerStartRequest
+	for i := range adapter.startCalls {
+		if adapter.startCalls[i].req.ScenarioID == id {
+			req = &adapter.startCalls[i].req
+		}
+	}
+	if req == nil {
+		t.Fatalf("no Start request recorded for scenario %d", id)
+	}
+	return req
+}
+
+// hasStartRequest reports whether a Start request for scenario id is recorded,
+// without failing the test (safe for poll conditions).
+func hasStartRequest(adapter *fakeAdapter, id int) bool {
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	for i := range adapter.startCalls {
+		if adapter.startCalls[i].req.ScenarioID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRunnerStartRoundOneCarriesExplicitZeroOffset proves the initial-round
+// replication coordinates: the adapter request carries the persisted
+// RootSeed/ScenarioSeed from the projection and the explicit
+// ReplicationOffset 0 (the cumulative completed count before round 1 is
+// zero; the request does not omit it).
+func TestRunnerStartRoundOneCarriesExplicitZeroOffset(t *testing.T) {
+	store := newFakeStore(11)
+	adapter := newFakeAdapter()
+	s := startScheduler(t, store, adapter, 1)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return adapter.startCount() >= 1 }, "start called")
+
+	req := lastStartRequest(t, adapter, 11)
+	if req.Round != 1 {
+		t.Fatalf("request.Round = %d; want 1 (initial round)", req.Round)
+	}
+	if req.RootSeed != 123456789 {
+		t.Fatalf("request.RootSeed = %d; want 123456789 (persisted project.root_seed)", req.RootSeed)
+	}
+	if req.ScenarioSeed != 1001 {
+		t.Fatalf("request.ScenarioSeed = %d; want 1001 (persisted scenario_status.scenario_seed)", req.ScenarioSeed)
+	}
+	if req.ReplicationOffset != 0 {
+		t.Fatalf("request.ReplicationOffset = %d; want the explicit 0 before round 1", req.ReplicationOffset)
+	}
+}
+
+// TestRunnerStartLaterRoundsCarryCumulativeOffset proves that a later round
+// carries the cumulative number_of_computed_reps persisted before that round
+// as ReplicationOffset, independent of the round number and the requested
+// reps: scenario 22 (round 2, 5 reps) and scenario 23 (round 3, 7 reps) both
+// persisted 30 completed reps before their round, so both requests carry 30.
+func TestRunnerStartLaterRoundsCarryCumulativeOffset(t *testing.T) {
+	store := newFakeStore(22, 23)
+	store.projections[22] = &Projection{
+		ID: 22, TranslationAttempt: 1, NumberOfReps: 4, NumberOfComputedReps: 30,
+		Round: 2, RoundReps: 5,
+		ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
+		ProjectNamespace: "team-b", ProjectName: "loop-exp",
+		RootSeed: 9223372036854775807, ScenarioSeed: 42,
+	}
+	store.projections[23] = &Projection{
+		ID: 23, TranslationAttempt: 1, NumberOfReps: 4, NumberOfComputedReps: 30,
+		Round: 3, RoundReps: 7,
+		ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
+		ProjectNamespace: "team-b", ProjectName: "loop-exp",
+		RootSeed: 9223372036854775807, ScenarioSeed: 42,
+	}
+	adapter := newFakeAdapter()
+	s := startScheduler(t, store, adapter, 2)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return hasStartRequest(adapter, 22) && hasStartRequest(adapter, 23) }, "both starts recorded")
+
+	for _, id := range []int{22, 23} {
+		req := lastStartRequest(t, adapter, id)
+		if req.ReplicationOffset != 30 {
+			t.Fatalf("scenario %d: request.ReplicationOffset = %d; want 30 (cumulative completed reps, independent of Round %d and NumberOfReps %d)",
+				id, req.ReplicationOffset, req.Round, req.NumberOfReps)
+		}
+		if req.RootSeed != 9223372036854775807 {
+			t.Fatalf("scenario %d: request.RootSeed = %d; want MaxInt64 (persisted value)", id, req.RootSeed)
+		}
+		if req.ScenarioSeed != 42 {
+			t.Fatalf("scenario %d: request.ScenarioSeed = %d; want 42 (persisted value)", id, req.ScenarioSeed)
+		}
 	}
 }
 

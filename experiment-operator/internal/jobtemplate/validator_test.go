@@ -17,6 +17,7 @@ package jobtemplate
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 func TestValidateAndNormalizeAbsentTemplate(t *testing.T) {
@@ -388,6 +390,134 @@ func TestInvalidTemplateMatrix(t *testing.T) {
 			}
 			if !strings.Contains(errs.ToAggregate().Error(), test.path) {
 				t.Fatalf("errors do not identify field suffix %q:\n%s", test.path, errs.ToAggregate())
+			}
+		})
+	}
+}
+
+// appendContainerEnv adds one env var to the named container in either the
+// regular or init container list of the template's Pod spec and returns the
+// index the appended var occupies.
+func appendContainerEnv(t *testing.T, template *batchv1.JobTemplateSpec, containerName string, init bool, env corev1.EnvVar) int {
+	t.Helper()
+	if init {
+		for i := range template.Spec.Template.Spec.InitContainers {
+			if template.Spec.Template.Spec.InitContainers[i].Name == containerName {
+				list := &template.Spec.Template.Spec.InitContainers[i].Env
+				*list = append(*list, env)
+				return len(*list) - 1
+			}
+		}
+		t.Fatalf("init container %q not found", containerName)
+		return -1
+	}
+	for i := range template.Spec.Template.Spec.Containers {
+		if template.Spec.Template.Spec.Containers[i].Name == containerName {
+			list := &template.Spec.Template.Spec.Containers[i].Env
+			*list = append(*list, env)
+			return len(*list) - 1
+		}
+	}
+	t.Fatalf("container %q not found", containerName)
+	return -1
+}
+
+// TestReservedFrameworkEnvNamesRejectedInEveryContainer proves D2.1: each exact
+// framework coordinate name is rejected with a field-specific forbidden error
+// in every regular container (runner, ordinary sidecar) and every init
+// container (ordinary init, native sidecar). Auxiliary and init containers are
+// not assigned framework stream coordinates and may not claim the reserved
+// names.
+func TestReservedFrameworkEnvNamesRejectedInEveryContainer(t *testing.T) {
+	cases := []struct {
+		name          string
+		containerName string
+		init          bool
+		envIndex      int // index the appended var will occupy
+		list          string
+	}{
+		{name: "regular runner", containerName: "runner", envIndex: 5, list: "containers"},
+		{name: "regular ordinary sidecar", containerName: "sidecar", envIndex: 1, list: "containers"},
+		{name: "ordinary init container", containerName: "setup", init: true, envIndex: 0, list: "initContainers"},
+		{name: "native sidecar init container", containerName: "native-sidecar", init: true, envIndex: 0, list: "initContainers"},
+	}
+	for _, reserved := range []string{"CBSE_ROOT_SEED", "CBSE_SCENARIO_SEED", "CBSE_REPLICATION_OFFSET", "CBSE_COMPLETION_INDEX"} {
+		for _, c := range cases {
+			t.Run(c.name+"/"+reserved, func(t *testing.T) {
+				template := completeTemplate()
+				idx := appendContainerEnv(t, template, c.containerName, c.init, corev1.EnvVar{Name: reserved, Value: "forged"})
+				if idx != c.envIndex {
+					t.Fatalf("appended env index = %d, want %d", idx, c.envIndex)
+				}
+				_, errs := ValidateAndNormalizeJobTemplate(template)
+				if len(errs) == 0 {
+					t.Fatalf("reserved name %s in %s was accepted", reserved, c.name)
+				}
+				wantPath := fmt.Sprintf("spec.runner.jobTemplate.spec.template.spec.%s[%d].env[%d].name",
+					c.list, containerIndex(t, template, c.containerName, c.init), c.envIndex)
+				forbiddenFound := false
+				for _, e := range errs {
+					if e.Type != field.ErrorTypeForbidden || e.Field != wantPath {
+						continue
+					}
+					forbiddenFound = true
+					if !strings.Contains(e.Detail, "reserved by the CBSE random-stream coordinate") {
+						t.Fatalf("forbidden error detail = %q; want the CBSE random-stream coordinate explanation", e.Detail)
+					}
+				}
+				if !forbiddenFound {
+					t.Fatalf("no forbidden error at %q:\n%s", wantPath, errs.ToAggregate())
+				}
+			})
+		}
+	}
+}
+
+// containerIndex returns the index of the named container in the regular or
+// init container list of the template's Pod spec.
+func containerIndex(t *testing.T, template *batchv1.JobTemplateSpec, containerName string, init bool) int {
+	t.Helper()
+	if init {
+		for i := range template.Spec.Template.Spec.InitContainers {
+			if template.Spec.Template.Spec.InitContainers[i].Name == containerName {
+				return i
+			}
+		}
+		t.Fatalf("init container %q not found", containerName)
+		return -1
+	}
+	for i := range template.Spec.Template.Spec.Containers {
+		if template.Spec.Template.Spec.Containers[i].Name == containerName {
+			return i
+		}
+	}
+	t.Fatalf("container %q not found", containerName)
+	return -1
+}
+
+// TestUnrelatedCBSEEnvNamesAccepted proves D2.1: unrelated CBSE_* names are
+// not reserved, in any container kind, and the Downward API field list is not
+// broadened (the complete template's existing accepted projections still
+// pass).
+func TestUnrelatedCBSEEnvNamesAccepted(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		containerName string
+		init          bool
+	}{
+		{name: "regular runner", containerName: "runner"},
+		{name: "regular ordinary sidecar", containerName: "sidecar"},
+		{name: "ordinary init container", containerName: "setup", init: true},
+		{name: "native sidecar init container", containerName: "native-sidecar", init: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			template := completeTemplate()
+			for _, name := range []string{"CBSE_UNRELATED", "CBSE_ROOT_SEED_SUFFIX", "XC_BSE_ROOT_SEED"} {
+				appendContainerEnv(t, template, c.containerName, c.init, corev1.EnvVar{Name: name, Value: "value"})
+			}
+			_, errs := ValidateAndNormalizeJobTemplate(template)
+			if len(errs) != 0 {
+				t.Fatalf("unrelated CBSE_* names rejected:\n%s", errs.ToAggregate())
 			}
 		})
 	}

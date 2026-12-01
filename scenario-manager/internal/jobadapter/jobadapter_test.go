@@ -503,6 +503,95 @@ func TestStartRepsOutOfRangeIsPermanent(t *testing.T) {
 	}
 }
 
+// startReqWithCoords returns a RunnerStartRequest carrying the persisted seed
+// coordinates and replication offset, for adapter-level coordinate tests.
+func startReqWithCoords(scenarioID, attempt, round, reps int, image string, rootSeed, scenarioSeed int64, offset int) scheduler.RunnerStartRequest {
+	req := startReq(scenarioID, attempt, round, reps, image)
+	req.RootSeed = rootSeed
+	req.ScenarioSeed = scenarioSeed
+	req.ReplicationOffset = offset
+	return req
+}
+
+// TestStartInvalidCoordinatesMakeNoCreateCall proves that a negative root
+// seed, scenario seed, or replication offset fails closed as a permanent
+// projection-invalid outcome with no Kubernetes create call.
+func TestStartInvalidCoordinatesMakeNoCreateCall(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  scheduler.RunnerStartRequest
+	}{
+		{name: "negative root seed", req: startReqWithCoords(7, 1, 1, 4, "", -1, 0, 0)},
+		{name: "negative scenario seed", req: startReqWithCoords(7, 1, 1, 4, "", 0, -1, 0)},
+		{name: "negative replication offset", req: startReqWithCoords(7, 1, 1, 4, "", 0, 0, -1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := happyFake()
+			a := NewAdapter(f)
+			res := a.Start(context.Background(), tc.req)
+			if res.Outcome != scheduler.RunnerStartProjectionInvalid {
+				t.Fatalf("outcome = %s, want projection-invalid", res.Outcome)
+			}
+			f.mu.Lock()
+			jobs := len(f.jobs)
+			f.mu.Unlock()
+			if jobs != 0 {
+				t.Fatalf("create call made despite invalid coordinates: %d Job(s) stored", jobs)
+			}
+		})
+	}
+}
+
+// TestStartCarriesCoordinatesIntoCreatedJob proves the adapter wires the
+// request's persisted seed coordinates into the created effective Job: the
+// round-2 runner container carries exactly the four framework variables in
+// stable order, with the request's literal values and the Downward API
+// completion-index projection, and nothing else.
+func TestStartCarriesCoordinatesIntoCreatedJob(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+	res := a.Start(context.Background(), startReqWithCoords(7, 1, 2, 4, "", 123456789, 1001, 30))
+	if res.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("outcome = %s, want created", res.Outcome)
+	}
+	f.mu.Lock()
+	created, ok := f.jobs["ns-x/"+jobName(7, 1, 2)]
+	f.mu.Unlock()
+	if !ok {
+		t.Fatalf("created Job not stored at deterministic round-2 name %q", jobName(7, 1, 2))
+	}
+	env := created.Spec.Template.Spec.Containers[0].Env
+	if len(env) != 4 {
+		t.Fatalf("runner env len = %d, want exactly the four framework variables: %+v", len(env), env)
+	}
+	want := []struct {
+		name  string
+		value string
+	}{
+		{"CBSE_ROOT_SEED", "123456789"},
+		{"CBSE_SCENARIO_SEED", "1001"},
+		{"CBSE_REPLICATION_OFFSET", "30"},
+		{"CBSE_COMPLETION_INDEX", ""},
+	}
+	for i, w := range want {
+		if env[i].Name != w.name {
+			t.Fatalf("env[%d].name = %q, want %q (stable order)", i, env[i].Name, w.name)
+		}
+		if w.name == "CBSE_COMPLETION_INDEX" {
+			if env[i].Value != "" || env[i].ValueFrom == nil || env[i].ValueFrom.FieldRef == nil {
+				t.Fatalf("completion index must be a Downward API fieldRef: %+v", env[i])
+			}
+			if env[i].ValueFrom.FieldRef.APIVersion != "v1" || env[i].ValueFrom.FieldRef.FieldPath != "metadata.annotations['batch.kubernetes.io/job-completion-index']" {
+				t.Fatalf("completion index fieldRef = %+v, want v1 job-completion-index annotation", env[i].ValueFrom.FieldRef)
+			}
+			continue
+		}
+		if env[i].Value != w.value || env[i].ValueFrom != nil {
+			t.Fatalf("env[%d] = %+v, want literal %q", i, env[i], w.value)
+		}
+	}
+}
+
 func TestStartTransportOnCreateIsTransient(t *testing.T) {
 	f := happyFake()
 	f.createErr = errors.New("connection refused")
