@@ -7,15 +7,15 @@ normative and read-only to implementation/review workers.
 ## Current state
 
 **Package status:** approved and active under Orca Run `run_d673b64c601e`.
-W1 D1 and D3 are independently approved, landed, and verified. D2 is ready for
-W2 dispatch; later slices remain dependency-blocked.
+W1 D1/D3 and W2 D2 are independently approved, landed, and verified. D4 is
+ready for W3 dispatch; later slices remain dependency-blocked.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
 | D1 — root-seed API and scenario-seed contract | W1 | none | **complete** | landed `6c443d9` + `244e80d`; implementation/fix/review receipts below | none; unblocks D2 |
 | D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
-| D2 — Scenario Manager replication coordinates | W2 | D1 | **incomplete** | approved specification; D1 landed | ready for implementation dispatch |
-| D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only | blocked on D2/D3 |
+| D2 — Scenario Manager replication coordinates | W2 | D1 | **complete** | landed `ccdb72a`; implementation/review receipts below | none; unblocks D4 |
+| D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only; dependencies landed | ready for implementation dispatch |
 | D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only | blocked on D4 |
 | D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
 
@@ -78,6 +78,48 @@ W2 dispatch; later slices remain dependency-blocked.
   landed-tree `make test-fast` passed.
 - Reports: `artifacts/orchestration/d3-runner-base-report.md` and
   `artifacts/orchestration/d3-mistral-review.md` (local ignored evidence).
+
+## W2 evidence
+
+### D2 — complete
+
+- Implementation Task/Dispatch: `task_1d49ad95b408` /
+  `ctx_a8f8694197b0`.
+- Implementation commit: `7dc85ceac7ae21321017d53a0dd92314df9bbc6a`
+  with the required orchestration trailer; runtime
+  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Scope: eleven files confined to the Operator Job-template policy and Scenario
+  Manager scheduler, runner-start, effective-Job, and Job-adapter packages.
+  The four runtime-coordinate names are reserved for all regular/init container
+  kinds, and persisted root/scenario seeds plus cumulative offset now reach the
+  runner Job as the stable four-variable contract. No persistence/API, D3,
+  runner, Result DB, PPS, harness, chart, or documentation path changed.
+- Implementation verification: targeted package tests, race tests for all five
+  changed packages, affected full-module suites, and `make test-fast` passed.
+  Manifest smoke runs `20261201085941-5dcc4d` and
+  `20261201090926-9e402c` passed 15/15 with immutable exact-HEAD images and
+  clean teardown under gate receipt `msg_b71328061cc7`. Retained live evidence
+  proved Indexed Jobs, global `backoffLimit: 4`, exact four-variable order,
+  explicit initial offset `0`, and cumulative offsets `0/1/3`.
+- Independent review Task/Dispatch: `task_937265c0ba1c` /
+  `ctx_e793a3e80c5d`; runtime `mistral/mistral-large-4 thinking=high`; verdict
+  **APPROVE** for exact implementation HEAD.
+- Reviewer verification: all local/race/fast gates passed. Under explicit gate
+  receipt `msg_5b2a8dfe6920`, fresh exact-HEAD immutable images passed manifest
+  smoke `20261201111822-f7cf55` at 15/15. Retained run
+  `20261201112908-96af40` directly inspected all live Job specs and confirmed
+  exactly the four CBSE variables, literal persisted values, cumulative
+  offsets `0/1/3`, only the completion index using the exact `v1` annotation
+  field projection, no Secret exposure, and clean teardown.
+- Non-blocking review notes: an unexplained non-reserved
+  `JOB_COMPLETION_INDEX` appeared only in implementation-smoke Pod descriptions,
+  not exact-HEAD Job specs or repository code; it was classified as a
+  low-severity cluster-side evidence inconsistency. The direct projection field
+  copy lacks an isolated unit test but is covered compositionally end to end.
+- Feature-branch landing: `ccdb72a816946910432d4c2bb3e6ea51501ef183`;
+  landed-tree `make test-fast` passed.
+- Reports: `artifacts/orchestration/d2-scenario-manager-replication-coordinates-report.md`
+  and `artifacts/orchestration/d2-mistral-review.md` (local ignored evidence).
 
 ## Pinned contracts
 
@@ -160,14 +202,16 @@ All cluster commands require explicit `KUBECONFIG` and
    approved feature specification.
 3. Confirm the approved manager-authored specification package is committed and
    pushed; do not dispatch workers against uncommitted specs.
-4. Create one Orca Run for the feature.
-5. Create D1 and D3 Tasks with their complete slice text and start both W1 pi
-   workers using explicit model argv `ai.forge/qwen3.8-27b-nvfp4`.
-6. Require first-checkpoint model attestation and orchestration commit trailers.
-7. Independently review each completed W1 branch with
+4. Resume Orca Run `run_d673b64c601e` and confirm no smoke worker currently
+   owns the serialized cluster gate.
+5. Dispatch D4 from the landed D1/D2/D3 feature HEAD using explicit model argv
+   `ai.forge/qwen3.8-27b-nvfp4`.
+6. Require first-checkpoint model attestation, the exact orchestration commit
+   trailer, and coordinator authorization before every smoke mutation.
+7. Independently review D4 on its exact HEAD with
    `mistral/mistral-large-4` at Pi thinking level `high`.
-8. Land approved W1 work on the feature branch, update this ledger, then release
-   settled terminals/worktrees before opening D2.
+8. Land approved D4 on the feature branch, rerun `make test-fast`, update this
+   ledger, and only then open D5.
 
 ## Manager-only final settlement
 
