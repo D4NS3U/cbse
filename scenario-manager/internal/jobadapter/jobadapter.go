@@ -120,7 +120,10 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		return runnerStartResult(outcome, "", "", nil)
 	}
 
-	// Build the effective Job from the Operator-validated template.
+	// Build the effective Job from the Operator-validated template. The
+	// persisted seed coordinates and the round's cumulative offset are passed
+	// through unchanged; Build validates them non-negative and fails closed
+	// (ProjectionInvalid, no create call) on invalid values.
 	job, err := effectivejob.Build(effectivejob.BuildRequest{
 		Experiment:         exp,
 		ScenarioID:         req.ScenarioID,
@@ -128,6 +131,9 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		Round:              req.Round,
 		NumberOfReps:       req.NumberOfReps,
 		ContainerImage:     req.ContainerImage,
+		RootSeed:           req.RootSeed,
+		ScenarioSeed:       req.ScenarioSeed,
+		ReplicationOffset:  req.ReplicationOffset,
 	})
 	if err != nil {
 		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("effective job: %w", err))

@@ -30,10 +30,13 @@ import (
 
 // RunnerStartRequest is the resource-neutral input for starting one scenario
 // attempt's runner Job. Core orchestration loads and validates the runner-start
-// projection (round reps in 1..100000) before constructing this request. The
-// adapter fetches the live experiment to obtain its current UID, derives the
-// deterministic Job name, and performs all Kubernetes work; the UID is never
-// loaded from Core DB.
+// projection (round reps in 1..100000, non-negative seed coordinates) before
+// constructing this request. The adapter fetches the live experiment to
+// obtain its current UID, derives the deterministic Job name, and performs all
+// Kubernetes work; the UID is never loaded from Core DB. The seed coordinates
+// are the persisted scientific identity carried unchanged from the projection
+// (never re-sourced from the live CR) and are validated non-negative before
+// any Kubernetes create.
 type RunnerStartRequest struct {
 	Namespace          string
 	ExperimentName     string
@@ -45,12 +48,26 @@ type RunnerStartRequest struct {
 	// Round is the scenario's current runner round (>= 1). Round 1 is the
 	// original single-round fleet and keeps the byte-identical Job name with
 	// no suffix; rounds >= 2 carry the -r<round> name suffix so each round's
-	// Job name is distinct from every earlier round's.
+	// Job name is distinct from every earlier round's. The round is a naming
+	// input only: it is never used as a seed or offset coordinate.
 	Round int
 	// ContainerImage is the persisted runner digest from the runner-start
 	// projection. The adapter revalidates it and requires its normalized
 	// repository to equal the live experiment's spec.translator.repository.
 	ContainerImage string
+	// RootSeed is the experiment's persisted root seed from project.root_seed
+	// (the D1 snapshot of spec.randomness.rootSeed). It is a non-negative
+	// scientific coordinate, not runtime configuration.
+	RootSeed int64
+	// ScenarioSeed is the scenario's persisted scenario seed from
+	// scenario_status.scenario_seed. Like RootSeed it is a non-negative
+	// scientific coordinate.
+	ScenarioSeed int64
+	// ReplicationOffset is the cumulative number_of_computed_reps persisted
+	// before this round; the initial round carries the explicit 0. It is the
+	// CBSE_REPLICATION_OFFSET coordinate and is never inferred from the round
+	// number, requested reps, names, or Job status.
+	ReplicationOffset int
 }
 
 // RunnerStartOutcome classifies the result of a runner-start attempt.

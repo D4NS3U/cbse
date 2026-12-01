@@ -21,12 +21,16 @@
 // contract: the deterministic name, the indexed manifest shape, the exact
 // owner reference, the reserved identity labels, the deterministic
 // ServiceAccount, the non-root security context, the accepted runner image,
-// and the required registry image-pull Secret.
+// the required registry image-pull Secret, and the four framework runtime
+// coordinate variables injected into the single regular runner container
+// (persisted root/scenario seeds, the round's replication offset, and the
+// Downward API completion-index projection).
 package effectivejob
 
 import (
 	"fmt"
 	"sort"
+	"strconv"
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
@@ -48,6 +52,27 @@ const globalBackoffLimit int32 = 4
 // a custom runner template and that the default template supplies.
 const runnerContainerName = "runner"
 
+// frameworkCoordEnv are the exact framework-owned runtime coordinate variables
+// the Builder injects into the single regular runner container, in this stable
+// append order: the persisted root seed, the persisted scenario seed, the
+// round's replication offset (explicit 0 in round 1), and the Kubernetes
+// Downward API projection of the Indexed Job completion-index annotation.
+// The Operator rejects these exact names in every regular and init container
+// of a custom template, so a validated template never contains them.
+const (
+	envRootSeed          = "CBSE_ROOT_SEED"
+	envScenarioSeed      = "CBSE_SCENARIO_SEED"
+	envReplicationOffset = "CBSE_REPLICATION_OFFSET"
+	envCompletionIndex   = "CBSE_COMPLETION_INDEX"
+)
+
+// completionIndexFieldRef is the Downward API projection of the Indexed Job
+// completion index: the v1 Pod annotation set by the Job controller.
+var completionIndexFieldRef = corev1.ObjectFieldSelector{
+	APIVersion: "v1",
+	FieldPath:  "metadata.annotations['batch.kubernetes.io/job-completion-index']",
+}
+
 // BuildRequest carries the inputs to build one effective runner Job. The
 // experiment must be a live, non-deleting InProgress object whose template SM
 // treats as already validated. NumberOfReps is the validated 1..100000
@@ -55,7 +80,12 @@ const runnerContainerName = "runner"
 // passes what arrives as number_of_reps, so round-1 Jobs stay byte-identical);
 // Round is the scenario's runner round (>= 1, round 1 = no name suffix);
 // ContainerImage is the accepted Translator digest that replaces the runner
-// container image.
+// container image. RootSeed, ScenarioSeed, and ReplicationOffset are the
+// persisted replication coordinates from the runner-start projection: the
+// project root seed, the scenario seed, and the cumulative completed reps
+// before this round (explicit 0 in round 1). They are validated non-negative
+// and injected into the effective Job template; they are never re-sourced from
+// the live CR and never derived from the round or the Job name.
 type BuildRequest struct {
 	Experiment         *experimentalpha4.SimulationExperiment
 	ScenarioID         int
@@ -63,6 +93,9 @@ type BuildRequest struct {
 	Round              int
 	NumberOfReps       int
 	ContainerImage     string
+	RootSeed           int64
+	ScenarioSeed       int64
+	ReplicationOffset  int
 }
 
 // Build returns the effective batch/v1 Job for the request. It merges the
@@ -88,6 +121,15 @@ func Build(req BuildRequest) (*batchv1.Job, error) {
 	if req.NumberOfReps < 1 || req.NumberOfReps > maxIndexedCompletions {
 		return nil, fmt.Errorf("number of reps %d is outside 1..%d", req.NumberOfReps, maxIndexedCompletions)
 	}
+	if req.RootSeed < 0 {
+		return nil, fmt.Errorf("root seed %d must be non-negative", req.RootSeed)
+	}
+	if req.ScenarioSeed < 0 {
+		return nil, fmt.Errorf("scenario seed %d must be non-negative", req.ScenarioSeed)
+	}
+	if req.ReplicationOffset < 0 {
+		return nil, fmt.Errorf("replication offset %d must be non-negative", req.ReplicationOffset)
+	}
 	if err := registry.ValidateDigestImage(req.ContainerImage); err != nil {
 		return nil, fmt.Errorf("runner image: %w", err)
 	}
@@ -98,6 +140,9 @@ func Build(req BuildRequest) (*batchv1.Job, error) {
 
 	podTemplate, jobLabels, jobAnnotations, activeDeadline, err := basePodTemplate(exp, req, labels)
 	if err != nil {
+		return nil, err
+	}
+	if err := appendFrameworkCoordinates(podTemplate, req); err != nil {
 		return nil, err
 	}
 
@@ -262,6 +307,68 @@ func setRunnerImage(pod *corev1.PodTemplateSpec, image string) error {
 	}
 	pod.Spec.Containers[idx].Image = image
 	return nil
+}
+
+// appendFrameworkCoordinates appends the four framework runtime coordinate
+// env entries, in stable order, to the single regular runner container of the
+// effective Pod template: CBSE_ROOT_SEED and CBSE_SCENARIO_SEED as the
+// persisted decimal seeds, CBSE_REPLICATION_OFFSET as the persisted decimal
+// offset (including the explicit 0 of round 1), and CBSE_COMPLETION_INDEX as
+// the Kubernetes Downward API projection of the Indexed Job completion-index
+// annotation. All other user env and envFrom entries are preserved; no other
+// container (init, native sidecar, or ordinary sidecar) receives any of the
+// four variables. The caller has already deep-copied the custom template (or
+// built the default template), so this never mutates the CR's template. The
+// function fails closed on a missing or duplicate runner and on any container
+// claiming an exact reserved coordinate name.
+func appendFrameworkCoordinates(pod *corev1.PodTemplateSpec, req BuildRequest) error {
+	idx := -1
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == runnerContainerName {
+			if idx >= 0 {
+				return fmt.Errorf("template has more than one runner container")
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("template has no runner container")
+	}
+	if conflicts := reservedCoordEnvConflicts(pod); len(conflicts) != 0 {
+		return fmt.Errorf("template environment variable %s is reserved by the CBSE random-stream coordinate", conflicts[0])
+	}
+	pod.Spec.Containers[idx].Env = append(pod.Spec.Containers[idx].Env,
+		corev1.EnvVar{Name: envRootSeed, Value: strconv.FormatInt(req.RootSeed, 10)},
+		corev1.EnvVar{Name: envScenarioSeed, Value: strconv.FormatInt(req.ScenarioSeed, 10)},
+		corev1.EnvVar{Name: envReplicationOffset, Value: strconv.Itoa(req.ReplicationOffset)},
+		corev1.EnvVar{Name: envCompletionIndex, ValueFrom: &corev1.EnvVarSource{FieldRef: &completionIndexFieldRef}},
+	)
+	return nil
+}
+
+// reservedCoordEnvConflicts reports the exact reserved coordinate names found
+// in the env of any regular or init container. The Operator rejects these
+// names in a validated custom template, so a non-empty result is a defensive
+// construction failure.
+func reservedCoordEnvConflicts(pod *corev1.PodTemplateSpec) []string {
+	reserved := map[string]struct{}{
+		envRootSeed: {}, envScenarioSeed: {}, envReplicationOffset: {}, envCompletionIndex: {},
+	}
+	var conflicts []string
+	check := func(vars []corev1.EnvVar) {
+		for _, v := range vars {
+			if _, ok := reserved[v.Name]; ok {
+				conflicts = append(conflicts, v.Name)
+			}
+		}
+	}
+	for i := range pod.Spec.Containers {
+		check(pod.Spec.Containers[i].Env)
+	}
+	for i := range pod.Spec.InitContainers {
+		check(pod.Spec.InitContainers[i].Env)
+	}
+	return conflicts
 }
 
 // reservedLabels returns the five reserved identity labels for the Job and Pod

@@ -36,6 +36,9 @@ import (
 // Projection is the runner-start DB projection for one StartingRunners scenario.
 // It is a self-contained copy of persistence.RunnerStartProjection so the
 // scheduler contract does not depend on the persistence struct layout.
+// RootSeed and ScenarioSeed are the persisted seed coordinates (D1);
+// NumberOfComputedReps is the cumulative completed count persisted before the
+// current round and becomes the request's ReplicationOffset (D2).
 type Projection struct {
 	ID                   int
 	TranslationAttempt   int
@@ -46,6 +49,8 @@ type Projection struct {
 	ContainerImage       string
 	ProjectNamespace     string
 	ProjectName          string
+	RootSeed             int64
+	ScenarioSeed         int64
 }
 
 // Store is the Core DB surface the runner-start scheduler needs. The guarded
@@ -94,6 +99,8 @@ func (s *PersistenceStore) LoadProjection(ctx context.Context, scenarioID int) (
 		ContainerImage:       p.ContainerImage,
 		ProjectNamespace:     p.ProjectNamespace,
 		ProjectName:          p.ProjectName,
+		RootSeed:             p.RootSeed,
+		ScenarioSeed:         p.ScenarioSeed,
 	}, nil
 }
 
