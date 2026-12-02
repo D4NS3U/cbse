@@ -36,20 +36,24 @@
 //     replication-index order, to the existing extraction.
 //
 // Payload equality follows PostgreSQL JSONB semantics: JSON object key
-// order is irrelevant at every nesting level, while array order and every
-// value (including the integer-vs-float number spelling) remain
-// significant. The normalization is a pure selection: it never updates or
-// deletes Result DB rows, never substitutes a later row for a malformed
-// canonical, and never changes KPI extraction, confidence calculations, or
-// wave-size policy.
+// order is irrelevant at every nesting level, array order and every value
+// remain significant, and JSON numbers compare by their exact mathematical
+// value, so numerically equal numbers (1, 1.0, 1e0; 0 and -0) are equal
+// JSONB payload values and are never conflicts. The normalization is a
+// pure selection: it never updates or deletes Result DB rows, never
+// substitutes a later row for a malformed canonical, and never changes KPI
+// extraction, confidence calculations, or wave-size policy.
 package evaluation
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/D4NS3U/cbse/component-templates/post-processing-service/internal/resultdb"
 )
@@ -178,12 +182,15 @@ func ExtractMeanWaitTime(record []byte) (float64, bool) {
 }
 
 // canonicalJSON returns the canonical byte form of a JSONB payload for
-// value comparison: JSON object keys are sorted at every nesting level
-// (Go's map marshaling sorts keys), array order is preserved, and number
-// literals are kept verbatim so the integer-vs-float spelling stays
-// significant. This mirrors PostgreSQL JSONB value equality: object key
-// order is irrelevant, values and array order are significant. It reports
-// false when the payload is not a single valid JSON value.
+// value comparison: it decodes the payload and re-renders it as canonical
+// JSON — object keys sorted at every nesting level, array order
+// preserved, strings/booleans/null exact, and numbers as their exact
+// canonical decimal value — so JSONB-equivalent payloads (duplicate object
+// keys resolved to the decoded value, key-order differences, numerically
+// equal numbers) produce identical bytes and differing values never do.
+// This mirrors PostgreSQL JSONB value equality. It reports false when the
+// payload is not exactly one valid JSON value, including a payload with a
+// trailing JSON token after the single value.
 func canonicalJSON(payload []byte) (string, bool) {
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.UseNumber()
@@ -191,12 +198,152 @@ func canonicalJSON(payload []byte) (string, bool) {
 	if err := dec.Decode(&value); err != nil {
 		return "", false
 	}
-	if dec.More() {
+	// Exactly one JSON value: a second Decode must reach end of input.
+	// This rejects every trailing JSON token, including a stray ']' or '}'
+	// that Decoder.More would accept because it only looks for array or
+	// object continuation tokens.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return "", false // trailing content after the single JSON value
 	}
-	canonical, err := json.Marshal(value)
+	canonical, err := canonicalForm(value)
 	if err != nil {
 		return "", false
 	}
-	return string(canonical), true
+	return canonical, true
+}
+
+// canonicalForm renders one decoded JSON value in canonical JSON form:
+// object keys are sorted at every nesting level, array order is preserved,
+// strings are JSON-quoted, booleans and null render as true/false/null, and
+// numbers render as their exact canonical decimal value
+// (canonicalNumber). The output is byte-stable for JSONB-equivalent values
+// and is itself a valid JSON document.
+func canonicalForm(value any) (string, error) {
+	switch node := value.(type) {
+	case nil:
+		return "null", nil
+	case bool:
+		if node {
+			return "true", nil
+		}
+		return "false", nil
+	case string:
+		quoted, err := json.Marshal(node)
+		if err != nil {
+			return "", err
+		}
+		return string(quoted), nil
+	case json.Number:
+		canonical, ok := canonicalNumber(node)
+		if !ok {
+			return "", fmt.Errorf("number %q is not exactly renderable", node)
+		}
+		return canonical, nil
+	case map[string]any:
+		keys := make([]string, 0, len(node))
+		for key := range node {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		var buf bytes.Buffer
+		buf.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			quoted, err := json.Marshal(key)
+			if err != nil {
+				return "", err
+			}
+			buf.Write(quoted)
+			buf.WriteByte(':')
+			child, err := canonicalForm(node[key])
+			if err != nil {
+				return "", err
+			}
+			buf.WriteString(child)
+		}
+		buf.WriteByte('}')
+		return buf.String(), nil
+	case []any:
+		var buf bytes.Buffer
+		buf.WriteByte('[')
+		for i, child := range node {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			rendered, err := canonicalForm(child)
+			if err != nil {
+				return "", err
+			}
+			buf.WriteString(rendered)
+		}
+		buf.WriteByte(']')
+		return buf.String(), nil
+	default:
+		return "", fmt.Errorf("unsupported decoded JSON value of type %T", node)
+	}
+}
+
+// maxCanonicalExponent bounds the magnitude of the decimal exponent that
+// canonicalNumber renders exactly. PostgreSQL JSONB stores numbers as
+// numerics whose scale fits a smallint, so every value a JSONB column can
+// hold is orders of magnitude inside this bound; the guard is purely
+// defensive against a literal that is not JSONB-storable.
+const maxCanonicalExponent = 1 << 20
+
+// canonicalNumber renders a JSON number literal as the exact canonical
+// decimal form of its mathematical value: the significant digits with an
+// exact decimal point, no exponent, no trailing zeros, no leading zeros,
+// and a single spelling for zero. The form is a function of the value
+// alone, not of the literal's spelling, so 1, 1.0, and 1e0 all render as
+// "1", -0 renders as "0", and long high-precision decimals are preserved
+// digit-for-digit, without any float64 rounding. This mirrors PostgreSQL
+// JSONB numeric equality, where 1 == 1.0 == 1e0 and 0 == -0. It reports
+// false only for a literal that is not exactly renderable (an exponent
+// beyond int64 or beyond the JSONB-storable range).
+func canonicalNumber(n json.Number) (string, bool) {
+	s := string(n)
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign = "-"
+		s = s[1:]
+	}
+	var exponent int64
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.ParseInt(s[i+1:], 10, 64)
+		if err != nil {
+			return "", false // exponent beyond int64
+		}
+		exponent = e
+		s = s[:i]
+	}
+	fractionDigits := 0
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fractionDigits = len(s) - i - 1
+		s = s[:i] + s[i+1:]
+	}
+	digits := strings.TrimLeft(s, "0")
+	if digits == "" {
+		// Zero: sign and exponent are irrelevant, so 0 == -0 == 0.0 == 0e9.
+		return "0", true
+	}
+	decimalPoint := exponent - int64(fractionDigits)
+	for strings.HasSuffix(digits, "0") {
+		digits = digits[:len(digits)-1]
+		decimalPoint++
+	}
+	if decimalPoint > maxCanonicalExponent || decimalPoint < -maxCanonicalExponent {
+		return "", false // not exactly renderable within the JSONB range
+	}
+	if decimalPoint >= 0 {
+		return sign + digits + strings.Repeat("0", int(decimalPoint)), true
+	}
+	shift := -decimalPoint
+	if int64(len(digits)) > shift {
+		cut := len(digits) - int(shift)
+		return sign + digits[:cut] + "." + digits[cut:], true
+	}
+	return sign + "0." + strings.Repeat("0", int(shift)-len(digits)) + digits, true
 }

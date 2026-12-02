@@ -28,6 +28,17 @@ func attempt(id, repIdx int64, payload string) resultdb.Attempt {
 	return resultdb.Attempt{ID: id, ReplicationIndex: repIdx, Result: []byte(payload)}
 }
 
+// mustCanonical returns canonicalJSON's canonical byte form, failing the
+// test when the payload is not exactly one valid JSON value.
+func mustCanonical(t *testing.T, payload string) string {
+	t.Helper()
+	got, ok := canonicalJSON([]byte(payload))
+	if !ok {
+		t.Fatalf("canonicalJSON(%q) = %q, want a valid canonical form", payload, got)
+	}
+	return got
+}
+
 func TestNormalizeOneAttemptOneLogicalObservation(t *testing.T) {
 	canonical, conflicts := NormalizeAttempts([]resultdb.Attempt{
 		attempt(1, 0, `{"mean_wait_time":1.5}`),
@@ -124,14 +135,6 @@ func TestNormalizeDifferingProvenanceFieldIsRejectedWithDiagnostic(t *testing.T)
 }
 
 func TestNormalizeJSONBKeyOrderIrrelevantArraysSignificant(t *testing.T) {
-	mustCanonical := func(t *testing.T, payload string) string {
-		t.Helper()
-		got, ok := canonicalJSON([]byte(payload))
-		if !ok {
-			t.Fatalf("canonicalJSON(%q) = %q, want a valid canonical form", payload, got)
-		}
-		return got
-	}
 	// Object key order is irrelevant at every nesting level...
 	a := `{"b":1,"a":{"y":[1,2],"x":{"n":0}}}`
 	b := `{"a":{"x":{"n":0},"y":[1,2]},"b":1}`
@@ -144,17 +147,196 @@ func TestNormalizeJSONBKeyOrderIrrelevantArraysSignificant(t *testing.T) {
 	if got, want := mustCanonical(t, c), mustCanonical(t, d); got == want {
 		t.Fatalf("array order must be significant: %q == %q", got, want)
 	}
-	// ...and so is the integer-vs-float number spelling (JSONB stores
-	// integer and float distinctly).
+	// ...and JSON numbers compare by exact value, not spelling
+	// (PostgreSQL JSONB numeric semantics: 1 == 1.0 == 1e0), while a
+	// differing value stays significant.
 	e := `{"mean_wait_time":1}`
 	f := `{"mean_wait_time":1.0}`
-	if got, want := mustCanonical(t, e), mustCanonical(t, f); got == want {
-		t.Fatalf("number spelling must be significant: %q == %q", got, want)
+	g := `{"mean_wait_time":1e0}`
+	h := `{"mean_wait_time":1.50}`
+	if got, want := mustCanonical(t, e), mustCanonical(t, f); got != want {
+		t.Fatalf("numerically equal numbers must be equal: %q != %q", got, want)
 	}
-	// A differing value is significant.
-	g := `{"mean_wait_time":1.50}`
-	if got, want := mustCanonical(t, e), mustCanonical(t, g); got == want {
+	if got, want := mustCanonical(t, e), mustCanonical(t, g); got != want {
+		t.Fatalf("numerically equal numbers must be equal: %q != %q", got, want)
+	}
+	if got, want := mustCanonical(t, e), mustCanonical(t, h); got == want {
 		t.Fatalf("value change must be significant: %q == %q", got, want)
+	}
+}
+
+func TestNormalizeNumericallyEqualSpellingsAreEqualJSONBValues(t *testing.T) {
+	// PostgreSQL JSONB stores numbers as numerics: the spellings below are
+	// the same JSONB value and must canonicalize identically.
+	equalSpellings := []string{`1`, `1.0`, `1e0`, `1.00`, `10e-1`}
+	first := mustCanonical(t, equalSpellings[0])
+	for _, spelling := range equalSpellings[1:] {
+		if got := mustCanonical(t, spelling); got != first {
+			t.Fatalf("canonicalJSON(%q) = %q, want %q (JSONB numerically equal numbers are equal)", spelling, got, first)
+		}
+	}
+	// Negative zero is zero.
+	for _, spelling := range []string{`0`, `-0`, `-0.0`, `0e0`, `0.000`} {
+		if got := mustCanonical(t, spelling); got != `0` {
+			t.Fatalf("canonicalJSON(%q) = %q, want %q (0 == -0)", spelling, got, `0`)
+		}
+	}
+}
+
+func TestNormalizeNumericEqualityNestedAndInArrays(t *testing.T) {
+	// Numerically equal spellings are equal at every nesting level...
+	nestedA := `{"outer":{"inner":[1, 2.0, 3e0]}}`
+	nestedB := `{"outer":{"inner":[1.0, 2, 3]}}`
+	if got, want := mustCanonical(t, nestedA), mustCanonical(t, nestedB); got != want {
+		t.Fatalf("nested numeric equality: %q != %q", got, want)
+	}
+	// ...including top-level scalar payloads...
+	if got, want := mustCanonical(t, `1.50`), mustCanonical(t, `1.5e0`); got != want {
+		t.Fatalf("top-level numeric equality: %q != %q", got, want)
+	}
+	// ...while array order remains significant even when the multisets
+	// match.
+	if got, want := mustCanonical(t, `[1, 2.0]`), mustCanonical(t, `[2.0, 1]`); got == want {
+		t.Fatalf("array order must be significant: %q == %q", got, want)
+	}
+}
+
+func TestNormalizeNumericEqualityWithoutFloat64PrecisionLoss(t *testing.T) {
+	// A very large, high-precision value is compared digit-for-digit,
+	// without any float64 rounding...
+	precise := `{"mean_wait_time":123456789012345678901234567890.5}`
+	espell := `{"mean_wait_time":1234567890123456789012345678905e-1}`
+	if got, want := mustCanonical(t, precise), mustCanonical(t, espell); got != want {
+		t.Fatalf("exact large value: %q != %q", got, want)
+	}
+	if got, want := mustCanonical(t, precise), precise; got != want {
+		t.Fatalf("canonical form %q must keep every digit of %q", got, precise)
+	}
+	// ...values that float64 would collapse to the same double remain
+	// distinct.
+	closeA := `{"mean_wait_time":0.30000000000000004}`
+	closeB := `{"mean_wait_time":0.30000000000000004000000000000000000000001}`
+	if got, want := mustCanonical(t, closeA), mustCanonical(t, closeB); got == want {
+		t.Fatalf("distinct high-precision values must stay distinct: %q == %q", got, want)
+	}
+	// The canonical form keeps digits beyond float64 precision: 2^53+1 is
+	// not float64-representable and must not collapse to 2^53.
+	if got, want := mustCanonical(t, `{"mean_wait_time":9007199254740993}`), `{"mean_wait_time":9007199254740993}`; got != want {
+		t.Fatalf("canonical form = %q, want the exact literal %q (2^53+1)", got, want)
+	}
+}
+
+func TestNormalizeTrueNumericDifferencesAreConflicts(t *testing.T) {
+	pairs := [][2]string{
+		{`{"mean_wait_time":1}`, `{"mean_wait_time":1.5}`},
+		{`{"mean_wait_time":1e0}`, `{"mean_wait_time":2}`},
+		{`{"mean_wait_time":0.1}`, `{"mean_wait_time":0.2}`},
+		{`{"a":[1,2]}`, `{"a":[1.0,2.5]}`},
+		{`{"mean_wait_time":-1}`, `{"mean_wait_time":1}`},
+	}
+	for _, pair := range pairs {
+		if got, want := mustCanonical(t, pair[0]), mustCanonical(t, pair[1]); got == want {
+			t.Fatalf("distinct values must differ: %q == %q", pair[0], pair[1])
+		}
+	}
+	// And through the selection: a later numerically different payload is
+	// rejected from the sample, not absorbed as a duplicate.
+	canonical, conflicts := NormalizeAttempts([]resultdb.Attempt{
+		attempt(1, 0, `{"mean_wait_time":1}`),
+		attempt(2, 0, `{"mean_wait_time":1.5}`),
+	})
+	if len(canonical) != 1 || canonical[0].ID != 1 {
+		t.Fatalf("canonical = %+v, want the first row (id=1) retained", canonical)
+	}
+	if len(conflicts) != 1 || conflicts[0].ReplicationIndex != 0 || conflicts[0].CanonicalID != 1 || conflicts[0].RejectedID != 2 {
+		t.Fatalf("conflicts = %+v, want index 0, canonical 1, rejected 2", conflicts)
+	}
+}
+
+func TestNormalizeEqualNumericSpellingsAreHarmlessDuplicates(t *testing.T) {
+	// A retry whose only differences are JSON number spellings
+	// (1 vs 1.0 vs 1e0, 7 vs 7.0, 0 vs -0) is a JSONB-equivalent payload:
+	// no conflict, no sample inflation, and the lowest-id row stays
+	// canonical.
+	canonical, conflicts := NormalizeAttempts([]resultdb.Attempt{
+		attempt(1, 0, `{"mean_wait_time":1,"replication_index":0,"effective_seed":7}`),
+		attempt(2, 0, `{"effective_seed":7.0,"replication_index":0,"mean_wait_time":1e0}`),
+		attempt(3, 0, `{"mean_wait_time":1.00,"effective_seed":7e0,"replication_index":0}`),
+	})
+	if len(canonical) != 1 || canonical[0].ID != 1 {
+		t.Fatalf("canonical = %+v, want the first row (id=1)", canonical)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none (numerically equal payloads are JSONB-equal)", conflicts)
+	}
+	values := make([]float64, 0, len(canonical))
+	for _, obs := range canonical {
+		if v, ok := ExtractMeanWaitTime(obs.Result); ok {
+			values = append(values, v)
+		}
+	}
+	if len(values) != 1 {
+		t.Fatalf("sample size = %d, want 1 (numeric spellings do not inflate the sample)", len(values))
+	}
+	out, err := Evaluate(Input{
+		RunnerRound:      1,
+		NumberOfReps:     1,
+		ConfidenceMetric: 100,
+		Observations:     values,
+		Params:           testParams(),
+	})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if out.Replications != 1 {
+		t.Fatalf("replications = %d, want 1 (the cumulative logical sample)", out.Replications)
+	}
+}
+
+func TestNormalizeNegativeZeroIsZero(t *testing.T) {
+	// -0 and 0 are the same JSONB numeric value: the spelling difference
+	// is a harmless duplicate, not a conflict.
+	canonical, conflicts := NormalizeAttempts([]resultdb.Attempt{
+		attempt(1, 0, `{"mean_wait_time":-0}`),
+		attempt(2, 0, `{"mean_wait_time":0}`),
+	})
+	if len(canonical) != 1 || canonical[0].ID != 1 {
+		t.Fatalf("canonical = %+v, want the first row (id=1)", canonical)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none (-0 == 0)", conflicts)
+	}
+}
+
+func TestCanonicalJSONRejectsTrailingTokens(t *testing.T) {
+	// Exactly one JSON value is accepted...
+	if _, ok := canonicalJSON([]byte(`{"mean_wait_time":1.5}`)); !ok {
+		t.Fatalf("single JSON value must be accepted")
+	}
+	if _, ok := canonicalJSON([]byte(`  {"mean_wait_time":1.5}  `)); !ok {
+		t.Fatalf("surrounding whitespace must be accepted")
+	}
+	// ...and every trailing JSON token is rejected, whatever its kind.
+	trailing := []string{
+		`{"mean_wait_time":1.5} 2`, // trailing number
+		`{"mean_wait_time":1.5} }`, // stray close brace (More() would miss it)
+		`{"mean_wait_time":1.5} ]`, // stray close bracket (More() would miss it)
+		`{"mean_wait_time":1.5} null`,
+		`{"mean_wait_time":1.5} {"x":1}`,
+		`[1,2] 3`,
+		`1 "x"`,
+		`1 2 3`,
+	}
+	for _, payload := range trailing {
+		if got, ok := canonicalJSON([]byte(payload)); ok {
+			t.Fatalf("canonicalJSON(%q) accepted trailing token as %q", payload, got)
+		}
+	}
+	// Malformed payloads remain rejected.
+	for _, payload := range []string{`{`, `[1,2`, ``} {
+		if _, ok := canonicalJSON([]byte(payload)); ok {
+			t.Fatalf("canonicalJSON(%q) accepted a malformed payload", payload)
+		}
 	}
 }
 
