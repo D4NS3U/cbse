@@ -672,6 +672,150 @@ grep -Fq 'pinned_helm="${HELM:-}"' "${root}/test/harness/test-helm-chart.sh"
 grep -Fq 'cbse_helm_run_discovered' "${root}/test/harness/test-helm-chart.sh"
 grep -Fq 'assert-helpers.sh' "${root}/test/harness/test-helm-chart.sh"
 
+# ---------------------------------------------------------------------------
+# D5: seed-manifest comparison/validation self-tests. The real comparator
+# runs (no stubs): the validate mode accepts a valid manifest with a
+# credential-free receipt and fails closed on malformed, missing, and schema-
+# violating input; compare exits zero only on identical normalized scientific
+# stream assignments and fails on every meaningful mismatch with a
+# credential-free structural diff.
+# ---------------------------------------------------------------------------
+seed_manifest_fixture="${tmp}/seed-manifest-a.json"
+cat >"${seed_manifest_fixture}" <<'EOF'
+{"root_seed":123456789,"seed_derivation":"cbse-sha256-u63-v1","scenarios":[{"ordinal":0,"priority":1,"parameterset_id":5,"scenario_seed":1005,"replications":[{"replication_index":0,"effective_seed":1087958744799771484},{"replication_index":1,"effective_seed":7762809590106769675}]},{"ordinal":1,"priority":2,"parameterset_id":6,"scenario_seed":1006,"replications":[{"replication_index":0,"effective_seed":7250125374388564390},{"replication_index":1,"effective_seed":7762809590106769675},{"replication_index":2,"effective_seed":9222561881609104404}]}]}
+EOF
+cp "${seed_manifest_fixture}" "${tmp}/seed-manifest-b.json"
+
+seed_manifest_run() {
+  # seed_manifest_run <args...>: run the real comparator; capture rc and the
+  # combined output (the diff lines are the credential-free structural diff).
+  seed_manifest_rc=0
+  seed_manifest_out="$("${root}/test/harness/compare-seed-manifests.py" "$@" 2>&1)" || seed_manifest_rc=$?
+}
+
+# Positive: validate mode and an identical comparison.
+seed_manifest_run validate "${seed_manifest_fixture}"
+[[ "${seed_manifest_rc}" -eq 0 ]] || { echo "seed-manifest validator rejected a valid manifest: ${seed_manifest_out}" >&2; exit 1; }
+grep -Fq 'seed manifest valid: root_seed=123456789' <<<"${seed_manifest_out}" || {
+  echo "seed-manifest validate receipt missing: ${seed_manifest_out}" >&2
+  exit 1
+}
+seed_manifest_run compare "${seed_manifest_fixture}" "${tmp}/seed-manifest-b.json"
+[[ "${seed_manifest_rc}" -eq 0 ]] || { echo "seed-manifest comparator rejected equal manifests: ${seed_manifest_out}" >&2; exit 1; }
+grep -Fq 'seed manifests identical' <<<"${seed_manifest_out}" || {
+  echo "seed-manifest comparator equal receipt missing: ${seed_manifest_out}" >&2
+  exit 1
+}
+
+# Meaningful mismatches must fail with the structural diff named.
+seed_manifest_mismatch_case() {
+  local name="$1" mutate="$2" expected_rc="$3" expected_grep="$4"
+  python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+${mutate}
+json.dump(doc, open('${tmp}/sm-mismatch-${name}.json', 'w'))
+"
+  seed_manifest_run compare "${seed_manifest_fixture}" "${tmp}/sm-mismatch-${name}.json"
+  [[ "${seed_manifest_rc}" -eq "${expected_rc}" ]] || {
+    echo "seed-manifest comparator ${name}: rc ${seed_manifest_rc}, want ${expected_rc}: ${seed_manifest_out}" >&2
+    exit 1
+  }
+  grep -Fq "${expected_grep}" <<<"${seed_manifest_out}" || {
+    echo "seed-manifest comparator ${name}: diff line missing (${expected_grep}): ${seed_manifest_out}" >&2
+    exit 1
+  }
+}
+seed_manifest_mismatch_case "root" "doc['root_seed'] = 999" 1 "root_seed: A=123456789 B=999"
+# A differing derivation id is schema-invalid for the second manifest, so the
+# strict validation fails closed before the comparison (rc 2) - still a
+# failure naming the derivation.
+seed_manifest_mismatch_case "derivation" "doc['seed_derivation'] = 'cbse-sha256-u63-v9'" 2 "seed_derivation must be 'cbse-sha256-u63-v1'"
+seed_manifest_mismatch_case "scenario-count" "doc['scenarios'] = doc['scenarios'][:1]" 1 "scenario count: A=2 B=1"
+seed_manifest_mismatch_case "parameterset" "doc['scenarios'][1]['parameterset_id'] = 7" 1 "parameterset_id: A=6 B=7"
+seed_manifest_mismatch_case "scenario-seed" "doc['scenarios'][1]['scenario_seed'] = 1" 1 "scenario_seed: A=1006 B=1"
+seed_manifest_mismatch_case "effective-seed" "doc['scenarios'][0]['replications'][1]['effective_seed'] = 1" 1 "replication_index 1 effective_seed"
+seed_manifest_mismatch_case "replication-missing" "doc['scenarios'][0]['replications'] = doc['scenarios'][0]['replications'][:1]" 1 "replication indices only in A"
+
+# Malformed, missing, and schema-violating inputs must fail closed (rc 2).
+seed_manifest_invalid_case() {
+  local name
+  local setup
+  local expected_grep
+  local input
+  name="$1"
+  setup="$2"
+  expected_grep="$3"
+  input="${tmp}/sm-invalid-${name}.json"
+  case "${setup}" in
+    malformed) printf 'not json' >"${input}" ;;
+    missing) input="${tmp}/sm-invalid-${name}-does-not-exist.json" ;;
+    float) sed 's/1087958744799771484/1.5/' "${seed_manifest_fixture}" >"${input}" ;;
+    ordinal) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['scenarios'][0]['ordinal'] = 1
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+    unsorted) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['scenarios'][1]['replications'] = doc['scenarios'][1]['replications'][::-1]
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+    noncontiguous) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['scenarios'][1]['replications'][2]['replication_index'] = 3
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+    extrakey) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['extra'] = 1
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+    outrange) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['root_seed'] = 9223372036854775808
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+    string-type) python3 -c "
+import json
+doc = json.load(open('${seed_manifest_fixture}'))
+doc['scenarios'][0]['scenario_seed'] = '1005'
+json.dump(doc, open('${tmp}/sm-invalid-${name}.json', 'w'))
+" ;;
+  esac
+  seed_manifest_rc=0
+  seed_manifest_out="$("${root}/test/harness/compare-seed-manifests.py" validate "${input}" 2>&1)" || seed_manifest_rc=$?
+  [[ "${seed_manifest_rc}" -eq 2 ]] || {
+    echo "seed-manifest validator ${name}: rc ${seed_manifest_rc}, want 2: ${seed_manifest_out}" >&2
+    exit 1
+  }
+  grep -Fq "${expected_grep}" <<<"${seed_manifest_out}" || {
+    echo "seed-manifest validator ${name}: error line missing (${expected_grep}): ${seed_manifest_out}" >&2
+    exit 1
+  }
+}
+seed_manifest_invalid_case "malformed" malformed "not a single valid JSON document"
+seed_manifest_invalid_case "missing" missing "unreadable manifest"
+seed_manifest_invalid_case "float" float "non-integer number"
+seed_manifest_invalid_case "ordinal" ordinal "ordinal must equal the array position"
+seed_manifest_invalid_case "unsorted" unsorted "sorted strictly ascending"
+seed_manifest_invalid_case "noncontiguous" noncontiguous "exactly contiguous"
+seed_manifest_invalid_case "extrakey" extrakey "unknown"
+seed_manifest_invalid_case "outrange" outrange "outside the required range"
+seed_manifest_invalid_case "string-type" string-type "must be an integer"
+
+# D5: cluster-free wave-partition acceptance against the actual D3 runner-
+# base cbse_random facade (one-wave vs partitioned normalized-sequence byte
+# identity, same-index retry identity, reference PPS lowest-id canonical /
+# duplicate / conflict semantics, and missing/malformed fail-closed).
+PYTHONPATH="${root}/component-templates/translator/runner-base" \
+  python3 "${root}/test/harness/wave-partition-acceptance.py"
+
 
 # ---------------------------------------------------------------------------
 # H5: installer selection and the smoke.sh command flow for both installers,
@@ -742,10 +886,19 @@ esac
 EOF
 chmod +x "${tmp}/fake-helm"
 
-# Fake go: the smoke orchestrator ends with `go test -tags=e2e`; the
-# self-test asserts orchestration, not the suite, so the fake succeeds.
+# Fake go: the smoke orchestrator ends with `go test -tags=e2e` and then
+# validates the run's seed manifest. The self-test asserts orchestration, not
+# the suite: the fake succeeds and writes the terminal-success seed manifest
+# into CBSE_ARTIFACT_DIR (a minimal schema-valid fixture), so the manifest
+# plumbing under test is the real strict validator, not the suite.
 cat >"${tmp}/fake-bin/go" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${CBSE_ARTIFACT_DIR:-}" ]]; then
+  mkdir -p "${CBSE_ARTIFACT_DIR}"
+  cat >"${CBSE_ARTIFACT_DIR}/seed-manifest.json" <<'JSON'
+{"root_seed":123456789,"seed_derivation":"cbse-sha256-u63-v1","scenarios":[{"ordinal":0,"priority":1,"parameterset_id":5,"scenario_seed":1005,"replications":[{"replication_index":0,"effective_seed":1087958744799771484},{"replication_index":1,"effective_seed":7762809590106769675}]}]}
+JSON
+fi
 exit 0
 EOF
 chmod +x "${tmp}/fake-bin/go"
@@ -890,6 +1043,13 @@ grep -Fqx manifest "${m_art}/stack-installer.txt" || { echo "manifest flow did n
 [[ -s "${m_art}/stack.yaml" ]] || { echo "manifest flow lost stack.yaml rendering" >&2; exit 1; }
 grep -Fq '"installer":"manifest"' "${m_art}/summary.json" || { echo "manifest summary missing the installer field" >&2; exit 1; }
 grep -Fq '"result":"passed"' "${m_art}/summary.json" || { echo "manifest summary reports a failure" >&2; exit 1; }
+# The D5 seed-manifest plumbing: the terminal-success manifest is present and
+# the strict validator produced its credential-free receipt.
+[[ -f "${m_art}/seed-manifest.json" ]] || { echo "manifest flow lost the terminal seed manifest" >&2; exit 1; }
+grep -Fq 'seed manifest valid: root_seed=123456789' "${m_art}/seed-manifest-validation.txt" || {
+  echo "manifest flow seed-manifest validation receipt missing or failed" >&2
+  exit 1
+}
 # No Secret payload may leak into the artifacts (sentinel in both encodings).
 grep -Rq 'SENTINEL_SECRET_PAYLOAD\|U0VOVElORUxfU0VDUkVUX1BBWUxPQUQ=' "${m_art}" && {
   echo "manifest flow leaked the registry Secret payload into the artifacts" >&2
@@ -950,6 +1110,13 @@ grep -Fqx helm "${h_art}/stack-installer.txt" || { echo "helm flow did not write
 [[ ! -f "${h_art}/stack.yaml" ]] || { echo "helm flow wrote stack.yaml (manifest-only artifact)" >&2; exit 1; }
 grep -Fq '"installer":"helm"' "${h_art}/summary.json" || { echo "helm summary missing the installer field" >&2; exit 1; }
 grep -Fq '"result":"passed"' "${h_art}/summary.json" || { echo "helm summary reports a failure" >&2; exit 1; }
+# The D5 seed-manifest plumbing is installer-agnostic: the Helm run's
+# terminal-success manifest is present and validated too.
+[[ -f "${h_art}/seed-manifest.json" ]] || { echo "helm flow lost the terminal seed manifest" >&2; exit 1; }
+grep -Fq 'seed manifest valid: root_seed=123456789' "${h_art}/seed-manifest-validation.txt" || {
+  echo "helm flow seed-manifest validation receipt missing or failed" >&2
+  exit 1
+}
 # The generated values file: private (0600), exactly five digest components,
 # locked auxiliary images included.
 h_values="${h_art}/helm-values.yaml"
