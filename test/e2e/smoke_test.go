@@ -692,6 +692,16 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			fmt.Sprintf("scenario_%d_results", loop2ID), 0, string(conflictPayload))
 		Expect(err).NotTo(HaveOccurred())
 
+		// The synthetic rows must enter the stream before the scenario's
+		// final reference PPS evaluation: the scenario must still be in
+		// flight here. (If the in-flight window was missed, the conflict
+		// would never be observed and the failure would be opaque; name it
+		// explicitly.)
+		stateNow := queryDatabase(fmt.Sprintf(
+			"SELECT ss.state FROM scenario_status ss WHERE ss.id=%d", loop2ID))
+		Expect(stateNow).NotTo(Equal("Finished"),
+			"the batch-2 loop scenario finalized before the synthetic inserts landed; the in-flight window was missed (harness timing - rerun)")
+
 		syntheticScenarioID = loop2ID
 	})
 
@@ -1063,8 +1073,14 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			"SELECT id, replication_index, result FROM scenario_%d_results ORDER BY replication_index ASC, id ASC",
 			syntheticScenarioID)))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(finalRows).To(HaveLen(len(syntheticSnapshot)+2),
-			"the synthetic scenario's attempt table must hold exactly the pre-insert snapshot plus the two harness-owned synthetic rows")
+		// The snapshot was taken while the scenario's second round was in
+		// flight, so natural attempts written after the snapshot are
+		// legitimate; the invariant is that nothing from the snapshot or the
+		// synthetic pair was lost or modified (checked below) and every row
+		// (including late natural ones) is stream-consistent (checked in the
+		// per-scenario verification above over the full final row set).
+		Expect(len(finalRows)).To(BeNumerically(">=", len(syntheticSnapshot)+2),
+			"the synthetic scenario's attempt table must hold at least the pre-insert snapshot plus the two harness-owned synthetic rows")
 		byID := map[int64]attemptRow{}
 		for _, row := range finalRows {
 			byID[row.id] = row
@@ -2315,7 +2331,7 @@ func insertResultAttemptRow(table string, replicationIndex int64, resultText str
 		kubectl,
 		"--kubeconfig", requiredEnv("KUBECONFIG"),
 		"exec", "-n", namespace, "deployment/"+project+"-resultdb", "--",
-		"sh", "-c", "PGPASSWORD=smoke psql -U smoke -d result_db -At -c "+shQuote(query),
+		"sh", "-c", "PGPASSWORD=smoke psql -U smoke -d result_db -Atq -c "+shQuote(query),
 	)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -2324,7 +2340,13 @@ func insertResultAttemptRow(table string, replicationIndex int64, resultText str
 	if err := cmd.Run(); err != nil {
 		return 0, fmt.Errorf("synthetic attempt insert into %s failed: %s", table, strings.TrimSpace(stdout.String()+stderr.String()))
 	}
-	id, err := strconv.ParseInt(strings.TrimSpace(stdout.String()), 10, 64)
+	// psql prints the RETURNING value on its own line (with -q the command
+	// tag is suppressed, but take the first line regardless).
+	firstLine := strings.TrimRight(stdout.String(), "\n")
+	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(firstLine), 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("malformed insert RETURNING id %q: %v", stdout.String(), err)
 	}
