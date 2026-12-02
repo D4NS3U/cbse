@@ -141,6 +141,16 @@ func TestGenerateWritesBuildContext(t *testing.T) {
 	if !strings.Contains(string(df), `ENTRYPOINT ["python3", "/runner/main.py"]`) {
 		t.Fatalf("Dockerfile missing entrypoint: %s", df)
 	}
+	// The generated Dockerfile inherits the supplied digest-pinned base as-is
+	// and neither copies nor reinstalls the derivation module: the base image
+	// supplies cbse_random at its fixed root-owned path on the base
+	// PYTHONPATH, so the generated context adds no Python packages, no
+	// requirements lock, and no copy of the module.
+	for _, forbidden := range []string{"cbse_random", "pip install", "requirements", "RUN "} {
+		if strings.Contains(string(df), forbidden) {
+			t.Fatalf("Dockerfile must only inherit the digest base and copy the runner context, found %q in:\n%s", forbidden, df)
+		}
+	}
 	sj, err := os.ReadFile(filepath.Join(ws, "runner", "scenario.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -174,9 +184,30 @@ func TestGenerateWritesBuildContext(t *testing.T) {
 	if strings.Contains(string(rj), "dpswd") {
 		t.Fatalf("resultdb.json must not contain DetailDB password")
 	}
-	for _, p := range []string{"main.py", "model.py", "resultdb.py", "database_endpoint/dns.py", "database_endpoint/ipv4.py", "database_endpoint/ipv6.py", "database_endpoint/dispatcher.py"} {
+	for _, p := range []string{"main.py", "model.py", "result.py", "resultdb.py", "database_endpoint/dns.py", "database_endpoint/ipv4.py", "database_endpoint/ipv6.py", "database_endpoint/dispatcher.py"} {
 		if _, err := os.Stat(filepath.Join(ws, "runner", p)); err != nil {
 			t.Fatalf("missing embedded runner file %s: %v", p, err)
+		}
+	}
+	// The obsolete local-derivation module is gone: the derivation ships in
+	// the immutable base image, and no private copy may be generated.
+	if _, err := os.Stat(filepath.Join(ws, "runner", "seed.py")); err == nil {
+		t.Fatal("seed.py must not ship in the generated runner (the derivation lives in the base image)")
+	}
+	// The entrypoint consumes the base-image facade and carries no hostname,
+	// local hash, or retired seed-contract reference.
+	mainSrc, err := os.ReadFile(filepath.Join(ws, "runner", "main.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"cbse_random.derive_stream()", "random.Random(stream.effective_seed)"} {
+		if !strings.Contains(string(mainSrc), want) {
+			t.Fatalf("main.py must contain %q:\n%s", want, mainSrc)
+		}
+	}
+	for _, forbidden := range []string{"gethostname", "seed_policy", "derive_seed"} {
+		if strings.Contains(string(mainSrc), forbidden) {
+			t.Fatalf("main.py must not reference %q:\n%s", forbidden, mainSrc)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(ws, "runner", "database_endpoint", "test_dispatcher.py")); err == nil {

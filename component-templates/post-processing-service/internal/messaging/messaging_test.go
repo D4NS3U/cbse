@@ -62,6 +62,22 @@ func metObservations() []float64 {
 	return obs
 }
 
+// metAttempts returns the 41 canonical attempt rows of the hand-computed
+// met vector (one distinct ascending replication index per observation,
+// ids in the same order).
+func metAttempts() []resultdb.Attempt {
+	obs := metObservations()
+	attempts := make([]resultdb.Attempt, 0, len(obs))
+	for i, v := range obs {
+		attempts = append(attempts, resultdb.Attempt{
+			ID:               int64(i + 1),
+			ReplicationIndex: int64(i),
+			Result:           []byte(fmt.Sprintf(`{"mean_wait_time":%v}`, v)),
+		})
+	}
+	return attempts
+}
+
 // --- fakes -----------------------------------------------------------------
 
 // fakeManager is a Manager stub with a per-call error sequence.
@@ -189,10 +205,17 @@ func (c *fakeConsumer) Fetch(ctx context.Context) (Message, error) {
 	}
 }
 
-// fakeResultConn serves the JSONB rows the fake connector built from its
+// fakeResultConn serves the attempt rows the fake connector built from its
 // configured FetchResult.
 type fakeResultConn struct {
-	rows [][]byte
+	rows []attemptRow
+}
+
+// attemptRow is one stored execution attempt served by the fake rows.
+type attemptRow struct {
+	id      int64
+	repIdx  int64
+	payload []byte
 }
 
 func (c *fakeResultConn) Exec(context.Context, string, ...any) error { return nil }
@@ -204,7 +227,7 @@ func (c *fakeResultConn) Query(context.Context, string, ...any) (resultdb.Rows, 
 func (c *fakeResultConn) Close(context.Context) error { return nil }
 
 type fakeResultRows struct {
-	rows [][]byte
+	rows []attemptRow
 	idx  int
 }
 
@@ -220,13 +243,13 @@ func (r *fakeResultRows) Scan(dest ...any) error {
 	if r.idx == 0 || r.idx > len(r.rows) {
 		return errors.New("scan past end")
 	}
-	for _, d := range dest {
-		if p, ok := d.(*[]byte); ok {
-			*p = r.rows[r.idx-1]
-		} else {
-			return errors.New("unsupported scan dest")
-		}
+	row := r.rows[r.idx-1]
+	if len(dest) != 3 {
+		return errors.New("unsupported scan dest count")
 	}
+	*(dest[0].(*int64)) = row.id
+	*(dest[1].(*int64)) = row.repIdx
+	*(dest[2].(*[]byte)) = append([]byte(nil), row.payload...)
 	return nil
 }
 
@@ -234,10 +257,8 @@ func (r *fakeResultRows) Close() error { return nil }
 func (r *fakeResultRows) Err() error   { return nil }
 
 // fakeConnector is a resultdb.Connector stub. Connect records the call,
-// applies an optional delay (for the in-progress ack test), and serves JSONB
-// rows that re-extract exactly the configured FetchResult (one
-// {"mean_wait_time": v} row per value, plus one empty-object row per
-// malformed count).
+// applies an optional delay (for the in-progress ack test), and serves the
+// configured attempt rows verbatim.
 type fakeConnector struct {
 	mu    sync.Mutex
 	calls int
@@ -260,12 +281,9 @@ func (c *fakeConnector) Connect(ctx context.Context, _ string, _ int32, _, _, _ 
 			return nil, ctx.Err()
 		}
 	}
-	rows := make([][]byte, 0, len(c.res.Values)+c.res.Malformed)
-	for _, v := range c.res.Values {
-		rows = append(rows, []byte(fmt.Sprintf(`{"mean_wait_time":%v}`, v)))
-	}
-	for i := 0; i < c.res.Malformed; i++ {
-		rows = append(rows, []byte(`{}`))
+	rows := make([]attemptRow, 0, len(c.res.Attempts))
+	for _, a := range c.res.Attempts {
+		rows = append(rows, attemptRow{id: a.ID, repIdx: a.ReplicationIndex, payload: a.Result})
 	}
 	return &fakeResultConn{rows: rows}, nil
 }
@@ -388,7 +406,7 @@ func procDeps(t *testing.T, policy evaluation.Policy, conn *fakeConnector, pub *
 }
 
 func TestProcessStatisticalMet(t *testing.T) {
-	conn := &fakeConnector{res: resultdb.FetchResult{Values: metObservations(), Rows: 41}}
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: metAttempts()}}
 	pub := &fakePublisher{}
 	p := New(procDeps(t, evaluation.PolicyStatistical, conn, pub))
 
@@ -507,7 +525,7 @@ func TestProcessDBFailureLeavesUnacked(t *testing.T) {
 }
 
 func TestProcessPublishFailureLeavesUnacked(t *testing.T) {
-	conn := &fakeConnector{res: resultdb.FetchResult{Values: metObservations(), Rows: 41}}
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: metAttempts()}}
 	pub := &fakePublisher{err: errors.New("puback timeout")}
 	p := New(procDeps(t, evaluation.PolicyStatistical, conn, pub))
 
@@ -564,13 +582,19 @@ func TestProcessDeterministicSkipsResultDB(t *testing.T) {
 	}
 }
 
-func TestProcessMalformedRowsLogged(t *testing.T) {
+func TestProcessMalformedCanonicalObservationsLogged(t *testing.T) {
 	var buf bytes.Buffer
-	conn := &fakeConnector{res: resultdb.FetchResult{
-		Values:    []float64{5},
-		Malformed: 3,
-		Rows:      4,
-	}}
+	// One usable canonical observation and three malformed canonical
+	// observations, each at a distinct replication index: the malformed
+	// canonicals are skipped under the existing malformed-result behavior
+	// (never substituted by a later row) and the sample is the single
+	// usable observation.
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: []resultdb.Attempt{
+		{ID: 1, ReplicationIndex: 0, Result: []byte(`{"mean_wait_time":5}`)},
+		{ID: 2, ReplicationIndex: 1, Result: []byte(`{}`)},
+		{ID: 3, ReplicationIndex: 2, Result: []byte(`{"mean_wait_time":null}`)},
+		{ID: 4, ReplicationIndex: 3, Result: []byte(`{"mean_wait_time":"fast"}`)},
+	}}}
 	pub := &fakePublisher{}
 	deps := procDeps(t, evaluation.PolicyStatistical, conn, pub)
 	deps.Logger = log.New(&buf, "", 0)
@@ -580,8 +604,8 @@ func TestProcessMalformedRowsLogged(t *testing.T) {
 	if err := p.handle(context.Background(), msg); err != nil {
 		t.Fatalf("handle: %v", err)
 	}
-	if got := buf.String(); !bytes.Contains([]byte(got), []byte("3 malformed")) {
-		t.Fatalf("log %q missing the malformed-row count", got)
+	if got := buf.String(); !bytes.Contains([]byte(got), []byte("3 malformed canonical observations")) {
+		t.Fatalf("log %q missing the malformed-canonical count", got)
 	}
 	v, err := wire.DecodeVerdict(pub.all()[0].data)
 	if err != nil {
@@ -593,10 +617,84 @@ func TestProcessMalformedRowsLogged(t *testing.T) {
 	}
 }
 
+func TestProcessConflictWarningLoggedAndSampleNotInflated(t *testing.T) {
+	var buf bytes.Buffer
+	// Two attempts at index 0 (a retry): the lowest id is canonical, the
+	// later differing payload is rejected with a structured warning; one
+	// more distinct index. The sample is the canonical observations only.
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: []resultdb.Attempt{
+		{ID: 1, ReplicationIndex: 0, Result: []byte(`{"mean_wait_time":5,"effective_seed":1}`)},
+		{ID: 2, ReplicationIndex: 0, Result: []byte(`{"mean_wait_time":6,"effective_seed":2}`)},
+		{ID: 3, ReplicationIndex: 1, Result: []byte(`{"mean_wait_time":7}`)},
+	}}}
+	pub := &fakePublisher{}
+	deps := procDeps(t, evaluation.PolicyStatistical, conn, pub)
+	deps.Logger = log.New(&buf, "", 0)
+	p := New(deps)
+
+	msg := &fakeMessage{data: validRequestJSON(t, 42, 1, 2, 0.5)}
+	if err := p.handle(context.Background(), msg); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		"replication_index=0", "canonical_attempt_id=1", "rejected_attempt_id=2",
+	} {
+		if !bytes.Contains([]byte(got), []byte(want)) {
+			t.Fatalf("log %q missing the structured conflict field %q", got, want)
+		}
+	}
+	v, err := wire.DecodeVerdict(pub.all()[0].data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// The differing retry did not replace the canonical nor inflate the
+	// sample: n = 2 canonical observations.
+	if v.Verdict != wire.VerdictAdditionalRunners || v.Replications != 2 {
+		t.Fatalf("verdict = %q reps=%d, want additional_runners/2 (canonical-only cumulative sample)", v.Verdict, v.Replications)
+	}
+}
+
+func TestProcessDuplicateAttemptsDoNotInflateSample(t *testing.T) {
+	// Three identical attempts at index 0 (equal complete payloads) plus
+	// one attempt at index 1 normalize to two observations; the duplicate
+	// retries do not inflate the sample and produce no conflict warning.
+	var buf bytes.Buffer
+	payload := []byte(`{"mean_wait_time":5,"replication_index":0,"effective_seed":1}`)
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: []resultdb.Attempt{
+		{ID: 1, ReplicationIndex: 0, Result: append([]byte(nil), payload...)},
+		{ID: 2, ReplicationIndex: 0, Result: append([]byte(nil), payload...)},
+		{ID: 3, ReplicationIndex: 0, Result: append([]byte(nil), payload...)},
+		{ID: 4, ReplicationIndex: 1, Result: []byte(`{"mean_wait_time":5,"replication_index":1,"effective_seed":2}`)},
+	}}}
+	pub := &fakePublisher{}
+	deps := procDeps(t, evaluation.PolicyStatistical, conn, pub)
+	deps.Logger = log.New(&buf, "", 0)
+	p := New(deps)
+
+	msg := &fakeMessage{data: validRequestJSON(t, 42, 1, 2, 100)}
+	if err := p.handle(context.Background(), msg); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if got := buf.String(); bytes.Contains([]byte(got), []byte("attempt conflict")) {
+		t.Fatalf("log %q must not report conflicts for equal duplicate payloads", got)
+	}
+	v, err := wire.DecodeVerdict(pub.all()[0].data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if v.Replications != 2 {
+		t.Fatalf("replications = %d, want 2 (one canonical observation per index)", v.Replications)
+	}
+	if v.SampleMean != 5 {
+		t.Fatalf("sample mean = %v, want 5 (both canonical observations are 5)", v.SampleMean)
+	}
+}
+
 // --- Run loop tests -----------------------------------------------------------
 
 func TestRunBindRetryThenProcess(t *testing.T) {
-	conn := &fakeConnector{res: resultdb.FetchResult{Values: metObservations(), Rows: 41}}
+	conn := &fakeConnector{res: resultdb.FetchResult{Attempts: metAttempts()}}
 	pub := &fakePublisher{}
 	deps := procDeps(t, evaluation.PolicyStatistical, conn, pub)
 	cons := &fakeConsumer{msgs: []Message{&fakeMessage{data: validRequestJSON(t, 42, 1, 41, 0.5)}}}
@@ -687,7 +785,7 @@ func TestRunInProgressDuringLongQuery(t *testing.T) {
 	// The fake connector is replaced by a query-delay stub so the 20ms
 	// in-progress cadence fires at least once during the fetch.
 	conn := &fakeConnector{
-		res:   resultdb.FetchResult{Values: metObservations(), Rows: 41},
+		res:   resultdb.FetchResult{Attempts: metAttempts()},
 		delay: 60 * time.Millisecond,
 	}
 	pub := &fakePublisher{}

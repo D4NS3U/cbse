@@ -14,32 +14,35 @@
 
 """Runner entrypoint for the reference example generator.
 
-Reads the baked scenario parameters and Result DB connection, runs the
-single-server queue, and inserts one JSONB result. It starts the baked
-scenario without command, arguments, or environment variables from SM and
-obtains its Pod hostname from the container runtime with socket.gethostname().
+Reads the baked scenario parameters and Result DB connection, derives the
+replication stream through the base-image ``cbse_random`` facade, runs the
+single-server queue from the descriptor's effective seed, and appends one
+JSONB attempt row (the global replication index plus the complete
+scientific/provenance result record) to the scenario result table.
 
-TRANSITIONAL W1/W2 COMPATIBILITY (orchestration decision msg_a5e124c5ecc0,
-2026-11-30): the generated scenario.json no longer carries a seed - the
-canonical scenario seed is persisted by the Scenario Manager and delivered to
-the runner Job in a later slice, with the effective seed derived by the
-base-image ``cbse_random`` facade (cbse-sha256-u63-v1). Until that path
-exists, this runner derives its local PRNG seed from the baked scenario_id
-and the runtime hostname (see seed.py). This is a narrowly scoped W1/W2
-compatibility measure, not scientific provenance and not a new seed contract;
-the final provenance fields (root seed, scenario seed, replication index,
-derivation, RNG algorithm) are added by the later runner slice.
+The Scenario Manager persists the scenario seed and delivers all four
+framework runtime coordinates (root seed, scenario seed, replication offset,
+completion index) as Job environment variables; the base image supplies the
+single ``cbse_random`` derivation module at its fixed root-owned path on the
+base ``PYTHONPATH``. This generated runner contains no private copy of the
+derivation and no second derivation or compatibility branch: the stream is
+derived exactly once, from the runtime coordinates, with no fallback.
+
+Every execution attempt appends its own row; a Kubernetes replacement retry
+of the same replication index appends another row (the reference PPS
+normalizes the cumulative attempts). A contract violation or Result DB
+failure exits non-zero and consumes the current attempt; the runner performs
+no inner retry.
 """
 
 import json
 import random
-import socket
 import sys
 
+import cbse_random
 import model
 import result
 import resultdb
-from seed import derive_seed
 
 SCENARIO_PATH = "/runner/scenario.json"
 RESULTDB_PATH = "/runner/resultdb.json"
@@ -54,15 +57,18 @@ def main():
     scenario = load_json(SCENARIO_PATH)
     db_config = load_json(RESULTDB_PATH)
 
-    # The baked scenario_id is the runner's own identity for the
-    # transitional derivation; its absence is a permanent failure.
+    # The baked scenario_id is the runner's own result-table identity; its
+    # absence is a permanent failure.
     if "scenario_id" not in scenario:
         sys.stderr.write("baked scenario_id must not be absent\n")
         sys.exit(1)
 
-    hostname = socket.gethostname()
-    effective_seed = derive_seed(scenario["scenario_id"], hostname)
-    rng = random.Random(effective_seed)
+    # The single derivation path: the base-image facade reads the four
+    # framework runtime coordinates and derives the effective seed
+    # (cbse-sha256-u63-v1). There is no hostname, local hash, or environment
+    # fallback; a coordinate contract violation propagates and fails the Pod.
+    stream = cbse_random.derive_stream()
+    rng = random.Random(stream.effective_seed)
 
     completed, mean_wait = model.run(
         scenario["arrival_rate"],
@@ -71,7 +77,7 @@ def main():
         rng,
     )
 
-    result_record = result.build_result(scenario, completed, mean_wait, effective_seed)
+    result_record = result.build_result(scenario, stream, completed, mean_wait)
 
     try:
         resultdb.insert(scenario["scenario_id"], result_record, db_config)

@@ -27,11 +27,18 @@ func sampleDB() DatabaseConfig {
 	return DatabaseConfig{Host: "db.example.com", Port: 5432, DBName: "results", User: "u", Password: "p"}
 }
 
+// attemptRow is one stored execution attempt served by the fake rows.
+type attemptRow struct {
+	id      int64
+	repIdx  int64
+	payload []byte
+}
+
 // fakeConn records the statements it executes and serves a fixed row set.
 type fakeConn struct {
 	execSQL    []string
 	querySQL   string
-	rows       [][]byte
+	rows       []attemptRow
 	queryErr   error
 	execErr    error
 	scanErr    error
@@ -62,10 +69,11 @@ func (c *fakeConn) Close(_ context.Context) error {
 	return nil
 }
 
-// fakeRows serves a fixed slice of rows; a nil cell produces a scan error to
-// emulate a NULL scanned into a non-nullable column.
+// fakeRows serves a fixed slice of attempt rows; a nil payload cell
+// produces a scan error to emulate a NULL scanned into a non-nullable
+// column.
 type fakeRows struct {
-	rows    [][]byte
+	rows    []attemptRow
 	idx     int
 	scanErr error
 	rowsErr error
@@ -86,14 +94,16 @@ func (r *fakeRows) Scan(dest ...any) error {
 	if r.idx == 0 || r.idx > len(r.rows) {
 		return errors.New("scan past end")
 	}
-	cell := r.rows[r.idx-1]
-	for _, d := range dest {
-		if p, ok := d.(*[]byte); ok {
-			*p = cell
-		} else {
-			return errors.New("unsupported scan dest")
-		}
+	row := r.rows[r.idx-1]
+	if len(dest) != 3 {
+		return errors.New("unsupported scan dest count")
 	}
+	*(dest[0].(*int64)) = row.id
+	*(dest[1].(*int64)) = row.repIdx
+	if row.payload == nil {
+		return errors.New("NULL into non-nullable jsonb")
+	}
+	*(dest[2].(*[]byte)) = row.payload
 	return nil
 }
 
@@ -111,21 +121,37 @@ func (f fakeConnector) Connect(_ context.Context, _ string, _ int32, _, _, _ str
 	return f.conn, nil
 }
 
-func TestFetchExtractsFiniteMeanWaitTimes(t *testing.T) {
-	conn := &fakeConn{rows: [][]byte{
-		[]byte(`{"parameterset_id":1,"arrival_rate":1.0,"service_rate":2.0,"run_duration":60,"seed_policy":1,"effective_seed":7,"completed_customers":9,"mean_wait_time":1.5}`),
-		[]byte(`{"mean_wait_time":2.5}`),
-		[]byte(`{"mean_wait_time":0}`),
+func TestFetchReturnsCumulativeAttemptsInOrder(t *testing.T) {
+	// Attempts across multiple completed waves (different Jobs): two rows
+	// share replication index 0 (a retry), plus one row each for indices 1
+	// and 2. The fake serves them in the exact (replication_index ASC, id
+	// ASC) order the query demands, and the fetch must expose them verbatim
+	// as typed attempt records.
+	conn := &fakeConn{rows: []attemptRow{
+		{id: 1, repIdx: 0, payload: []byte(`{"mean_wait_time":1.5,"root_seed":123456789,"scenario_seed":1001,"replication_index":0,"effective_seed":1}`)},
+		{id: 2, repIdx: 0, payload: []byte(`{"mean_wait_time":1.5,"root_seed":123456789,"scenario_seed":1001,"replication_index":0,"effective_seed":1}`)},
+		{id: 3, repIdx: 1, payload: []byte(`{"mean_wait_time":2.5,"replication_index":1,"effective_seed":2}`)},
+		{id: 4, repIdx: 2, payload: []byte(`{"mean_wait_time":0,"replication_index":2,"effective_seed":3}`)},
 	}}
 	res, err := Fetch(context.Background(), sampleDB(), 7, fakeConnector{conn})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if res.Rows != 3 || res.Malformed != 0 || len(res.Values) != 3 {
-		t.Fatalf("result = %+v, want rows=3 malformed=0 values=3", res)
+	if len(res.Attempts) != 4 {
+		t.Fatalf("attempts = %d, want 4 (the cumulative sample across waves)", len(res.Attempts))
 	}
-	if res.Values[0] != 1.5 || res.Values[1] != 2.5 || res.Values[2] != 0 {
-		t.Fatalf("values = %v, want [1.5 2.5 0]", res.Values)
+	for i, want := range []struct {
+		id     int64
+		repIdx int64
+	}{
+		{1, 0}, {2, 0}, {3, 1}, {4, 2},
+	} {
+		if res.Attempts[i].ID != want.id || res.Attempts[i].ReplicationIndex != want.repIdx {
+			t.Fatalf("attempt[%d] = %+v, want id=%d index=%d", i, res.Attempts[i], want.id, want.repIdx)
+		}
+	}
+	if got := string(res.Attempts[0].Result); got != `{"mean_wait_time":1.5,"root_seed":123456789,"scenario_seed":1001,"replication_index":0,"effective_seed":1}` {
+		t.Fatalf("payload = %q (the complete JSONB must be exposed verbatim)", got)
 	}
 	if conn.connected != 1 || conn.closed != 1 {
 		t.Fatalf("connect/close = %d/%d, want 1/1", conn.connected, conn.closed)
@@ -134,30 +160,12 @@ func TestFetchExtractsFiniteMeanWaitTimes(t *testing.T) {
 	if len(conn.execSQL) != 1 || !strings.Contains(conn.execSQL[0], "SET statement_timeout") || !strings.Contains(conn.execSQL[0], "30000") {
 		t.Fatalf("statement timeout exec = %v", conn.execSQL)
 	}
-	if conn.querySQL != "SELECT result FROM public.scenario_7_results" {
-		t.Fatalf("query = %q, want SELECT result FROM public.scenario_7_results", conn.querySQL)
-	}
-}
-
-func TestFetchCountsMalformedRows(t *testing.T) {
-	conn := &fakeConn{rows: [][]byte{
-		[]byte(`{"mean_wait_time":1.5}`),
-		[]byte(`{}`),                        // missing key
-		[]byte(`{"mean_wait_time":null}`),   // JSON null
-		[]byte(`{"mean_wait_time":"fast"}`), // not a number
-		[]byte(`[1,2,3]`),                   // not an object
-		[]byte(``),                          // empty record
-		[]byte(`{"mean_wait_time":3.25}`),
-	}}
-	res, err := Fetch(context.Background(), sampleDB(), 42, fakeConnector{conn})
-	if err != nil {
-		t.Fatalf("fetch: %v", err)
-	}
-	if res.Rows != 7 || res.Malformed != 5 {
-		t.Fatalf("rows/malformed = %d/%d, want 7/5", res.Rows, res.Malformed)
-	}
-	if len(res.Values) != 2 || res.Values[0] != 1.5 || res.Values[1] != 3.25 {
-		t.Fatalf("values = %v, want [1.5 3.25] (malformed rows excluded)", res.Values)
+	// The cumulative attempt read: attempt identity, logical identity, and
+	// payload in exact (replication_index ASC, id ASC) order, with no
+	// filter to the latest Job or round.
+	wantSQL := "SELECT id, replication_index, result FROM public.scenario_7_results ORDER BY replication_index ASC, id ASC"
+	if conn.querySQL != wantSQL {
+		t.Fatalf("query = %q, want %q", conn.querySQL, wantSQL)
 	}
 }
 
@@ -167,8 +175,8 @@ func TestFetchEmptyTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if res.Rows != 0 || res.Malformed != 0 || len(res.Values) != 0 {
-		t.Fatalf("result = %+v, want zero rows", res)
+	if len(res.Attempts) != 0 {
+		t.Fatalf("result = %+v, want zero attempts", res)
 	}
 }
 
@@ -204,13 +212,13 @@ func TestFetchErrorPropagation(t *testing.T) {
 		}
 	})
 	t.Run("scan failure", func(t *testing.T) {
-		conn := &fakeConn{rows: [][]byte{[]byte(`{"mean_wait_time":1}`)}, scanErr: errors.New("NULL into non-nullable jsonb")}
+		conn := &fakeConn{rows: []attemptRow{{id: 1, repIdx: 0, payload: nil}}, scanErr: errors.New("NULL into non-nullable jsonb")}
 		if _, err := Fetch(context.Background(), sampleDB(), 1, fakeConnector{conn}); err == nil || !strings.Contains(err.Error(), "NULL") {
 			t.Fatalf("err = %v, want scan failure", err)
 		}
 	})
 	t.Run("rows error", func(t *testing.T) {
-		conn := &fakeConn{rows: [][]byte{[]byte(`{"mean_wait_time":1}`)}, rowsErr: errors.New("row iteration failed")}
+		conn := &fakeConn{rows: []attemptRow{{id: 1, repIdx: 0, payload: []byte(`{"mean_wait_time":1}`)}}, rowsErr: errors.New("row iteration failed")}
 		if _, err := Fetch(context.Background(), sampleDB(), 1, fakeConnector{conn}); err == nil || !strings.Contains(err.Error(), "row iteration failed") {
 			t.Fatalf("err = %v, want rows error", err)
 		}
