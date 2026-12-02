@@ -192,6 +192,72 @@ with the finalization step (its availability request declares
 its standard batches it publishes the finalization batch, gated by
 `EDS_FINALIZE`, default `true`).
 
+## Deterministic replication-stream acceptance (D5)
+
+The suite pins the canonical experiment root seed `123456789` from the
+rendered CR, verifies the persisted Core DB `project.root_seed` snapshot and
+each `scenario_status.scenario_seed` snapshot against the Detail DB values
+resolved and published by the EDS, and verifies every result row's seed
+provenance (`root_seed`, `scenario_seed`, `seed_derivation`,
+`rng_algorithm`, `effective_seed`) against an independent test-only Go
+calculation of the exact `cbse-sha256-u63-v1` derivation (standard library
+only; the golden vectors are unit-tested by
+`go test -tags=e2e -run TestExpectedEffectiveSeed` in `test/e2e`).
+
+For every final scenario the result assertions verify: the physical attempt
+row count is at least `number_of_computed_reps` (retries append duplicate
+attempts), the canonical logical observations (lowest-id attempt per
+replication index, the reference PPS normalization) are exactly contiguous
+`0..N-1` with `N = number_of_computed_reps`, every attempt's JSON
+`replication_index` equals the table column, within-scenario index seeds are
+distinct, scenarios reusing the same recipe/scenario seed have equal
+effective seeds at equal replication indices (explicit common random
+numbers), and the loop-path scenarios remain contiguous across their runner
+rounds (the replication offset continued instead of resetting).
+
+The convergence spec additionally exercises the live reference PPS
+normalization: the re-arm spec inserts two harness-owned synthetic same-
+index attempts (an identical duplicate and a differing row) into the
+batch-2 loop scenario's attempt table while its second runner round is in
+flight, so the real PPS's next evaluation normalizes cumulative attempts
+containing them. The suite then verifies that the actual service kept the
+lowest-id attempt canonical, excluded the identical duplicate from the
+sample, rejected the differing row with its credential-free structured
+diagnostic (asserted in the PPS logs), reported a sample size equal to the
+computed total, and modified no stored row. The synthetic rows carry no
+identity beyond the scientific payload; the run's existing lifecycle (the
+final experiment deletion cascade, which removes the whole per-experiment
+Result DB) cleans them.
+
+At the terminal successful point (the experiment's derived `Finished`
+phase), the suite writes `${CBSE_ARTIFACT_DIR}/seed-manifest.json`: the
+stable, schema-limited scientific seed assignment with only non-secret data
+(the root seed, the derivation id, and per scenario the deterministic
+ordinal, priority, parameterset id, scenario seed, and the sorted
+`(replication_index, effective_seed)` assignments). It carries no run or
+cluster identity - no namespace, experiment name or UID, row ids, Job/Pod
+names, timestamps, endpoints, image repositories, or credentials. After the
+suite passes, the harness validates it against the strict schema
+(`test/harness/compare-seed-manifests.py validate`, receipt in
+`seed-manifest-validation.txt`); a successful smoke run without a valid
+manifest fails. The artifact lives under the ignored `artifacts/` directory
+and is never committed.
+
+The dual-installer proof compares the two runs' manifests:
+
+```bash
+make compare-seed-manifests \
+  MANIFEST_A=artifacts/test/<manifest-run-id>/seed-manifest.json \
+  MANIFEST_B=artifacts/test/<helm-run-id>/seed-manifest.json
+```
+
+Exit 0 means both manifests validate and their normalized scientific stream
+assignments are identical (same root seed, derivation, scenario seeds, and
+same-index effective seeds) despite the different namespace, experiment
+UID, Job/Pod names, and hostnames. Any scientific difference or a
+malformed/missing input exits non-zero with a credential-free structural
+diff.
+
 ## Version validation
 
 `TEST_IMAGE_VERSION` uses a non-normalizing `YY.M.D` format (for example

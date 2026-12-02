@@ -28,6 +28,8 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,8 +38,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
@@ -66,6 +70,18 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		k8sClient client.Client
 		namespace string
 		project   string
+
+		// D5 live reference PPS normalization exercise state: the re-arm
+		// spec inserts the synthetic same-index attempts into the batch-2
+		// loop scenario's attempt table while its second runner round is in
+		// flight and records the pre-insert snapshot; the convergence spec
+		// consumes it to verify the live normalization and that no stored
+		// row was modified.
+		syntheticScenarioID  int64
+		syntheticMinID       int64
+		syntheticSnapshot    []attemptRow
+		syntheticDuplicateID int64
+		syntheticConflictID  int64
 	)
 
 	BeforeAll(func() {
@@ -448,47 +464,105 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		}, 2*time.Minute, 2*time.Second).Should(Equal("123456789"),
 			"project.root_seed must be the canonical fixture root seed")
 
-		// 6. Query scenario_<id>_results from the Result DB and assert exactly
-		// number_of_reps rows in the no-failure path.
+		// 6. Pin the canonical experiment root seed from the rendered CR
+		// (the D5 independent derivation is anchored on this value) and the
+		// persisted Core DB project snapshot's parity with it.
+		cr := &experimentalpha4.SimulationExperiment{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: project}, cr)).To(Succeed())
+		Expect(cr.Spec.Randomness.RootSeed).NotTo(BeNil(),
+			"the rendered CR must carry spec.randomness.rootSeed")
+		Expect(*cr.Spec.Randomness.RootSeed).To(BeNumerically("==", 123456789),
+			"the rendered CR must pin the canonical fixture root seed")
+
+		// 7. Result attempt table (the D4 append-only contract): the
+		// physical row count is at least number_of_computed_reps because
+		// retries may append duplicate same-index attempts, and the canonical
+		// logical observations (the reference PPS normalization: the lowest-
+		// id attempt per replication index) are exactly contiguous 0..N-1
+		// with N = number_of_computed_reps.
 		resultTable := fmt.Sprintf("scenario_%s_results", scenarioID)
 		rowCountRaw := queryResultDatabase(fmt.Sprintf("SELECT COUNT(*) FROM %s", resultTable))
 		Expect(rowCountRaw).NotTo(HavePrefix("query-error"))
 		Expect(rowCountRaw).NotTo(BeEmpty())
-		Expect(rowCountRaw).To(Equal(strconv.Itoa(numberOfReps)),
-			"%s row count != number_of_reps (%d); table: %s", resultTable, numberOfReps, resultTable)
+		physicalRowCount, err := strconv.Atoi(rowCountRaw)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(physicalRowCount).To(BeNumerically(">=", numberOfReps),
+			"%s physical row count %d < number_of_computed_reps %d (append-only: retries may append duplicates, never fewer rows)", resultTable, physicalRowCount, numberOfReps)
 
-		// Each row must carry parameterset_id, the three lookup parameters,
-		// the derived effective_seed, and the result fields. The transitional
-		// result carries no seed field (the scenario seed lives in the Core
-		// DB; the final provenance fields arrive with the base-image
-		// derivation). effective_seed must be distinct across the normal
-		// no-retry repetitions.
+		attemptRows, err := parseAttemptRows(queryResultDatabase(fmt.Sprintf(
+			"SELECT id, replication_index, result FROM %s ORDER BY replication_index ASC, id ASC",
+			resultTable,
+		)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(attemptRows).To(HaveLen(physicalRowCount))
+		canonical, conflicts := normalizeAttemptRows(attemptRows)
+		Expect(conflicts).To(BeEmpty(),
+			"the single-wave no-failure path must not produce conflicting same-index payloads; conflicts: %v", conflicts)
+		Expect(canonical).To(HaveLen(numberOfReps),
+			"canonical logical observations must equal number_of_computed_reps (%d)", numberOfReps)
+		for i, row := range canonical {
+			Expect(row.replicationIndex).To(BeNumerically("==", i),
+				"canonical replication indices must be exactly contiguous 0..N-1; position %d carries index %d", i, row.replicationIndex)
+		}
+
+		// Every physical attempt carries the exact scientific/provenance
+		// fields: the JSON replication_index equals the table column, the
+		// root seed equals the CR pin and the Core DB project snapshot,
+		// the scenario seed equals the Core DB scenario snapshot and the
+		// Detail DB value, the derivation and RNG ids are exact, and the
+		// effective seed equals the independent Go calculation for the
+		// row's coordinates (seeds are deterministic per index, so a same-
+		// index retry appends the identical payload).
 		resultRows := queryResultDatabase(fmt.Sprintf(
-			"SELECT result->>'parameterset_id', result->>'arrival_rate', result->>'service_rate', result->>'run_duration', result->>'effective_seed', result->>'completed_customers', result->>'mean_wait_time' FROM %s ORDER BY id",
+			"SELECT replication_index, result->>'replication_index', result->>'parameterset_id', result->>'arrival_rate', result->>'service_rate', result->>'run_duration', result->>'root_seed', result->>'scenario_seed', result->>'seed_derivation', result->>'rng_algorithm', result->>'effective_seed', result->>'completed_customers', result->>'mean_wait_time' FROM %s ORDER BY replication_index ASC, id ASC",
 			resultTable,
 		))
 		Expect(resultRows).NotTo(HavePrefix("query-error"))
 		Expect(resultRows).NotTo(BeEmpty())
 		rows := strings.Split(resultRows, "\n")
-		Expect(rows).To(HaveLen(numberOfReps))
+		Expect(rows).To(HaveLen(physicalRowCount))
 
-		effectiveSeeds := map[string]struct{}{}
+		scenarioSeedValue, err := strconv.ParseInt(expectScenarioSeed, 10, 64)
+		Expect(err).NotTo(HaveOccurred())
+		seedByIndex := map[int64]uint64{}
 		for _, row := range rows {
 			cols := strings.Split(row, "|")
-			Expect(cols).To(HaveLen(7), "result row missing expected fields: %q", row)
-			Expect(cols[0]).To(Equal(parametersetID), "parameterset_id mismatch: got %q want %q", cols[0], parametersetID)
-			Expect(cols[1]).To(Equal(expectArrivalRate), "arrival_rate mismatch: got %q want %q", cols[1], expectArrivalRate)
-			Expect(cols[2]).To(Equal(expectServiceRate), "service_rate mismatch: got %q want %q", cols[2], expectServiceRate)
-			Expect(cols[3]).To(Equal(expectRunDuration), "run_duration mismatch: got %q want %q", cols[3], expectRunDuration)
-			Expect(cols[4]).NotTo(BeEmpty(), "effective_seed must be present: %q", row)
-			Expect(cols[5]).NotTo(BeEmpty(), "completed_customers must be present: %q", row)
-			Expect(cols[6]).NotTo(BeEmpty(), "mean_wait_time must be present: %q", row)
-			Expect(effectiveSeeds).NotTo(HaveKey(cols[4]),
-				"effective_seed %q is not distinct across repetitions", cols[4])
-			effectiveSeeds[cols[4]] = struct{}{}
+			Expect(cols).To(HaveLen(13), "result row missing expected fields: %q", row)
+			columnIndex, err := strconv.ParseInt(cols[0], 10, 64)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cols[1]).To(Equal(cols[0]),
+				"attempt JSON replication_index %q must equal the table column %q", cols[1], cols[0])
+			Expect(cols[2]).To(Equal(parametersetID), "parameterset_id mismatch: got %q want %q", cols[2], parametersetID)
+			Expect(cols[3]).To(Equal(expectArrivalRate), "arrival_rate mismatch: got %q want %q", cols[3], expectArrivalRate)
+			Expect(cols[4]).To(Equal(expectServiceRate), "service_rate mismatch: got %q want %q", cols[4], expectServiceRate)
+			Expect(cols[5]).To(Equal(expectRunDuration), "run_duration mismatch: got %q want %q", cols[5], expectRunDuration)
+			Expect(cols[6]).To(Equal("123456789"),
+				"result root_seed must equal the CR root seed and the Core DB project snapshot; got %q", cols[6])
+			Expect(cols[7]).To(Equal(expectScenarioSeed),
+				"result scenario_seed must equal the Core DB scenario snapshot and the Detail DB value; got %q", cols[7])
+			Expect(cols[8]).To(Equal("cbse-sha256-u63-v1"), "seed_derivation must be exact; got %q", cols[8])
+			Expect(cols[9]).To(Equal("python-random-mt19937"), "rng_algorithm must be exact; got %q", cols[9])
+			Expect(cols[11]).NotTo(BeEmpty(), "completed_customers must be present: %q", row)
+			Expect(cols[12]).NotTo(BeEmpty(), "mean_wait_time must be present: %q", row)
+			actualSeed, err := strconv.ParseUint(cols[10], 10, 64)
+			Expect(err).NotTo(HaveOccurred())
+			expectedSeed := expectedEffectiveSeed(123456789, scenarioSeedValue, columnIndex)
+			Expect(actualSeed).To(Equal(expectedSeed),
+				"effective_seed %d for index %d must equal the independent Go calculation %d", actualSeed, columnIndex, expectedSeed)
+			if seen, ok := seedByIndex[columnIndex]; ok {
+				Expect(seen).To(Equal(actualSeed),
+					"same-index attempts must derive the same effective seed (index %d)", columnIndex)
+			}
+			seedByIndex[columnIndex] = actualSeed
 		}
-		Expect(effectiveSeeds).To(HaveLen(numberOfReps),
-			"expected %d distinct effective seeds, got %d", numberOfReps, len(effectiveSeeds))
+		distinctSeeds := map[uint64]struct{}{}
+		for index, seed := range seedByIndex {
+			Expect(distinctSeeds).NotTo(HaveKey(seed),
+				"effective seed %d (index %d) is not distinct across indices", seed, index)
+			distinctSeeds[seed] = struct{}{}
+		}
+		Expect(distinctSeeds).To(HaveLen(len(seedByIndex)),
+			"expected %d distinct effective seeds across the contiguous indices, got %d", len(seedByIndex), len(distinctSeeds))
 	})
 
 	// Re-arms the reference EDS API mid-run (D4: one Start = one handshake +
@@ -530,6 +604,95 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 				project,
 			))
 		}, 3*time.Minute, 2*time.Second).Should(Equal("1|40\n1|40\n2|1\n2|1"))
+
+		// D5 live reference PPS normalization exercise (harness-owned data,
+		// cleaned by the run's existing lifecycle: the final experiment
+		// deletion cascade removes the whole per-experiment Result DB). The
+		// batch-2 loop scenario is the newest scenario, so here its second
+		// runner round is the first in-flight round of any scenario that has
+		// not yet been evaluated: inserting the synthetic same-index rows
+		// now guarantees the scenario's next reference PPS evaluation
+		// normalizes cumulative attempts that include them - the lowest-id
+		// real attempt stays canonical, the identical synthetic duplicate is
+		// excluded from the sample without a conflict, and the differing
+		// synthetic row is rejected with the credential-free structured
+		// diagnostic. The assertions on the live outcome run in the
+		// convergence spec once the scenario is terminally verified.
+		loop2IDRaw := queryDatabase(fmt.Sprintf(
+			"SELECT ss.id FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=2 ORDER BY ss.id DESC LIMIT 1",
+			project,
+		))
+		Expect(loop2IDRaw).NotTo(HavePrefix("query-error"))
+		Expect(loop2IDRaw).NotTo(BeEmpty())
+		loop2ID, err := strconv.ParseInt(loop2IDRaw, 10, 64)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() bool {
+			row := queryDatabase(fmt.Sprintf(
+				"SELECT ss.runner_round, ss.state FROM scenario_status ss WHERE ss.id=%d", loop2ID))
+			parts := strings.SplitN(row, "|", 2)
+			if len(parts) != 2 {
+				return false
+			}
+			runnerRound, parseErr := strconv.Atoi(parts[0])
+			if parseErr != nil {
+				return false
+			}
+			return runnerRound >= 2 && parts[1] != "Finished"
+		}, 5*time.Minute, 2*time.Second).Should(BeTrue(),
+			"the batch-2 loop scenario did not enter its in-flight second runner round within 5 minutes")
+
+		// The pre-insert snapshot: only the round-1 replication (index 0)
+		// has completed; same-index retries (if any) appended identical
+		// payloads (same coordinates derive the same stream and model
+		// output), so the table holds one payload at index 0.
+		syntheticSnapshot, err = parseAttemptRows(queryResultDatabase(fmt.Sprintf(
+			"SELECT id, replication_index, result FROM scenario_%d_results ORDER BY replication_index ASC, id ASC",
+			loop2ID,
+		)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(syntheticSnapshot).NotTo(BeEmpty(),
+			"the batch-2 loop scenario's round-1 attempt must be persisted before its second round is in flight")
+		var minSnapshotRow attemptRow
+		for i, row := range syntheticSnapshot {
+			if i == 0 || row.id < minSnapshotRow.id {
+				minSnapshotRow = row
+			}
+		}
+		for _, row := range syntheticSnapshot {
+			Expect(row.replicationIndex).To(BeNumerically("==", 0),
+				"only the round-1 replication (index 0) may have completed before the second round is in flight; found index %d", row.replicationIndex)
+			Expect(row.resultText).To(Equal(minSnapshotRow.resultText),
+				"same-index retry attempts must carry the identical payload")
+		}
+		syntheticMinID = minSnapshotRow.id
+
+		// The identical synthetic duplicate: the canonical row's JSONB
+		// payload verbatim at index 0 (the harmless duplicate the reference
+		// PPS must exclude from the sample without a conflict).
+		syntheticDuplicateID, err = insertResultAttemptRow(
+			fmt.Sprintf("scenario_%d_results", loop2ID), 0, minSnapshotRow.resultText)
+		Expect(err).NotTo(HaveOccurred())
+
+		// The differing synthetic row: the same payload except
+		// mean_wait_time (the differing scientific field the reference PPS
+		// must reject from the sample with the credential-free diagnostic).
+		// Decoding with UseNumber keeps every other field's exact JSON
+		// literal verbatim; only mean_wait_time is replaced.
+		dec := json.NewDecoder(strings.NewReader(minSnapshotRow.resultText))
+		dec.UseNumber()
+		var record map[string]any
+		Expect(dec.Decode(&record)).To(Succeed())
+		_, hasMeanWait := record["mean_wait_time"]
+		Expect(hasMeanWait).To(BeTrue(), "the canonical payload must carry mean_wait_time")
+		record["mean_wait_time"] = json.Number("9999.5")
+		conflictPayload, err := json.Marshal(record)
+		Expect(err).NotTo(HaveOccurred())
+		syntheticConflictID, err = insertResultAttemptRow(
+			fmt.Sprintf("scenario_%d_results", loop2ID), 0, string(conflictPayload))
+		Expect(err).NotTo(HaveOccurred())
+
+		syntheticScenarioID = loop2ID
 	})
 
 	// Convergence spec for the live smoke profile (ruling Q6: determinism
@@ -551,6 +714,11 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 	// "1". Wave counts are the estimator's output and stay unpinned beyond
 	// the structural invariants.
 	It("converges all four scenarios: met-path single-wave bookkeeping and loop-path natural top-up", func() {
+		// computedRepsByScenario records each scenario's final cumulative
+		// total from the bookkeeping rows below; the D5 result-stream
+		// verification uses it as N (number_of_computed_reps).
+		computedRepsByScenario := map[string]int{}
+
 		// 1. Convergence gate: all four scenarios reach the terminal
 		// Finished state. The chain spec above already proved one met-path
 		// Finished; in the observed runs the loop-path scenarios converge
@@ -590,6 +758,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 				evaluationAttempts, err := strconv.Atoi(parts[5])
 				g.Expect(err).NotTo(HaveOccurred(), row)
 				metScenarioIDs = append(metScenarioIDs, parts[0])
+				computedRepsByScenario[parts[0]] = computedReps
 				g.Expect(runnerRound).To(Equal(1),
 					"met-path scenario %s: runner_round %d, want single-wave 1", parts[0], runnerRound)
 				g.Expect(numberOfReps).To(Equal(40),
@@ -635,6 +804,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 				evaluationAttempts, err := strconv.Atoi(parts[5])
 				g.Expect(err).NotTo(HaveOccurred(), row)
 				loopScenarioIDs = append(loopScenarioIDs, parts[0])
+				computedRepsByScenario[parts[0]] = computedReps
 				g.Expect(runnerRound).To(BeNumerically(">=", 2),
 					"loop-path scenario %s: runner_round %d, want >= 2 (natural top-up)", parts[0], runnerRound)
 				g.Expect(numberOfReps).To(Equal(1),
@@ -720,6 +890,212 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 					sid, j.Name)
 			}
 		}
+
+		// D5 result-stream verification for every final scenario: physical
+		// row count >= computed reps; canonical logical observations exactly
+		// contiguous 0..N-1 with N = number_of_computed_reps; every
+		// attempt's JSON index equals the table column; root/scenario seed
+		// parity across CR/Core DB/Detail DB/results; exact derivation/RNG
+		// ids; every effective seed equals the independent Go calculation;
+		// and within-scenario index seeds distinct.
+		rootSeedRaw := queryDatabase(fmt.Sprintf(
+			"SELECT root_seed FROM project WHERE project_name='%s'", project))
+		Expect(rootSeedRaw).To(Equal("123456789"),
+			"the Core DB project snapshot must carry the canonical fixture root seed")
+		rootSeed, err := strconv.ParseInt(rootSeedRaw, 10, 64)
+		Expect(err).NotTo(HaveOccurred())
+
+		// The Detail DB scenario seeds (the simulation_parameters view
+		// values resolved and published by the EDS for the two recipes).
+		detailSeedByParameterset := map[string]int64{}
+		for _, parametersetID := range []string{"5", "6"} {
+			row := queryDetailDatabase(fmt.Sprintf(
+				"SELECT scenario_seed FROM public.simulation_parameters WHERE parameterset_id=%s", parametersetID))
+			Expect(row).NotTo(HavePrefix("query-error"))
+			Expect(row).NotTo(BeEmpty())
+			seed, parseErr := strconv.ParseInt(row, 10, 64)
+			Expect(parseErr).NotTo(HaveOccurred())
+			detailSeedByParameterset[parametersetID] = seed
+		}
+
+		canonicalSeedsByScenario := map[string]map[int64]uint64{}
+		for _, scenarioID := range append(append([]string{}, metScenarioIDs...), loopScenarioIDs...) {
+			ssRow := queryDatabase(fmt.Sprintf(
+				"SELECT ss.scenario_seed, ss.recipe_info->>'parameterset_id' FROM scenario_status ss WHERE ss.id=%s", scenarioID))
+			Expect(ssRow).NotTo(HavePrefix("query-error"))
+			ssCols := strings.Split(ssRow, "|")
+			Expect(ssCols).To(HaveLen(2), "malformed scenario seed row %q", ssRow)
+			coreScenarioSeed, err := strconv.ParseInt(ssCols[0], 10, 64)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(coreScenarioSeed).To(Equal(detailSeedByParameterset[ssCols[1]]),
+				"scenario %s: the Core DB scenario snapshot must equal the Detail DB value resolved and published by the EDS", scenarioID)
+
+			tableName := fmt.Sprintf("scenario_%s_results", scenarioID)
+			physicalRows, err := parseAttemptRows(queryResultDatabase(fmt.Sprintf(
+				"SELECT id, replication_index, result FROM %s ORDER BY replication_index ASC, id ASC", tableName)))
+			Expect(err).NotTo(HaveOccurred())
+			computedReps := computedRepsByScenario[scenarioID]
+			Expect(len(physicalRows)).To(BeNumerically(">=", computedReps),
+				"scenario %s: physical row count %d < number_of_computed_reps %d (append-only: retries may append duplicates)", scenarioID, len(physicalRows), computedReps)
+			canonical, conflicts := normalizeAttemptRows(physicalRows)
+			if strconv.FormatInt(syntheticScenarioID, 10) == scenarioID {
+				// The harness-owned synthetic same-index exercise: exactly
+				// the one differing synthetic row is rejected, and the
+				// identical synthetic duplicate is excluded without a
+				// conflict (the sample continues with the first payload).
+				Expect(conflicts).To(HaveLen(1),
+					"scenario %s: exactly the differing synthetic row must be rejected; conflicts: %v", scenarioID, conflicts)
+				Expect(conflicts[0]).To(Equal(attemptConflict{
+					replicationIndex: 0,
+					canonicalID:      syntheticMinID,
+					rejectedID:       syntheticConflictID,
+				}),
+					"scenario %s: the conflict must name the lowest-id canonical attempt and the differing synthetic row", scenarioID)
+				Expect(canonical[0].id).To(Equal(syntheticMinID),
+					"scenario %s: the lowest-id same-index attempt must remain the canonical observation", scenarioID)
+				var minSnapshotPayload string
+				for _, prior := range syntheticSnapshot {
+					if prior.id == syntheticMinID {
+						minSnapshotPayload = prior.resultText
+					}
+				}
+				Expect(minSnapshotPayload).NotTo(BeEmpty())
+				Expect(canonical[0].resultText).To(Equal(minSnapshotPayload),
+					"scenario %s: the sample must continue with the first payload", scenarioID)
+			} else {
+				Expect(conflicts).To(BeEmpty(),
+					"scenario %s: the reference normalization must not report conflicts for the real attempts; conflicts: %v", scenarioID, conflicts)
+			}
+			Expect(canonical).To(HaveLen(computedReps),
+				"scenario %s: canonical logical observations must equal number_of_computed_reps", scenarioID)
+			for i, row := range canonical {
+				Expect(row.replicationIndex).To(BeNumerically("==", i),
+					"scenario %s: canonical replication indices must be exactly contiguous 0..N-1; position %d carries index %d", scenarioID, i, row.replicationIndex)
+			}
+			fieldRows := queryResultDatabase(fmt.Sprintf(
+				"SELECT replication_index, result->>'replication_index', result->>'root_seed', result->>'scenario_seed', result->>'seed_derivation', result->>'rng_algorithm', result->>'effective_seed' FROM %s ORDER BY replication_index ASC, id ASC",
+				tableName))
+			Expect(fieldRows).NotTo(HavePrefix("query-error"))
+			Expect(fieldRows).NotTo(BeEmpty())
+			lines := strings.Split(fieldRows, "\n")
+			Expect(lines).To(HaveLen(len(physicalRows)))
+			seeds := map[int64]uint64{}
+			for _, line := range lines {
+				cols := strings.Split(line, "|")
+				Expect(cols).To(HaveLen(7), "scenario %s: malformed field row %q", scenarioID, line)
+				columnIndex, err := strconv.ParseInt(cols[0], 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cols[1]).To(Equal(cols[0]),
+					"scenario %s: attempt JSON replication_index %q must equal the table column %q", scenarioID, cols[1], cols[0])
+				Expect(cols[2]).To(Equal("123456789"),
+					"scenario %s: result root_seed must equal the CR root seed and the Core DB project snapshot", scenarioID)
+				Expect(cols[3]).To(Equal(ssCols[0]),
+					"scenario %s: result scenario_seed must equal the Core DB scenario snapshot and the Detail DB value", scenarioID)
+				Expect(cols[4]).To(Equal("cbse-sha256-u63-v1"),
+					"scenario %s: seed_derivation must be exact", scenarioID)
+				Expect(cols[5]).To(Equal("python-random-mt19937"),
+					"scenario %s: rng_algorithm must be exact", scenarioID)
+				actualSeed, err := strconv.ParseUint(cols[6], 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				expectedSeed := expectedEffectiveSeed(rootSeed, coreScenarioSeed, columnIndex)
+				Expect(actualSeed).To(Equal(expectedSeed),
+					"scenario %s: effective_seed %d for index %d must equal the independent Go calculation %d", scenarioID, actualSeed, columnIndex, expectedSeed)
+				if seen, ok := seeds[columnIndex]; ok {
+					Expect(seen).To(Equal(actualSeed),
+						"scenario %s: same-index attempts must derive the same effective seed", scenarioID)
+				}
+				seeds[columnIndex] = actualSeed
+			}
+			distinct := map[uint64]struct{}{}
+			for index, seed := range seeds {
+				Expect(distinct).NotTo(HaveKey(seed),
+					"scenario %s: effective seed %d (index %d) is not distinct across indices", scenarioID, seed, index)
+				distinct[seed] = struct{}{}
+			}
+			Expect(len(seeds)).To(Equal(computedReps),
+				"scenario %s: one canonical effective seed per contiguous index is required", scenarioID)
+			canonicalSeedsByScenario[scenarioID] = seeds
+		}
+
+		// Explicit common random numbers: scenarios reusing the same
+		// recipe/scenario seed have equal effective seeds at equal
+		// replication indices. The two met scenarios (recipe 5, scenario
+		// seed 1005) share the full 0..39 range; the two loop scenarios
+		// (recipe 6, scenario seed 1006) share the shorter of their
+		// converged ranges (their confidence metrics differ, so their
+		// converged totals may differ).
+		metSeedsA := canonicalSeedsByScenario[metScenarioIDs[0]]
+		metSeedsB := canonicalSeedsByScenario[metScenarioIDs[1]]
+		Expect(metSeedsA).To(HaveLen(40))
+		Expect(metSeedsB).To(HaveLen(40))
+		for index := int64(0); index < 40; index++ {
+			Expect(metSeedsB[index]).To(Equal(metSeedsA[index]),
+				"met scenarios reusing scenario seed 1005 must have equal effective seeds at index %d", index)
+		}
+		loopSeedsA := canonicalSeedsByScenario[loopScenarioIDs[0]]
+		loopSeedsB := canonicalSeedsByScenario[loopScenarioIDs[1]]
+		minLoopRange := min(len(loopSeedsA), len(loopSeedsB))
+		Expect(minLoopRange).To(BeNumerically(">", 1),
+			"loop-path scenarios must converge past the degenerate single replication")
+		for index := int64(0); index < int64(minLoopRange); index++ {
+			Expect(loopSeedsB[index]).To(Equal(loopSeedsA[index]),
+				"loop scenarios reusing scenario seed 1006 must have equal effective seeds at index %d", index)
+		}
+
+		// Adaptive loop-path scenarios remain contiguous across runner
+		// rounds: each computed more than one replication over >= 2 rounds,
+		// and its canonical indices are exactly 0..N-1 (proven per scenario
+		// above) - the replication offset continued instead of resetting.
+		for _, scenarioID := range loopScenarioIDs {
+			Expect(computedRepsByScenario[scenarioID]).To(BeNumerically(">", 1),
+				"loop-path scenario %s must have accumulated replications across runner rounds", scenarioID)
+		}
+
+		// The live reference PPS normalization over the harness's synthetic
+		// same-index rows (inserted by the re-arm spec while this scenario's
+		// second round was in flight, so at least one real evaluation
+		// normalized cumulative attempts containing them): no stored row
+		// changed across those evaluations, and the actual service logged
+		// the credential-free conflict diagnostic and a non-inflated sample.
+		Expect(syntheticScenarioID).NotTo(BeZero(),
+			"the re-arm spec must have inserted the synthetic same-index attempts")
+		finalRows, err := parseAttemptRows(queryResultDatabase(fmt.Sprintf(
+			"SELECT id, replication_index, result FROM scenario_%d_results ORDER BY replication_index ASC, id ASC",
+			syntheticScenarioID)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(finalRows).To(HaveLen(len(syntheticSnapshot)+2),
+			"the synthetic scenario's attempt table must hold exactly the pre-insert snapshot plus the two harness-owned synthetic rows")
+		byID := map[int64]attemptRow{}
+		for _, row := range finalRows {
+			byID[row.id] = row
+		}
+		for _, prior := range syntheticSnapshot {
+			current, ok := byID[prior.id]
+			Expect(ok).To(BeTrue(),
+				"a stored row disappeared: the reference normalization must never delete rows")
+			Expect(current.replicationIndex).To(Equal(prior.replicationIndex))
+			Expect(current.resultText).To(Equal(prior.resultText),
+				"a stored row was modified: the reference normalization must be a pure selection")
+		}
+		Expect(byID[syntheticDuplicateID].replicationIndex).To(BeNumerically("==", 0))
+		Expect(byID[syntheticConflictID].replicationIndex).To(BeNumerically("==", 0))
+
+		logs := ppsLogs()
+		Expect(logs).To(ContainSubstring(fmt.Sprintf(
+			"attempt conflict: replication_index=0 canonical_attempt_id=%d rejected_attempt_id=%d",
+			syntheticMinID, syntheticConflictID)),
+			"the reference PPS must log the credential-free conflict diagnostic naming the replication index and both attempt ids")
+		verdictLine := ""
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, fmt.Sprintf("scenario=%d round=", syntheticScenarioID)) &&
+				strings.Contains(line, "verdict=met") &&
+				strings.Contains(line, fmt.Sprintf("replications=%d", computedRepsByScenario[strconv.FormatInt(syntheticScenarioID, 10)])) {
+				verdictLine = line
+				break
+			}
+		}
+		Expect(verdictLine).NotTo(BeEmpty(),
+			"the reference PPS met verdict must report replications equal to the scenario's computed total: the synthetic attempts must not inflate the sample")
 	})
 
 	// Proves the SBO finalization protocol's InProgress diagnostic (E3):
@@ -835,6 +1211,16 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 			terminal.Status.Message,
 			terminal.Status.ScenarioManagerVerdict,
 		))
+
+		// 4. D5 seed manifest artifact: at this terminal successful point,
+		// write the stable, schema-limited scientific seed manifest (root
+		// seed, derivation id, per-scenario ordinal/priority/parameterset/
+		// scenario seed, and the sorted (replication index, effective seed)
+		// assignments) to ${CBSE_ARTIFACT_DIR}/seed-manifest.json. It
+		// carries no run or cluster identity; the harness validates it
+		// after the suite, and the D5 cross-run comparison uses it as the
+		// normalized scientific stream assignment.
+		writeSeedManifest()
 	})
 
 	// Verifies a metadata-only update (an annotation timestamp) is reconciled
@@ -1757,6 +2143,329 @@ func writeExperimentStatusArtifact(name, contents string) {
 	}
 	Expect(os.MkdirAll(directory, 0o755)).To(Succeed())
 	Expect(os.WriteFile(filepath.Join(directory, name), []byte(contents+"\n"), 0o644)).To(Succeed())
+}
+
+// ---- D5 deterministic replication-stream acceptance helpers ----
+//
+// These helpers carry the independent test-only seed derivation (the exact
+// FEATURE.md section 7.5 algorithm, standard library only), the reference
+// PPS logical-observation normalization applied to live attempt rows, the
+// harness-owned synthetic same-index insertion for the live normalization
+// exercise, and the seed-manifest artifact writer. They run only inside the
+// live suite; the derivation helper additionally has a targeted plain-Go
+// test (TestExpectedEffectiveSeed) that needs no cluster.
+
+// expectedEffectiveSeed calculates the exact cbse-sha256-u63-v1 effective
+// seed for one replication coordinate, independently of the production
+// Python derivation: the payload is exactly 24 bytes of unsigned 64-bit
+// big-endian root_seed || scenario_seed || replication_index, the digest is
+// its SHA-256, and the effective seed is the first eight digest bytes read
+// as an unsigned big-endian integer masked into 0..MaxInt64. It uses only
+// the Go standard library; it never invokes Python production code and never
+// copies production output fixtures at runtime.
+func expectedEffectiveSeed(rootSeed, scenarioSeed, replicationIndex int64) uint64 {
+	var payload [24]byte
+	binary.BigEndian.PutUint64(payload[0:8], uint64(rootSeed))
+	binary.BigEndian.PutUint64(payload[8:16], uint64(scenarioSeed))
+	binary.BigEndian.PutUint64(payload[16:24], uint64(replicationIndex))
+	digest := sha256.Sum256(payload[:])
+	return binary.BigEndian.Uint64(digest[0:8]) & 0x7fffffffffffffff
+}
+
+// TestExpectedEffectiveSeed pins the test-only derivation helper against the
+// normative golden vectors (FEATURE.md section 7.5). It is a plain Go test
+// (no cluster, no Ginkgo) and runs targeted as
+// `go test -tags=e2e -run TestExpectedEffectiveSeed`.
+func TestExpectedEffectiveSeed(t *testing.T) {
+	golden := []struct {
+		root, scenario, index, want uint64
+	}{
+		{0, 0, 0, 2130359646520760030},
+		{1, 1, 0, 7250125374388564390},
+		{123456789, 1001, 0, 1087958744799771484},
+		{123456789, 1001, 1, 7762809590106769675},
+		{123456789, 1001, 37, 9222561881609104404},
+		{9223372036854775807, 9223372036854775807, 9223372036854775807, 7357627685591214610},
+	}
+	for _, g := range golden {
+		if got := expectedEffectiveSeed(int64(g.root), int64(g.scenario), int64(g.index)); got != g.want {
+			t.Fatalf("derivation mismatch for (%d, %d, %d): got %d, want %d", g.root, g.scenario, g.index, got, g.want)
+		}
+	}
+}
+
+// attemptRow is one physical execution-attempt row read from a scenario's
+// Result DB attempt table: the database id (the attempt identity the
+// normalization orders by), the global replication index table column, and
+// the JSONB payload as rendered by psql. PostgreSQL renders JSONB in its
+// canonical text form, so byte equality of the rendered payload is JSONB
+// value equality.
+type attemptRow struct {
+	id               int64
+	replicationIndex int64
+	resultText       string
+}
+
+// attemptConflict is one rejected later attempt row whose complete
+// scientific/provenance payload differs from the canonical payload of the
+// same replication index (the reference PPS diagnostic's identity fields).
+type attemptConflict struct {
+	replicationIndex int64
+	canonicalID      int64
+	rejectedID       int64
+}
+
+// parseAttemptRows parses the pipe-separated psql rows of
+// `SELECT id, replication_index, result FROM scenario_<id>_results
+// ORDER BY replication_index ASC, id ASC`.
+func parseAttemptRows(rows string) ([]attemptRow, error) {
+	if rows == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(rows, "query-error") {
+		return nil, fmt.Errorf("%s", rows)
+	}
+	parsed := make([]attemptRow, 0, strings.Count(rows, "\n")+1)
+	for _, line := range strings.Split(rows, "\n") {
+		cols := strings.SplitN(line, "|", 3)
+		if len(cols) != 3 {
+			return nil, fmt.Errorf("malformed attempt row %q", line)
+		}
+		id, err := strconv.ParseInt(cols[0], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("malformed attempt id %q: %v", cols[0], err)
+		}
+		index, err := strconv.ParseInt(cols[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("malformed replication index %q: %v", cols[1], err)
+		}
+		parsed = append(parsed, attemptRow{id: id, replicationIndex: index, resultText: cols[2]})
+	}
+	return parsed, nil
+}
+
+// normalizeAttemptRows applies the reference PPS logical-observation
+// normalization (the D4 append-only attempt contract) to a set of physical
+// attempt rows: it groups rows by replication index, makes the lowest-id row
+// per index the canonical logical observation, excludes later rows whose
+// complete scientific/provenance payload equals the canonical payload
+// (harmless duplicates), and reports each later row differing in any field
+// as a conflict naming the replication index and both attempt ids (the
+// credential-free diagnostic shape). The selection does not depend on
+// arrival order, and the input is never modified.
+func normalizeAttemptRows(rows []attemptRow) (canonical []attemptRow, conflicts []attemptConflict) {
+	type group struct {
+		canonical attemptRow
+		key       string
+	}
+	groups := make(map[int64]*group)
+	for _, row := range rows {
+		g, seen := groups[row.replicationIndex]
+		if !seen {
+			groups[row.replicationIndex] = &group{canonical: row, key: row.resultText}
+			continue
+		}
+		if row.id < g.canonical.id {
+			if row.resultText == g.key {
+				g.canonical = row
+				continue
+			}
+			conflicts = append(conflicts, attemptConflict{
+				replicationIndex: row.replicationIndex,
+				canonicalID:      row.id,
+				rejectedID:       g.canonical.id,
+			})
+			g.canonical, g.key = row, row.resultText
+			continue
+		}
+		if row.resultText != g.key {
+			conflicts = append(conflicts, attemptConflict{
+				replicationIndex: row.replicationIndex,
+				canonicalID:      g.canonical.id,
+				rejectedID:       row.id,
+			})
+		}
+	}
+	indices := make([]int64, 0, len(groups))
+	for index := range groups {
+		indices = append(indices, index)
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	canonical = make([]attemptRow, 0, len(indices))
+	for _, index := range indices {
+		canonical = append(canonical, groups[index].canonical)
+	}
+	return canonical, conflicts
+}
+
+// insertResultAttemptRow appends one harness-owned synthetic execution-attempt
+// row to the scenario's Result DB attempt table and returns the new row's
+// database id. The payload is passed as a single-quoted SQL literal with
+// embedded single quotes doubled; PostgreSQL JSONB-normalizes it on insert.
+func insertResultAttemptRow(table string, replicationIndex int64, resultText string) (int64, error) {
+	kubectl := requiredEnv("KUBECTL")
+	namespace := requiredEnv("CBSE_TEST_NAMESPACE")
+	project := requiredEnv("CBSE_TEST_PROJECT")
+	literal := strings.ReplaceAll(resultText, "'", "''")
+	query := fmt.Sprintf(
+		"INSERT INTO %s (replication_index, result) VALUES (%d, '%s') RETURNING id",
+		table, replicationIndex, literal,
+	)
+	cmd := exec.Command(
+		kubectl,
+		"--kubeconfig", requiredEnv("KUBECONFIG"),
+		"exec", "-n", namespace, "deployment/"+project+"-resultdb", "--",
+		"sh", "-c", "PGPASSWORD=smoke psql -U smoke -d result_db -At -c "+shQuote(query),
+	)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("synthetic attempt insert into %s failed: %s", table, strings.TrimSpace(stdout.String()+stderr.String()))
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(stdout.String()), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("malformed insert RETURNING id %q: %v", stdout.String(), err)
+	}
+	return id, nil
+}
+
+// ppsLogs returns the reference PPS Deployment's logs. The actual service
+// logs its credential-free structured conflict diagnostics and its per-round
+// verdict lines (including the pooled observation count) there.
+func ppsLogs() string {
+	kubectl := requiredEnv("KUBECTL")
+	namespace := requiredEnv("CBSE_TEST_NAMESPACE")
+	project := requiredEnv("CBSE_TEST_PROJECT")
+	cmd := exec.Command(
+		kubectl,
+		"--kubeconfig", requiredEnv("KUBECONFIG"),
+		"logs", "deployment/"+project+"-pps", "-n", namespace,
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stdout
+	_ = cmd.Run()
+	return stdout.String()
+}
+
+// resultEffectiveSeed extracts the integer effective_seed provenance field
+// from a canonical JSONB payload text.
+func resultEffectiveSeed(resultText string) (uint64, error) {
+	dec := json.NewDecoder(strings.NewReader(resultText))
+	dec.UseNumber()
+	var record map[string]any
+	if err := dec.Decode(&record); err != nil {
+		return 0, fmt.Errorf("payload is not a JSON object: %v", err)
+	}
+	raw, ok := record["effective_seed"].(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("effective_seed field is missing or not a JSON number")
+	}
+	seed, err := strconv.ParseUint(string(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("effective_seed %q is not an integer: %v", raw, err)
+	}
+	return seed, nil
+}
+
+// seedManifest is the stable, schema-limited scientific seed manifest the
+// suite writes at the terminal successful point (D5.3). It carries only
+// non-secret scientific data: no run or cluster identity, no namespace,
+// experiment name or UID, Scenario Manager row id, Job/Pod names,
+// timestamps, database endpoints, image repositories, or credentials. The
+// scenario ordinal is the deterministic Core DB insertion order (scenario
+// status id order) within the suite's fixed EDS sequence, and replications
+// are sorted by index.
+type seedManifest struct {
+	RootSeed       int64                  `json:"root_seed"`
+	SeedDerivation string                 `json:"seed_derivation"`
+	Scenarios      []seedManifestScenario `json:"scenarios"`
+}
+
+type seedManifestScenario struct {
+	Ordinal        int                       `json:"ordinal"`
+	Priority       int                       `json:"priority"`
+	ParametersetID int                       `json:"parameterset_id"`
+	ScenarioSeed   int64                     `json:"scenario_seed"`
+	Replications   []seedManifestReplication `json:"replications"`
+}
+
+type seedManifestReplication struct {
+	ReplicationIndex int64  `json:"replication_index"`
+	EffectiveSeed    uint64 `json:"effective_seed"`
+}
+
+// writeSeedManifest assembles and persists the seed manifest at the terminal
+// successful point. It reads the persisted project root seed, each scenario's
+// persisted seed and design, and the canonical effective seed per replication
+// index (the lowest-id attempt per index) from the Result DB. It is a no-op
+// when CBSE_ARTIFACT_DIR is unset (the suite's artifact discipline).
+func writeSeedManifest() {
+	directory := strings.TrimSpace(os.Getenv("CBSE_ARTIFACT_DIR"))
+	if directory == "" {
+		return
+	}
+	project := requiredEnv("CBSE_TEST_PROJECT")
+	rootSeedRaw := queryDatabase(fmt.Sprintf("SELECT root_seed FROM project WHERE project_name='%s'", project))
+	Expect(rootSeedRaw).NotTo(HavePrefix("query-error"))
+	rootSeed, err := strconv.ParseInt(rootSeedRaw, 10, 64)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(rootSeed).To(BeNumerically("==", 123456789),
+		"the seed manifest root seed must be the canonical fixture root seed")
+
+	scenarioRows := queryDatabase(fmt.Sprintf(
+		"SELECT ss.id, ss.priority, ss.recipe_info->>'parameterset_id', ss.scenario_seed FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.id",
+		project))
+	Expect(scenarioRows).NotTo(HavePrefix("query-error"))
+	lines := strings.Split(scenarioRows, "\n")
+	Expect(lines).To(HaveLen(4), "the suite shape fixes the four EDS scenarios")
+
+	manifest := seedManifest{RootSeed: rootSeed, SeedDerivation: "cbse-sha256-u63-v1"}
+	for ordinal, line := range lines {
+		cols := strings.Split(line, "|")
+		Expect(cols).To(HaveLen(4), "malformed scenario manifest row %q", line)
+		scenarioID, err := strconv.ParseInt(cols[0], 10, 64)
+		Expect(err).NotTo(HaveOccurred())
+		priority, err := strconv.Atoi(cols[1])
+		Expect(err).NotTo(HaveOccurred())
+		parametersetID, err := strconv.Atoi(cols[2])
+		Expect(err).NotTo(HaveOccurred())
+		scenarioSeed, err := strconv.ParseInt(cols[3], 10, 64)
+		Expect(err).NotTo(HaveOccurred())
+
+		attemptRows, err := parseAttemptRows(queryResultDatabase(fmt.Sprintf(
+			"SELECT id, replication_index, result FROM scenario_%d_results ORDER BY replication_index ASC, id ASC",
+			scenarioID)))
+		Expect(err).NotTo(HaveOccurred())
+		canonical, _ := normalizeAttemptRows(attemptRows)
+		Expect(canonical).NotTo(BeEmpty(),
+			"scenario %d: the canonical observations must exist before the manifest is written", scenarioID)
+		replications := make([]seedManifestReplication, 0, len(canonical))
+		for i, row := range canonical {
+			Expect(row.replicationIndex).To(BeNumerically("==", i),
+				"scenario %d: the canonical replication indices must be exactly contiguous 0..N-1 before the manifest is written", scenarioID)
+			seed, err := resultEffectiveSeed(row.resultText)
+			Expect(err).NotTo(HaveOccurred(), "scenario %d index %d", scenarioID, row.replicationIndex)
+			replications = append(replications, seedManifestReplication{
+				ReplicationIndex: row.replicationIndex,
+				EffectiveSeed:    seed,
+			})
+		}
+		manifest.Scenarios = append(manifest.Scenarios, seedManifestScenario{
+			Ordinal:        ordinal,
+			Priority:       priority,
+			ParametersetID: parametersetID,
+			ScenarioSeed:   scenarioSeed,
+			Replications:   replications,
+		})
+	}
+
+	encoded, err := json.Marshal(manifest)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(os.MkdirAll(directory, 0o755)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(directory, "seed-manifest.json"), append(encoded, '\n'), 0o644)).To(Succeed())
 }
 
 // ---- reference EDS API driver (the non-interactive client mode, ruling R1) ----
