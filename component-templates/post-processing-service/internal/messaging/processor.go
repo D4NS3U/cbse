@@ -17,8 +17,10 @@
 // evaluation request at a time:
 //
 //	read request -> validate (poison: ACK + log) -> query Result DB
-//	(failure: NAK for redelivery) -> evaluate per policy -> publish the
-//	verdict on the evaluation subject (PubAck-gated; failure: NAK) -> ACK.
+//	(failure: NAK for redelivery) -> normalize cumulative attempts into
+//	canonical logical observations -> extract KPIs -> evaluate per policy
+//	-> publish the verdict on the evaluation subject (PubAck-gated;
+//	failure: NAK) -> ACK.
 //
 // The processor depends on narrow seams (messaging.Consumer/Publisher/
 // Manager, a resultdb.Connector) so the full request protocol is
@@ -167,9 +169,11 @@ func (p *Processor) handle(ctx context.Context, msg Message) error {
 	return msg.Ack()
 }
 
-// process queries the Result DB (statistical policy only), evaluates per
-// policy, and publishes the verdict on the evaluation subject with
-// JetStream confirmation.
+// process queries the Result DB (statistical policy only), normalizes the
+// cumulative attempt rows into exactly one canonical logical observation
+// per replication index (ascending index order), extracts the mean_wait_time
+// KPI from the canonical observations, evaluates per policy, and publishes
+// the verdict on the evaluation subject with JetStream confirmation.
 func (p *Processor) process(ctx context.Context, req *wire.Request) error {
 	var observations []float64
 	if p.deps.Params.Policy == evaluation.PolicyStatistical {
@@ -177,11 +181,24 @@ func (p *Processor) process(ctx context.Context, req *wire.Request) error {
 		if err != nil {
 			return fmt.Errorf("result db fetch: %w", err)
 		}
-		if res.Malformed > 0 {
-			p.log.Printf("pps: scenario=%d: %d malformed result rows skipped (rows=%d, usable=%d)",
-				req.ScenarioID, res.Malformed, res.Rows, len(res.Values))
+		canonical, conflicts := evaluation.NormalizeAttempts(res.Attempts)
+		for _, conflict := range conflicts {
+			p.log.Printf("pps: scenario=%d: %s", req.ScenarioID, conflict.Warning())
 		}
-		observations = res.Values
+		observations = make([]float64, 0, len(canonical))
+		malformed := 0
+		for _, obs := range canonical {
+			v, ok := evaluation.ExtractMeanWaitTime(obs.Result)
+			if !ok {
+				malformed++
+				continue
+			}
+			observations = append(observations, v)
+		}
+		if malformed > 0 {
+			p.log.Printf("pps: scenario=%d: %d malformed canonical observations skipped (attempts=%d, canonical=%d, usable=%d)",
+				req.ScenarioID, malformed, len(res.Attempts), len(canonical), len(observations))
+		}
 	}
 
 	out, err := evaluation.Evaluate(evaluation.Input{

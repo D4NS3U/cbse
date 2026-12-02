@@ -14,45 +14,64 @@
 
 """Pure result-record construction for the reference runner.
 
-Builds the JSONB result record the runner inserts into the Result DB. The
-record carries the baked scenario parameters, the effective seed, and the
-queue-model outputs. This module has no third-party dependencies so the exact
-result fields can be unit-tested without simpy or psycopg.
+Builds the JSONB result record the runner appends to the scenario result
+table. The record carries the baked scenario model parameters, the queue-
+model outputs, and the exact replication-stream provenance read from the
+runtime StreamDescriptor: the integer root seed, scenario seed, global
+replication index, and effective seed, the descriptor's seed_derivation
+string, and the fixed rng_algorithm constant.
 
-TRANSITIONAL W1/W2 COMPATIBILITY (orchestration decision msg_a5e124c5ecc0,
-2026-11-30): the record no longer carries a seed policy - the retired
-``seed_policy`` result field is gone and no scenario or root seed field is
-added yet; the only seed-provenance field is the transitional
-``effective_seed``. The final provenance fields (root seed, scenario seed,
-replication index, derivation, RNG algorithm) are added by the later runner
-slice.
+The seeds come only from the runtime descriptor, never from the baked
+scenario data. No hostname, Pod/Job name, offset, completion index,
+database configuration, environment dump, or Secret material is persisted:
+the offset and completion index are execution inputs, and the global
+replication index is the scientific identity persisted in results. This
+module has no third-party dependencies so the exact result fields can be
+unit-tested without simpy or psycopg.
 """
 
-
-def build_result(scenario, completed_customers, mean_wait_time, effective_seed):
-    """Return the result dict inserted into the scenario result table.
-
-    scenario is the baked scenario.json dict (scenario_id, parameterset_id,
-    arrival_rate, service_rate, run_duration). The record excludes
-    scenario_id (it is the table/partition key) and any database credentials.
-    """
-    return {
-        "parameterset_id": scenario["parameterset_id"],
-        "arrival_rate": scenario["arrival_rate"],
-        "service_rate": scenario["service_rate"],
-        "run_duration": scenario["run_duration"],
-        "effective_seed": effective_seed,
-        "completed_customers": completed_customers,
-        "mean_wait_time": mean_wait_time,
-    }
-
+#: The RNG the reference runner draws from: Python's Mersenne Twister
+#: (random.Random).
+RNG_ALGORITHM = "python-random-mt19937"
 
 RESULT_FIELDS = (
     "parameterset_id",
     "arrival_rate",
     "service_rate",
     "run_duration",
+    "root_seed",
+    "scenario_seed",
+    "replication_index",
     "effective_seed",
+    "seed_derivation",
+    "rng_algorithm",
     "completed_customers",
     "mean_wait_time",
 )
+
+
+def build_result(scenario, stream, completed_customers, mean_wait_time):
+    """Return the result dict appended to the scenario result table.
+
+    scenario is the baked scenario.json dict (scenario_id, parameterset_id,
+    arrival_rate, service_rate, run_duration); stream is the runtime
+    StreamDescriptor returned by ``cbse_random.derive_stream``. The record
+    excludes scenario_id (it is the table/partition key) and any database
+    credentials. The seed provenance fields are the descriptor's integer
+    coordinates and strings; they never come from the baked scenario data
+    (the generated scenario file carries no seed field at all).
+    """
+    return {
+        "parameterset_id": scenario["parameterset_id"],
+        "arrival_rate": scenario["arrival_rate"],
+        "service_rate": scenario["service_rate"],
+        "run_duration": scenario["run_duration"],
+        "root_seed": stream.root_seed,
+        "scenario_seed": stream.scenario_seed,
+        "replication_index": stream.replication_index,
+        "effective_seed": stream.effective_seed,
+        "seed_derivation": stream.seed_derivation,
+        "rng_algorithm": RNG_ALGORITHM,
+        "completed_customers": completed_customers,
+        "mean_wait_time": mean_wait_time,
+    }
