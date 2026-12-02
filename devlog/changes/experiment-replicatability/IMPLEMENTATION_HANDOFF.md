@@ -7,16 +7,16 @@ normative and read-only to implementation/review workers.
 ## Current state
 
 **Package status:** approved and active under Orca Run `run_d673b64c601e`.
-W1 D1/D3 and W2 D2 are independently approved, landed, and verified. D4 is
-ready for W3 dispatch; later slices remain dependency-blocked.
+W1 D1/D3, W2 D2, and W3 D4 are independently approved, landed, and verified.
+D5 is ready for W4 dispatch; D6 remains dependency-blocked.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
 | D1 — root-seed API and scenario-seed contract | W1 | none | **complete** | landed `6c443d9` + `244e80d`; implementation/fix/review receipts below | none; unblocks D2 |
 | D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
 | D2 — Scenario Manager replication coordinates | W2 | D1 | **complete** | landed `ccdb72a`; implementation/review receipts below | none; unblocks D4 |
-| D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **incomplete** | specification only; dependencies landed | ready for implementation dispatch |
-| D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only | blocked on D4 |
+| D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **complete** | landed `8ac9005` + `05d4fa5`; implementation/fix/review receipts below | none; unblocks D5 |
+| D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only; dependency landed | ready for implementation dispatch |
 | D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
 
 ## W1 evidence
@@ -121,6 +121,55 @@ ready for W3 dispatch; later slices remain dependency-blocked.
 - Reports: `artifacts/orchestration/d2-scenario-manager-replication-coordinates-report.md`
   and `artifacts/orchestration/d2-mistral-review.md` (local ignored evidence).
 
+## W3 evidence
+
+### D4 — complete
+
+- Implementation Task/Dispatch: `task_b882bffe4374` /
+  `ctx_0d3ccc2bed39`; runtime
+  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Original implementation commit:
+  `be75048d5c870e9b6777b48a611b62ea94e0a2a7` with the required trailer.
+  The generated runner now consumes the D3 Facade, persists the six provenance
+  fields, appends physical Result DB attempt rows, and PPS normalizes cumulative
+  attempts to lowest-`id` logical observations before unchanged KPI extraction.
+  The narrow `internal/messaging/` call-site wiring was independently ruled
+  necessary to compose Result DB attempts, normalization, extraction, and the
+  existing evaluation path without changing wire/API policy.
+- Implementation verification: 45 generated-runner tests using the real D3
+  module, generator/conformance tests, PPS Result DB/evaluation/messaging
+  tests, affected race suites, generated-image UID-1000/golden-vector proof,
+  live append-only PostgreSQL proof, and `make test-fast` passed. Under gate
+  `msg_c913c3cb703c`, smoke `d4-smoke-261202` passed 15/15; retained run
+  `d4-retained-261202` proved exact Result table/provenance shape, per-index
+  coverage, cumulative cross-wave PPS counts `40/20/40/19`, and clean teardown.
+- First independent review Task/Dispatch: `task_d510017c802c` /
+  `ctx_5908a92043a5`; `mistral/mistral-large-4 thinking=high`; exact-HEAD
+  **APPROVE**. Under gate `msg_1764ce37c012`, reviewer smoke
+  `d4r-smoke-261208` passed 15/15 and retained run `d4r-ret-261208` reproduced
+  the Result DB/PPS evidence with clean teardown.
+- Coordinator correction: the first review classified spelling-sensitive JSON
+  number comparison as non-blocking, but the normative PostgreSQL JSONB
+  equality contract requires `1`, `1.0`, and `1e0` to compare equal. D4 was not
+  landed until this mismatch was corrected.
+- Fix Task/Dispatch: `task_0b9d5edf53c8` / `ctx_f3cc7e2c6acf`; commit
+  `0df39ed544ae84e954dd6cf8dbf1afda97e33171` with required trailer. The exact
+  decoded comparator is precision-safe for decimal/exponent numbers, negative
+  zero, nested objects/arrays, duplicate keys, and trailing-token rejection.
+  Targeted/race/full PPS tests, a live PostgreSQL semantic cross-check, and
+  `make test-fast` passed. Under gate `msg_c5b8cd8c7113`, corrected smoke
+  `d4fix-smoke-261202` passed 15/15 with clean teardown.
+- Corrected-HEAD review Task/Dispatch: `task_87c7baf46791` /
+  `ctx_32e5b0690ca3`; `mistral/mistral-large-4 thinking=high`; **APPROVE** with
+  no blocking findings. Under gate `msg_5276518f92db`, exact corrected-HEAD
+  smoke `d4fixr-smoke-261202` passed 15/15 with fresh immutable images and
+  clean teardown.
+- Feature-branch landing: original implementation `8ac9005`, JSONB correction
+  `05d4fa5`; landed-tree `make test-fast` passed.
+- Reports are local ignored evidence under `artifacts/orchestration/`:
+  `d4-reference-runner-pps-report.md`, `d4-mistral-review.md`, and
+  `d4-corrected-mistral-review.md`.
+
 ## Pinned contracts
 
 1. Required immutable `spec.randomness.rootSeed`, range `0..MaxInt64`, no
@@ -204,14 +253,14 @@ All cluster commands require explicit `KUBECONFIG` and
    pushed; do not dispatch workers against uncommitted specs.
 4. Resume Orca Run `run_d673b64c601e` and confirm no smoke worker currently
    owns the serialized cluster gate.
-5. Dispatch D4 from the landed D1/D2/D3 feature HEAD using explicit model argv
+5. Dispatch D5 from the landed D1–D4 feature HEAD using explicit model argv
    `ai.forge/qwen3.8-27b-nvfp4`.
 6. Require first-checkpoint model attestation, the exact orchestration commit
    trailer, and coordinator authorization before every smoke mutation.
-7. Independently review D4 on its exact HEAD with
+7. Independently review D5 on its exact HEAD with
    `mistral/mistral-large-4` at Pi thinking level `high`.
-8. Land approved D4 on the feature branch, rerun `make test-fast`, update this
-   ledger, and only then open D5.
+8. Land approved D5 on the feature branch, rerun `make test-fast`, update this
+   ledger, and only then open D6.
 
 ## Manager-only final settlement
 
