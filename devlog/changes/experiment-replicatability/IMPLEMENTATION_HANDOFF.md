@@ -170,6 +170,18 @@ D5 is ready for W4 dispatch; D6 remains dependency-blocked.
   `d4-reference-runner-pps-report.md`, `d4-mistral-review.md`, and
   `d4-corrected-mistral-review.md`.
 
+## Reviewer transition after W3
+
+The user retired `mistral/mistral-large-4 thinking=high` as the default review
+lane after the D1–D4 trial. The trial assessment is recorded in
+[`MISTRAL_REVIEWER_EVALUATION.md`](MISTRAL_REVIEWER_EVALUATION.md). Historical
+Mistral verdicts remain evidence; they are not rewritten.
+
+Starting with D5, independent review uses
+`simaicloud1/zai-org/GLM-5.3-Flash thinking=high`. Every review task must attest
+that exact runtime before proceeding. The same exact-HEAD, fresh-shell,
+serialized smoke-gate, hygiene, and review-only rules continue unchanged.
+
 ## Pinned contracts
 
 1. Required immutable `spec.randomness.rootSeed`, range `0..MaxInt64`, no
@@ -212,11 +224,12 @@ W1: D1 ─────┐
 W1: D3 ────────────────────┴─> W3: D4 -> W4: D5 -> W5: D6
 ```
 
-D1 and D3 have disjoint targets and may dispatch together. Every implementation
-slice receives an independent `mistral/mistral-large-4` review at Pi thinking
-level `high` on its exact HEAD before feature-branch landing. Review fixes
-return to the same worktree and receive a
-new review round. Three review rounds on one slice is the escalation limit.
+D1 and D3 have disjoint targets and may dispatch together. D1–D4 received
+independent `mistral/mistral-large-4 thinking=high` reviews. D5 onward receives
+an independent `simaicloud1/zai-org/GLM-5.3-Flash thinking=high` review on its
+exact HEAD before feature-branch landing. Review fixes return to the same
+worktree and receive a new review round. Three review rounds on one slice is
+the escalation limit.
 
 ## Branch and landing policy
 
@@ -258,7 +271,7 @@ All cluster commands require explicit `KUBECONFIG` and
 6. Require first-checkpoint model attestation, the exact orchestration commit
    trailer, and coordinator authorization before every smoke mutation.
 7. Independently review D5 on its exact HEAD with
-   `mistral/mistral-large-4` at Pi thinking level `high`.
+   `simaicloud1/zai-org/GLM-5.3-Flash` at Pi thinking level `high`.
 8. Land approved D5 on the feature branch, rerun `make test-fast`, update this
    ledger, and only then open D6.
 
