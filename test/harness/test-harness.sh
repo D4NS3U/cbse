@@ -493,7 +493,8 @@ printf '%s\n%s\n%s\n' \
   "EXTRA_KEY=ignored" >"${gen_env}"
 gen_stdout="$(IMAGES_ENV="${gen_env}" OUTPUT="${gen_values}" "${root}/test/harness/generate-helm-values.sh")"
 [[ -f "${gen_values}" ]] || { echo "generator did not write the values file" >&2; exit 1; }
-gen_mode="$(stat -f '%Lp' "${gen_values}" 2>/dev/null || stat -c '%a' "${gen_values}")"
+# Try GNU stat first: its -f option prints filesystem information.
+gen_mode="$(stat -c '%a' "${gen_values}" 2>/dev/null || stat -f '%Lp' "${gen_values}")"
 [[ "${gen_mode}" == "600" ]] || { echo "generator output is not mode 0600 (${gen_mode})" >&2; exit 1; }
 [[ "${gen_stdout}" == "helm image values written: ${gen_values} (5 components)" ]] || {
   echo "generator success output must be only the path and component count: ${gen_stdout}" >&2
@@ -1121,7 +1122,7 @@ grep -Fq 'seed manifest valid: root_seed=123456789' "${h_art}/seed-manifest-vali
 # locked auxiliary images included.
 h_values="${h_art}/helm-values.yaml"
 [[ -f "${h_values}" ]] || { echo "helm flow did not generate the private values file" >&2; exit 1; }
-h_mode="$(stat -f '%Lp' "${h_values}" 2>/dev/null || stat -c '%a' "${h_values}")"
+h_mode="$(stat -c '%a' "${h_values}" 2>/dev/null || stat -f '%Lp' "${h_values}")"
 [[ "${h_mode}" == "600" ]] || { echo "generated values file is not mode 0600 (${h_mode})" >&2; exit 1; }
 [[ "$(grep -c '^    repository:' "${h_values}")" -eq 5 ]] || { echo "generated values must map exactly five components" >&2; exit 1; }
 grep -Fqx '    repository: "registry.example.test/operator"' "${h_values}" || { echo "generated values lost the run's operator image" >&2; exit 1; }
