@@ -35,12 +35,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2515,9 +2517,25 @@ const (
 // portForwardEDS backgrounds `kubectl port-forward svc/<exp>-eds-svc
 // <localPort>:<crPort>` (the CR's spec.experimentalDesignService.port, 8082
 // in the smoke profile), waits until the local endpoint accepts TCP
-// connections, and returns the local base URL plus a cleanup func the
-// caller defers (the port-forward kill). On failure it persists the
-// port-forward output to the artifact directory before failing the spec.
+// connections, then waits until the remote EDS HTTP API is actually ready,
+// and returns the local base URL plus a cleanup func the caller defers (the
+// port-forward kill). On failure it persists a named readiness artifact
+// with the port-forward output to the artifact directory before failing
+// the spec.
+//
+// The remote-readiness phase is mandatory: kubectl port-forward binds the
+// local socket before the remote endpoint listens, so a local TCP accept
+// alone can hand the suite an endpoint whose first request fails with EOF
+// (the EDS container has not finished booting; with warm images the local
+// bind leads the remote listen by seconds). The base URL is returned only
+// after the EDS server's safe, idempotent, read-only GET /api/state
+// endpoint answers a probe through the established forward with a
+// successful (2xx) HTTP response. Probes that get a connection error
+// (refused, reset, EOF) or a non-2xx response keep waiting within the
+// overall 90-second deadline; each probe carries its own bounded timeout,
+// so a broken tunnel cannot stall the wait. If the port-forward process
+// exits at any point, the wait fails promptly with the captured output
+// instead of hanging.
 func portForwardEDS(ctx context.Context, k8sClient client.Client, expName string, localPort int) (string, func()) {
 	namespace := requiredEnv("CBSE_TEST_NAMESPACE")
 	experiment := &experimentalpha4.SimulationExperiment{}
@@ -2534,23 +2552,181 @@ func portForwardEDS(ctx context.Context, k8sClient client.Client, expName string
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	Expect(cmd.Start()).To(Succeed(), "kubectl port-forward for %s-eds-svc failed to start", expName)
+	// exit carries the port-forward process's result exactly once. The
+	// waiter goroutine owns cmd.Wait (exec contract: Wait is called
+	// exactly once per command); the buffer keeps the goroutine from
+	// leaking if the process exits before anyone drains the channel, and
+	// the wait loops below select on it, so a dead port-forward fails the
+	// wait promptly instead of hanging until the deadline. Cleanup stays
+	// idempotent: the first call kills the process and drains the exit
+	// status, later calls are no-ops.
+	exit := make(chan error, 1)
+	go func() { exit <- cmd.Wait() }()
+	var cleanOnce sync.Once
 	cleanup := func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		cleanOnce.Do(func() {
+			_ = cmd.Process.Kill()
+			_ = <-exit
+		})
+	}
+	fail := func(phase, lastProbeErr, artifact, message string) {
+		cleanup()
+		writeExperimentStatusArtifact(artifact, fmt.Sprintf(
+			"experiment: %s\nlocal base: http://127.0.0.1:%d\nforwarded port: %d (CR spec.experimentalDesignService.port)\nphase: %s\nlast probe error: %s\nport-forward output:\n%s",
+			expName, localPort, crPort, phase, lastProbeErr, buf.String()))
+		Fail(message)
 	}
 	deadline := time.Now().Add(90 * time.Second)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	// Phase 1: the local port-forward socket must accept TCP connections.
 	for {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", localPort), time.Second)
 		if err == nil {
 			_ = conn.Close()
-			return fmt.Sprintf("http://127.0.0.1:%d", localPort), cleanup
+			break
+		}
+		select {
+		case exitErr := <-exit:
+			fail("local-socket-wait", "",
+				fmt.Sprintf("eds-port-forward-%s.txt", expName),
+				fmt.Sprintf("kubectl port-forward for %s-eds-svc exited before the local socket accepted connections (exit status %v). Readiness artifact: eds-port-forward-%s.txt. Output: %s",
+					expName, exitErr, expName, buf.String()))
+		case <-ticker.C:
 		}
 		if time.Now().After(deadline) {
-			cleanup()
-			writeExperimentStatusArtifact(fmt.Sprintf("eds-port-forward-%s.txt", expName), buf.String())
-			Fail(fmt.Sprintf("kubectl port-forward for %s-eds-svc did not accept connections within 90 seconds: %s", expName, buf.String()))
+			fail("local-socket-wait", "",
+				fmt.Sprintf("eds-port-forward-%s.txt", expName),
+				fmt.Sprintf("kubectl port-forward for %s-eds-svc did not accept connections within 90 seconds. Readiness artifact: eds-port-forward-%s.txt. Output: %s",
+					expName, expName, buf.String()))
 		}
-		time.Sleep(500 * time.Millisecond)
+	}
+	// Phase 2: the remote EDS HTTP API must actually accept requests. A
+	// local TCP accept proves only that kubectl bound the socket; the EDS
+	// container may still be booting. Probe the read-only state endpoint
+	// until it answers with a valid successful response.
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	base := fmt.Sprintf("http://127.0.0.1:%d", localPort)
+	lastProbeErr := ""
+	for {
+		ready, probeErr := edsStateReady(httpClient, base)
+		if ready {
+			return base, cleanup
+		}
+		lastProbeErr = probeErr
+		select {
+		case exitErr := <-exit:
+			fail("remote-api-readiness", lastProbeErr,
+				fmt.Sprintf("eds-api-ready-%s.txt", expName),
+				fmt.Sprintf("kubectl port-forward for %s-eds-svc exited while the EDS HTTP API was still not ready (exit status %v; last probe error: %s). Readiness artifact: eds-api-ready-%s.txt. Output: %s",
+					expName, exitErr, lastProbeErr, expName, buf.String()))
+		case <-ticker.C:
+		}
+		if time.Now().After(deadline) {
+			fail("remote-api-readiness", lastProbeErr,
+				fmt.Sprintf("eds-api-ready-%s.txt", expName),
+				fmt.Sprintf("the reference EDS HTTP API of %s did not become ready before the 90-second port-forward deadline: GET /api/state through %s returned no successful response (last probe error: %s); the EDS container likely has not finished booting. Readiness artifact: eds-api-ready-%s.txt. Output: %s",
+					expName, base, lastProbeErr, expName, buf.String()))
+		}
+	}
+}
+
+// edsStateReady issues one GET /api/state (the EDS server's safe,
+// idempotent, read-only status endpoint - it mutates no design, DB, or
+// publish state) and reports whether the remote EDS process answered with
+// a valid successful HTTP response: a 2xx status whose body is valid
+// JSON. It is the readiness probe portForwardEDS's remote phase polls; a
+// connection error (refused, reset, EOF from a container that has not
+// started listening yet) and a non-2xx response (for example the API
+// server's "no endpoints available" 503) are reported as not ready so the
+// caller keeps waiting. The client's timeout bounds every probe, so a
+// broken tunnel cannot stall the wait.
+func edsStateReady(client *http.Client, base string) (bool, string) {
+	req, err := http.NewRequest(http.MethodGet, base+"/api/state", nil)
+	if err != nil {
+		return false, err.Error()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false, fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	if !json.Valid(body) {
+		return false, fmt.Sprintf("HTTP %d with a non-JSON body", resp.StatusCode)
+	}
+	return true, ""
+}
+
+// TestEDSStateReady pins the remote-readiness probe portForwardEDS polls
+// (GET /api/state) against the shapes it must accept and reject: a
+// successful 2xx JSON response is ready; a refused connection, a mid-body
+// EOF (the warm-boot failure mode the review reproduced), a non-2xx
+// response, and a 2xx response with a non-JSON body are all not ready, so
+// the wait keeps polling. It is a plain Go test (no cluster, no Ginkgo)
+// and runs targeted as `go test -tags=e2e -run TestEDSStateReady`.
+func TestEDSStateReady(t *testing.T) {
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	// A closed server's address refuses connections (the remote endpoint
+	// is not listening yet).
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	if ready, errText := edsStateReady(client, deadURL); ready {
+		t.Fatalf("a refused connection must not report ready (error %q)", errText)
+	}
+
+	// A server that cuts the connection mid-body (the EOF failure mode the
+	// review reproduced on warm clusters).
+	eof := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, hijackErr := w.(http.Hijacker).Hijack()
+		if hijackErr != nil {
+			return
+		}
+		_, _ = fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npartial")
+		_ = conn.Close()
+	}))
+	defer eof.Close()
+	if ready, errText := edsStateReady(client, eof.URL); ready {
+		t.Fatalf("a mid-body EOF must not report ready (error %q)", errText)
+	}
+
+	// A non-2xx response keeps the wait going.
+	notSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "no endpoints available", http.StatusServiceUnavailable)
+	}))
+	defer notSrv.Close()
+	if ready, _ := edsStateReady(client, notSrv.URL); ready {
+		t.Fatal("a 503 response must not report ready")
+	}
+
+	// A 2xx response whose body is not JSON is not the EDS state endpoint.
+	nonJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "not json")
+	}))
+	defer nonJSON.Close()
+	if ready, _ := edsStateReady(client, nonJSON.URL); ready {
+		t.Fatal("a 200 response with a non-JSON body must not report ready")
+	}
+
+	// The successful shape: GET /api/state answered with 2xx JSON.
+	state := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/state" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"design":{"entries":[]},"flow":{}}`)
+	}))
+	defer state.Close()
+	if ready, errText := edsStateReady(client, state.URL); !ready {
+		t.Fatalf("a successful 2xx JSON response must report ready (error %q)", errText)
 	}
 }
 
