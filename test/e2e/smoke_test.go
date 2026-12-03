@@ -2514,6 +2514,59 @@ const (
 	edsRedLocalPort   = 18083
 )
 
+// processExit is the completion handle for one started command: a non-
+// consuming completion signal with a published wait result. Its waiter
+// goroutine calls cmd.Wait exactly once (the os/exec contract: Wait must
+// be called exactly once per command), stores the exit error, and then
+// closes done. The close is a broadcast, not a delivery: the wait loops
+// and the cleanup may each observe it any number of times without
+// consuming it (a closed channel stays ready for every later select and
+// receive, and closing itself never blocks, so the waiter can leak
+// neither a blocked send nor a goroutine), and observing the close is a
+// happens-before edge over the stored error, so the error is race-free to
+// read immediately after selecting on done - no extra lock is needed.
+// cleanup kills the process if it is still running and waits for the
+// completion to settle exactly once; later calls are no-ops, so it is
+// safe for the fail paths and the caller's deferred call alike. This
+// replaces the one-shot buffered exit channel the fail-fast paths used:
+// there the wait loop consumed the only value before fail's cleanup
+// drained the channel, so an exited port-forward deadlocked the very
+// error branch the wait exists to report promptly.
+type processExit struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error // stored by the waiter, then published by close(done)
+	once sync.Once
+}
+
+// startProcessExit arms the waiter goroutine for an already-started
+// command and returns its completion handle.
+func startProcessExit(cmd *exec.Cmd) *processExit {
+	pe := &processExit{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		pe.err = cmd.Wait() // called exactly once, owned here
+		close(pe.done)
+	}()
+	return pe
+}
+
+// wait blocks until the process has exited and returns the stored exit
+// error.
+func (pe *processExit) wait() error {
+	<-pe.done
+	return pe.err
+}
+
+// cleanup kills the process if it is still running and blocks until the
+// exit wait has completed. It acts exactly once; later calls return
+// immediately.
+func (pe *processExit) cleanup() {
+	pe.once.Do(func() {
+		_ = pe.cmd.Process.Kill()
+		<-pe.done
+	})
+}
+
 // portForwardEDS backgrounds `kubectl port-forward svc/<exp>-eds-svc
 // <localPort>:<crPort>` (the CR's spec.experimentalDesignService.port, 8082
 // in the smoke profile), waits until the local endpoint accepts TCP
@@ -2552,23 +2605,16 @@ func portForwardEDS(ctx context.Context, k8sClient client.Client, expName string
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	Expect(cmd.Start()).To(Succeed(), "kubectl port-forward for %s-eds-svc failed to start", expName)
-	// exit carries the port-forward process's result exactly once. The
-	// waiter goroutine owns cmd.Wait (exec contract: Wait is called
-	// exactly once per command); the buffer keeps the goroutine from
-	// leaking if the process exits before anyone drains the channel, and
-	// the wait loops below select on it, so a dead port-forward fails the
-	// wait promptly instead of hanging until the deadline. Cleanup stays
-	// idempotent: the first call kills the process and drains the exit
-	// status, later calls are no-ops.
-	exit := make(chan error, 1)
-	go func() { exit <- cmd.Wait() }()
-	var cleanOnce sync.Once
-	cleanup := func() {
-		cleanOnce.Do(func() {
-			_ = cmd.Process.Kill()
-			_ = <-exit
-		})
-	}
+	// exit is the port-forward process's broadcast completion handle (see
+	// processExit): the waiter goroutine owns cmd.Wait exactly once,
+	// stores the exit error, and closes done, so the wait loops below and
+	// the cleanup may each observe completion without consuming it. A
+	// dead port-forward fails the wait promptly instead of hanging until
+	// the deadline, and cleanup stays idempotent: the first call kills
+	// the process (if still running) and waits for the completion to
+	// settle, later calls are no-ops.
+	exit := startProcessExit(cmd)
+	cleanup := exit.cleanup
 	fail := func(phase, lastProbeErr, artifact, message string) {
 		cleanup()
 		writeExperimentStatusArtifact(artifact, fmt.Sprintf(
@@ -2587,11 +2633,11 @@ func portForwardEDS(ctx context.Context, k8sClient client.Client, expName string
 			break
 		}
 		select {
-		case exitErr := <-exit:
+		case <-exit.done:
 			fail("local-socket-wait", "",
 				fmt.Sprintf("eds-port-forward-%s.txt", expName),
 				fmt.Sprintf("kubectl port-forward for %s-eds-svc exited before the local socket accepted connections (exit status %v). Readiness artifact: eds-port-forward-%s.txt. Output: %s",
-					expName, exitErr, expName, buf.String()))
+					expName, exit.wait(), expName, buf.String()))
 		case <-ticker.C:
 		}
 		if time.Now().After(deadline) {
@@ -2615,11 +2661,11 @@ func portForwardEDS(ctx context.Context, k8sClient client.Client, expName string
 		}
 		lastProbeErr = probeErr
 		select {
-		case exitErr := <-exit:
+		case <-exit.done:
 			fail("remote-api-readiness", lastProbeErr,
 				fmt.Sprintf("eds-api-ready-%s.txt", expName),
 				fmt.Sprintf("kubectl port-forward for %s-eds-svc exited while the EDS HTTP API was still not ready (exit status %v; last probe error: %s). Readiness artifact: eds-api-ready-%s.txt. Output: %s",
-					expName, exitErr, lastProbeErr, expName, buf.String()))
+					expName, exit.wait(), lastProbeErr, expName, buf.String()))
 		case <-ticker.C:
 		}
 		if time.Now().After(deadline) {
@@ -2727,6 +2773,79 @@ func TestEDSStateReady(t *testing.T) {
 	defer state.Close()
 	if ready, errText := edsStateReady(client, state.URL); !ready {
 		t.Fatalf("a successful 2xx JSON response must report ready (error %q)", errText)
+	}
+}
+
+// TestProcessExitCleanup pins the completion/cleanup lifecycle
+// portForwardEDS shares: the wait loops and the cleanup observe one
+// process through the same broadcast completion signal. The first case is
+// the exact sequence the former one-shot exit channel deadlocked on - the
+// process exits, the wait loop's select observes the exit, and fail's
+// cleanup drains the channel - expressed here as: observe completion,
+// then cleanup must still return promptly. The remaining cases cover
+// cleanup while the process is still running, repeated cleanup, and exit-
+// status availability. Every cleanup call is bounded: under the old
+// consuming pattern the first case blocks until the bound and the test
+// fails; under the broadcast-done pattern every case passes, also under
+// -race.
+func TestProcessExitCleanup(t *testing.T) {
+	// The process exits, an observer detects completion without consuming
+	// it, and cleanup returns promptly with the exit status still
+	// available.
+	cmd := exec.Command("sh", "-c", "exit 3")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting the short-lived process: %v", err)
+	}
+	exit := startProcessExit(cmd)
+	awaitProcessCompletion(t, exit, "an already-exited process")
+	boundedCleanup(t, exit.cleanup, "after the observer detected completion")
+	// Repeated cleanup is a no-op and returns promptly.
+	boundedCleanup(t, exit.cleanup, "on the second call")
+	// Exit-status availability: the stored error reports exit code 3.
+	waitErr, ok := exit.wait().(*exec.ExitError)
+	if !ok || waitErr.ExitCode() != 3 {
+		t.Fatalf("the stored exit status must report exit code 3; got %v", exit.wait())
+	}
+
+	// Cleanup while the process is still running kills it and returns
+	// promptly; completion is still observable afterwards and a further
+	// repeated call stays a no-op.
+	long := exec.Command("sh", "-c", "sleep 30")
+	if err := long.Start(); err != nil {
+		t.Fatalf("starting the long-lived process: %v", err)
+	}
+	live := startProcessExit(long)
+	boundedCleanup(t, live.cleanup, "while the process is still running")
+	awaitProcessCompletion(t, live, "after cleanup killed the process")
+	boundedCleanup(t, live.cleanup, "on the third call")
+}
+
+// awaitProcessCompletion blocks until the process's completion is
+// observable, bounded so a missing completion fails the test instead of
+// hanging it.
+func awaitProcessCompletion(t *testing.T, exit *processExit, context string) {
+	t.Helper()
+	select {
+	case <-exit.done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("completion of %s was not observed within the bound", context)
+	}
+}
+
+// boundedCleanup runs cleanup and fails the test if it does not return
+// within the bound - the old one-shot channel pattern blocked here
+// forever on the already-consumed exit value.
+func boundedCleanup(t *testing.T, cleanup func(), context string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		cleanup()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("cleanup %s did not return within the bound", context)
 	}
 }
 
