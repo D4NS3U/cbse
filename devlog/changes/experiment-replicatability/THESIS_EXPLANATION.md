@@ -2,15 +2,17 @@
 
 ## Human-readable thesis background and design explanation
 
-> **Purpose:** This document explains the statistical motivation, current CBSE
-> behavior, and proposed deterministic replication-seed architecture in a
-> narrative form intended for thesis writing and human review. The normative
-> engineering draft is [`FEATURE.md`](FEATURE.md).
+> **Purpose:** This document explains the statistical motivation, pre-feature
+> CBSE behavior, and the landed deterministic replication-stream architecture
+> in a narrative form intended for thesis writing and human review. The
+> normative engineering contract is [`FEATURE.md`](FEATURE.md), and the
+> canonical user guide is
+> [`docs/REPRODUCIBILITY.md`](../../../docs/REPRODUCIBILITY.md).
 >
 > **Maintenance rule:** Whenever the accepted API, seed derivation, runtime
 > interface, retry behavior, persistence model, or replay semantics change,
-> this document and `FEATURE.md` must be updated together. Current behavior and
-> proposed behavior must remain clearly separated.
+> this document and `FEATURE.md` must be updated together. Historical
+> pre-feature behavior and landed behavior must remain clearly separated.
 
 ## 1. The underlying statistical problem
 
@@ -48,7 +50,7 @@ requirement is:
 > the replication is retried or replayed. Reusing a scenario seed across
 > scenarios may intentionally align their indexed streams.
 
-## 2. Current CBSE execution flow
+## 2. Landed CBSE execution flow
 
 CBSE executes one scenario as one or more waves of Kubernetes runner Pods:
 
@@ -67,24 +69,24 @@ The second wave contains only additional replications. If the first wave
 contains thirty and PPS asks for forty more, CBSE executes a new forty-completion
 Job. It does not rerun a cumulative forty containing the first thirty.
 
-## 3. Current seed behavior
+## 3. Pre-feature seed behavior
 
-The current reference runner does not use system time. It reads the runtime
-hostname and derives:
+Before this feature, the reference runner did not use system time. It read the
+runtime hostname and derived:
 
 ```text
 effective_seed = first 63 bits of SHA-256(seed_policy + ":" + hostname)
 ```
 
-It then constructs a local Python generator:
+It then constructed a local Python generator:
 
 ```python
 rng = random.Random(effective_seed)
 ```
 
-The result includes both `seed_policy` and `effective_seed`. This is already a
+The result included both `seed_policy` and `effective_seed`. This was already a
 valuable provenance property: after a successful replication, the seed actually
-used is known.
+used was known.
 
 ### 3.1 Indexed Job identities
 
@@ -105,7 +107,7 @@ $(job-name)-$(index)
 This distinction matters. If the Pod for index 7 fails, `restartPolicy: Never`
 means Kubernetes creates a replacement Pod rather than restarting the same Pod.
 The replacement has another full Pod name, but it retains index 7 and normally
-the same indexed hostname. The current hostname-derived reference seed is
+the same indexed hostname. The pre-feature hostname-derived reference seed was
 therefore already stable for a replacement of the same index within the same
 Job.
 
@@ -120,40 +122,41 @@ round 3: simrun-<experiment-uid>-s<scenario>-a<attempt>-r3
 ```
 
 Because the Job-name component changes, the indexed hostname changes. The
-current mechanism therefore normally produces new seeds in later waves despite
-indices restarting at zero.
+pre-feature mechanism therefore normally produced new seeds in later waves
+despite indices restarting at zero.
 
-## 4. What remains wrong with the current mechanism
+## 4. What was wrong with the pre-feature mechanism
 
-The current mechanism creates practical variation, but its scientific identity
-is still derived from Kubernetes infrastructure.
+The pre-feature mechanism created practical variation, but its scientific
+identity was still derived from Kubernetes infrastructure.
 
-If the experiment is recreated, it receives a new Kubernetes object UID and new
-Job names. The same model design and `seed_policy` then produce different
-hostnames and streams. The old effective seeds are visible afterward, but the
-normal production path cannot request those seeds for the recreated experiment.
+If an experiment was recreated, it received a new Kubernetes object UID and new
+Job names. The same model design and `seed_policy` then produced different
+hostnames and streams. The old effective seeds were visible afterward, but the
+normal production path could not request those seeds for the recreated
+experiment.
 
-The current result therefore answers:
+The pre-feature result therefore answered:
 
 ```text
 Which seed did this Pod happen to use?
 ```
 
-The desired design should answer:
+The landed design answers:
 
 ```text
 Which stream belongs to this experiment, scenario, and replication?
 ```
 
-This is the central architectural change: statistical identity should not be an
+This was the central architectural change: statistical identity must not be an
 accidental consequence of infrastructure identity. The hierarchy has three
 scientific coordinates, but the global replication index is delivered as two
 runtime values—SM's round offset and Kubernetes' completion index—so the runner
 receives four framework inputs in total.
 
-## 5. The proposed hierarchy
+## 5. The landed hierarchy
 
-The proposed stream assignment uses three scientific coordinates:
+The landed stream assignment uses three scientific coordinates:
 
 ```text
 experiment root seed
@@ -173,7 +176,7 @@ spec:
     rootSeed: 123456789
 ```
 
-The draft implementation contract makes this field required, accepts values
+The landed API contract makes this field required, accepts values
 from zero through `9223372036854775807`, and makes the complete `randomness`
 object immutable after creation. There is no server-generated mode. A pointer
 in the Go API lets runtime code distinguish an absent legacy stored value from
@@ -190,10 +193,11 @@ The root seed is scientific provenance, not a password.
 
 The scenario seed separates the random streams of different scenarios. Users
 provide it through the same EDS seed-entry and recipe-reference workflow used
-by the current `seed_policy` field.
+by the pre-feature `seed_policy` field.
 
-The draft performs a breaking rename from `seed_policy` to `scenario_seed` in
-the EDS API/UI, Detail DB entry table, recipe foreign key, and parameter view.
+The landed implementation performs a breaking rename from `seed_policy` to
+`scenario_seed` in the EDS API/UI, Detail DB entry table, recipe foreign key,
+and parameter view.
 The accepted range becomes `0..9223372036854775807` and PostgreSQL storage uses
 `BIGINT`. The seed is required; Scenario Manager does not generate a missing
 one. EDS resolves the saved recipe value and includes it explicitly in the
@@ -353,9 +357,11 @@ base image digest B -> new derivation
 ```
 
 An old experiment retains its generated runner/base-image digest and therefore
-its original algorithm. The draft base image emits the readable constant
-`cbse-sha256-u63-v1` in the result, but this is provenance produced by the
-artifact, not user-selectable configuration.
+its original algorithm. The landed runner-base module
+`component-templates/translator/runner-base/cbse_random.py`, installed as
+`/opt/cbse/lib/cbse_random.py`, emits the readable constant
+`cbse-sha256-u63-v1` in the result. This is provenance produced by the artifact,
+not user-selectable configuration.
 
 The image digest remains the authoritative record of the executable behavior.
 
@@ -380,12 +386,12 @@ secret key material. Fixed-width encoding keeps the implementation simple and
 avoids textual concatenation ambiguity.
 
 The normative feature specification contains literal cross-language golden
-vectors. A truncated hash has a theoretical collision probability. The draft
-accepts that negligible risk for ordinary experiment sizes, tests observed
-seeds for uniqueness, and retains the replication index—not the effective
+vectors. A truncated hash has a theoretical collision probability. The landed
+contract accepts that negligible risk for ordinary experiment sizes, tests
+observed seeds for uniqueness, and retains the replication index—not the effective
 seed—as the primary logical identity.
 
-## 11. Retry behavior under the proposed design
+## 11. Retry behavior under the landed design
 
 Assume round 2 has offset 30 and Kubernetes executes completion index 7:
 
@@ -444,7 +450,7 @@ runner Pod.
 
 ## 13. Local RNG and user flexibility
 
-The base image should derive the replication's effective seed, but the generated
+The base image derives the replication's effective seed, while the generated
 runner remains responsible for selecting and using the model's RNG.
 
 The reference Python model may use:
@@ -506,6 +512,18 @@ but recording it remains useful. It proves what the runner actually used,
 simplifies single-replication replay, and makes derivation defects easier to
 detect.
 
+The landed reference runner defines the twelve-field result record in
+`component-templates/translator/internal/generator/runnermod/result.py`; the six
+stream-provenance fields above accompany the four model parameters and the two
+KPI fields. Each attempt is appended to
+`scenario_<id>_results (id BIGSERIAL PRIMARY KEY, replication_index BIGINT NOT
+NULL CHECK (replication_index >= 0), result JSONB NOT NULL)`. The reference PPS
+reads attempts in
+`component-templates/post-processing-service/internal/resultdb/resultdb.go` and
+applies `NormalizeAttempts` plus `AttemptConflict.Warning` from
+`internal/evaluation/normalization.go`. Legacy result tables fail closed rather
+than being altered or backfilled.
+
 ## 16. Reproducibility terminology
 
 Terminology differs between research fields. A useful thesis distinction is:
@@ -527,9 +545,9 @@ The repository directory retains the historical working name
 `experiment-replicatability`; thesis prose should define and use the chosen
 terms consistently.
 
-## 17. What the feature would guarantee
+## 17. What the feature guarantees
 
-If fully implemented and validated, the feature should establish that:
+The implemented and validated feature establishes that:
 
 1. every different replication index within a scenario receives a distinct
    deterministic stream assignment, while equal scenario seeds intentionally
@@ -545,7 +563,17 @@ If fully implemented and validated, the feature should establish that:
 8. result provenance exposes the actual stream identity and software artifact;
 9. duplicate execution attempts cannot inflate the statistical sample size.
 
-## 18. What it would not guarantee automatically
+D5 validated these claims with one immutable `26.12.15` image set through both
+installation modes. Manifest run `d5r3-manifest-261205` and Helm run
+`d5r3-helm-261205` each passed all 15 specifications with clean teardown. Their
+normalized seed manifests were byte-identical despite different namespaces,
+CR UIDs, and Job/Pod identities. The same evidence proved contiguous adaptive
+indices for a 30 + 40 partition (`0..69`), append-only physical attempts, and
+lowest-`id` logical-observation normalization. The canonical public procedures
+and limitations are documented in
+[`docs/REPRODUCIBILITY.md`](../../../docs/REPRODUCIBILITY.md).
+
+## 18. What it does not guarantee automatically
 
 The feature alone cannot guarantee that:
 
@@ -557,45 +585,49 @@ The feature alone cannot guarantee that:
 - a common-random-number design is statistically analyzed correctly;
 - deterministic seeds compensate for a biased or invalid simulation model.
 
-These limitations belong in the final reproducibility documentation and thesis
-methodology.
+These limitations are recorded in the canonical reproducibility guide and
+belong in the thesis methodology.
 
-## 19. Proposed implementation sequence
+## 19. Landed implementation sequence
 
-The draft implementation package uses six reviewed slices:
+The implementation package completed six independently reviewed slices:
 
-1. D1 adds the root-seed API, performs the `seed_policy` → `scenario_seed`
-   rename, publishes the required scenario seed, and persists both seeds;
-2. D3 implements the base-image derivation Facade and may run in parallel with
-   D1;
-3. D2 loads the root seed from the project row and scenario seed from the
-   scenario row, carries the cumulative offset, and injects all four runtime
+1. D1 added the root-seed API, performed the `seed_policy` → `scenario_seed`
+   rename, published the required scenario seed, and persisted both seeds;
+2. D3 implemented the base-image derivation Facade in parallel with D1;
+3. D2 loaded the root seed from the project row and scenario seed from the
+   scenario row, carried the cumulative offset, and injected all four runtime
    inputs into the effective Job template;
-4. D4 integrates the reference runner, append-only attempt storage,
+4. D4 integrated the reference runner, append-only attempt storage,
    provenance, and reference-PPS observation normalization;
-5. D5 proves adaptive-wave continuity and recreation through both manifest and
+5. D5 proved adaptive-wave continuity and recreation through both manifest and
    Helm installation modes;
-6. D6 publishes product documentation, followed by manager-owned thesis and
-   handoff settlement.
+6. D6 published the canonical and component documentation, followed by this
+   manager-owned thesis and handoff settlement.
+
+A post-D5 CI-only correction, `0a9e9c5`, reversed the GNU/BSD `stat` probe
+order in harness permission assertions so Ubuntu reads mode `0600` correctly.
+It changed no scientific, API, runtime, or deployment contract.
 
 ## 20. Thesis-oriented summary
 
-The current CBSE reference implementation derives each replication seed from a
-scenario seed policy and an Indexed Job hostname. This produces distinct streams
-in normal operation and already preserves the effective seed in the result.
-However, the random stream remains tied to Kubernetes Job identity and cannot be
-reconstructed through explicit experimental coordinates after an experiment is
-recreated.
+Before this feature, the CBSE reference implementation derived each replication
+seed from a scenario seed policy and an Indexed Job hostname. That produced
+practical variation but tied the stream to Kubernetes Job identity, so a
+recreated experiment could not reconstruct streams from explicit scientific
+coordinates.
 
-The proposed architecture assigns streams hierarchically. The
+The landed architecture assigns streams hierarchically. The
 `SimulationExperiment` provides an experiment root seed, EDS provides a
 required scenario seed, SM stores the root at project scope and the scenario
 seed at scenario scope in Core DB, and Scenario Manager plus Kubernetes provide
-a global replication index that continues across adaptive
-PPS waves. A digest-pinned runner base
-image combines those values into an effective seed, while the user-provided
-Translator initializes an appropriate local RNG for the model. The algorithm is
-part of the immutable base-image artifact rather than a selectable CR field.
+a global replication index that continues across adaptive PPS waves. The
+digest-pinned `cbse_random` runner-base Facade combines those values into an
+effective seed, while the user-provided Translator initializes an appropriate
+local RNG for the model. The algorithm is part of the immutable base-image
+artifact rather than a selectable CR field. Runners append attempt rows, and
+the PPS converts those physical attempts into one validated logical observation
+per replication index.
 
 The central principle is:
 

@@ -6,9 +6,10 @@ normative and read-only to implementation/review workers.
 
 ## Current state
 
-**Package status:** approved and active under Orca Run `run_d673b64c601e`.
-W1 D1/D3, W2 D2, W3 D4, and W4 D5 are independently approved, landed, and
-verified. D6 is ready for W5 dispatch.
+**Package status:** complete on feature branch under Orca Run
+`run_d673b64c601e`. W1 D1/D3, W2 D2, W3 D4, W4 D5, and W5 D6 are
+independently approved, landed, and verified. Merge to `main` remains separately
+gated.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
@@ -16,8 +17,8 @@ verified. D6 is ready for W5 dispatch.
 | D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
 | D2 — Scenario Manager replication coordinates | W2 | D1 | **complete** | landed `ccdb72a`; implementation/review receipts below | none; unblocks D4 |
 | D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **complete** | landed `8ac9005` + `05d4fa5`; implementation/fix/review receipts below | none; unblocks D5 |
-| D5 — dual-installer reproducibility acceptance | W4 | D4 | **complete** | landed `177205c` + `c3f42d7` + `ecaa7c4` + `a1a6f02`; three-round GLM review receipts below | none; unblocks D6 |
-| D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only; dependency landed | ready for implementation dispatch |
+| D5 — dual-installer reproducibility acceptance | W4 | D4 | **complete** | landed `177205c` + `c3f42d7` + `ecaa7c4` + `a1a6f02`; CI portability follow-up `0a9e9c5`; three-round GLM review receipts below | none; unblocks D6 |
+| D6 — reproducibility documentation | W5 | D5 | **complete** | landed `1a01667` + `6858947`; two-round GLM review receipts below | none; feature settlement complete |
 
 ## W1 evidence
 
@@ -228,15 +229,72 @@ verified. D6 is ready for W5 dispatch.
   `26.12.15` image set passed manifest `d5r3-manifest-261205` and Helm
   `d5r3-helm-261205` at 15/15; manifests were byte-identical, operational
   identities differed, and teardown left no e2e namespace, lock, or experiment.
+  The private registry/repository names are intentionally omitted; the immutable
+  component digests were:
+  `exop@sha256:3a0051874b4c838d0447e7097d25d70e8583677ad3c6651548d9474025dd33a4`,
+  `sm@sha256:d561498f4feb5ec6df1da8b3d36c560d0349b5de7056ef73f3394c8de11d3a22`,
+  `eds-mock@sha256:2a8c2e30314337e7df5dc4c188715c140511ae369a95a2d879c6b853bee3f008`,
+  `eds@sha256:3023c2f99666e26ff82bc284acb01720447590c3b82f130be1118d5965d8f782`,
+  `translator@sha256:ca5430db8a012d5b7e6322b76b023959c7441505b1f5d7ba9bc189b92734e9ce`,
+  `runner-base@sha256:8dbc69677d0f34dba0a25a587e21b80e6596062caae2314244964009f47de600`,
+  `scenario-detail-database@sha256:3607d20234b39c269b0fef857be9439b6c0dde6ef71326c9d3460f88416e3c8a`,
+  and `pps@sha256:66fd99d49c6b89a82bfdf64798c5f5a04865f16947410c8012f9cb50beef2537`.
 - Registry bot-protection interruptions in implementation/review were handled
   only by explicit coordinator-approved cooldowns and single filtered retries;
   no insecure registry, TLS bypass, tag replacement, or retry loop was used.
 - Feature-branch landing: implementation `177205c`, live-gate test fixes
   `c3f42d7`, remote-readiness fix `ecaa7c4`, and process-exit fix `a1a6f02`;
   landed-tree `make test-fast` passed.
+- Post-review CI portability follow-up `0a9e9c5` changed only the two harness
+  permission assertions to try GNU `stat -c` before BSD `stat -f`. The generated
+  files were already mode `0600`; this corrected Ubuntu's interpretation of
+  BSD-style `stat -f`. Harness self-tests and `make test-fast` passed locally,
+  and GitHub `Verify` run `47111968912` passed. No runtime, scientific, API,
+  image, or deployment contract changed.
 - Reports are local ignored evidence under `artifacts/orchestration/`:
   implementation report, first/second/final GLM review reports, and manifest
   comparison receipts.
+
+## W5 evidence
+
+### D6 — complete
+
+- Implementation Task/Dispatch: `task_e8b42df9dde4` /
+  `ctx_c970701d5f4e`; exact runtime
+  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Original implementation commit:
+  `3f6feca0e5c0e16d9d66d481593f968f089c9f52` with the required trailer. It
+  created canonical `docs/REPRODUCIBILITY.md` and updated the root, Operator,
+  EDS, Translator, PPS, component-design, Helm, and bounded wiki documentation.
+  The 19-file diff was documentation-only. Link, anchor, YAML/JSON, source-name,
+  concept, and hygiene checks passed; `make test-fast` passed twice; no smoke
+  was required or run.
+- First independent review Task/Dispatch: `task_bffd17a50a69` /
+  `ctx_1d16710acfdb`; exact runtime
+  `simaicloud1/zai-org/GLM-5.3-Flash thinking=high`; **REQUEST_CHANGES**. All
+  deterministic-stream content passed, but the reviewer found a blocking
+  contradiction in the D6-changed `docs/COMPONENT_DESIGN_GOALS.md`: old prose
+  still claimed that PPS was not provisioned or called and that no transition
+  to `Finished` existed, contradicting landed Operator/SM/PPS behavior and the
+  new ownership matrix in the same file.
+- Fix Task/Dispatch: `task_27db67b54021` / `ctx_423520d34fe2`; commit
+  `8ec856ce4a50e0cb5230a3901ded855037f5da52` with the required trailer. The
+  correction was confined to `docs/COMPONENT_DESIGN_GOALS.md` and documented
+  the exact provisioned PPS, JetStream request/verdict, guarded lifecycle, and
+  cleanup contracts. Source validation, 22 links/anchors, hygiene,
+  `git diff --check`, and `make test-fast` passed; no smoke was run.
+- Corrected-HEAD review Task/Dispatch: `task_f67b4bd0742b` /
+  `ctx_1614bf0c9a1d`; exact runtime
+  `simaicloud1/zai-org/GLM-5.3-Flash thinking=high`; **APPROVE**, no blocking
+  findings. It independently validated every corrected PPS identity, subject,
+  payload, Secret mount, durable consumer, transition, retry, and cleanup claim;
+  reran full D6 acceptance and `make test-fast`; and left unrelated pre-existing
+  wiki anchor observations non-blocking and out of scope.
+- Feature-branch landing: original documentation `1a01667`, corrected lifecycle
+  documentation `6858947`; landed-tree `make test-fast` passed.
+- Reports are local ignored evidence under `artifacts/orchestration/`:
+  `d6-reproducibility-documentation-report.md`, `d6-glm-review.md`, and
+  `d6-corrected-glm-review.md`.
 
 ## Reviewer transition after W3
 
@@ -326,32 +384,29 @@ All cluster commands require explicit `KUBECONFIG` and
 
 ## Resume procedure
 
-1. Confirm branch `D4NS3U/experiment-replicatability` is clean and contains the
-   approved devlog package.
-2. Confirm the eleven pinned contracts above remain synchronized with the
-   approved feature specification.
-3. Confirm the approved manager-authored specification package is committed and
-   pushed; do not dispatch workers against uncommitted specs.
-4. Resume Orca Run `run_d673b64c601e` and confirm no smoke worker currently
-   owns the serialized cluster gate.
-5. Dispatch D6 from the landed D1–D5 feature HEAD using explicit model argv
-   `ai.forge/qwen3.8-27b-nvfp4`.
-6. Require first-checkpoint model attestation and the exact orchestration commit
-   trailer. D6 is documentation-only and does not receive a cluster gate.
-7. Independently review D6 on its exact HEAD with
-   `simaicloud1/zai-org/GLM-5.3-Flash` at Pi thinking level `high`.
-8. Land approved D6 on the feature branch, run final settlement checks, and
-   update the package status without merging to `main`.
+1. Confirm branch `D4NS3U/experiment-replicatability` is clean and synchronized
+   with its remote.
+2. Treat the feature package as complete; do not reopen a slice without a new
+   user ruling and a new reviewed specification amendment.
+3. Preserve Orca Run `run_d673b64c601e` and the local ignored reports as the
+   implementation/review evidence record.
+4. Do not merge to local `main` until the user gives separate explicit approval.
+5. After a local merge, do not push `origin/main` until another separate explicit
+   approval.
 
 ## Manager-only final settlement
 
-After D6 approval, the manager updates:
+Completed after D6 approval:
 
-- `THESIS_EXPLANATION.md` to the exact landed implementation/evidence;
-- this ledger with all Task/Dispatch IDs, commits, reviews, smoke run IDs, image
-  digests, and comparison receipt;
-- `devlog/changes/README.md` status.
+- `FEATURE.md` marks the package complete and the old hostname-derived behavior
+  historical;
+- `THESIS_EXPLANATION.md` names the landed modules, result-table/PPS behavior,
+  dual-installer evidence, canonical guide, and CI portability follow-up;
+- this ledger records D1–D6 implementation, reviews, fixes, landings, smoke IDs,
+  and comparison evidence;
+- `devlog/changes/README.md` records feature-branch completion.
 
-Then run landed-tree `make test-fast` and, because the feature changes API,
-reconciliation, images, and integration, one final dual-installer settlement
-pair if the D5 evidence does not already cover the exact final code HEAD.
+Final landed-tree `make test-fast` passed. No additional cluster smoke was
+required: D5's approved dual-installer pair covers the final deployed code, and
+the only later changes are the CI-only GNU/BSD permission assertion and
+reviewed documentation. The feature remains intentionally unmerged.
