@@ -7,8 +7,8 @@ normative and read-only to implementation/review workers.
 ## Current state
 
 **Package status:** approved and active under Orca Run `run_d673b64c601e`.
-W1 D1/D3, W2 D2, and W3 D4 are independently approved, landed, and verified.
-D5 is ready for W4 dispatch; D6 remains dependency-blocked.
+W1 D1/D3, W2 D2, W3 D4, and W4 D5 are independently approved, landed, and
+verified. D6 is ready for W5 dispatch.
 
 | Slice | Wave | Dependencies | State | Landing / evidence | Next owner |
 |---|---:|---|---|---|---|
@@ -16,8 +16,8 @@ D5 is ready for W4 dispatch; D6 remains dependency-blocked.
 | D3 — runner-base derivation Facade | W1 | none | **complete** | landed `7582ff0`; implementation/review receipts below | none; unblocks D4 after D2 |
 | D2 — Scenario Manager replication coordinates | W2 | D1 | **complete** | landed `ccdb72a`; implementation/review receipts below | none; unblocks D4 |
 | D4 — reference runner, append-only attempts, and PPS normalization | W3 | D2, D3 | **complete** | landed `8ac9005` + `05d4fa5`; implementation/fix/review receipts below | none; unblocks D5 |
-| D5 — dual-installer reproducibility acceptance | W4 | D4 | **incomplete** | specification only; dependency landed | ready for implementation dispatch |
-| D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only | blocked on D5 |
+| D5 — dual-installer reproducibility acceptance | W4 | D4 | **complete** | landed `177205c` + `c3f42d7` + `ecaa7c4` + `a1a6f02`; three-round GLM review receipts below | none; unblocks D6 |
+| D6 — reproducibility documentation | W5 | D5 | **incomplete** | specification only; dependency landed | ready for implementation dispatch |
 
 ## W1 evidence
 
@@ -170,6 +170,74 @@ D5 is ready for W4 dispatch; D6 remains dependency-blocked.
   `d4-reference-runner-pps-report.md`, `d4-mistral-review.md`, and
   `d4-corrected-mistral-review.md`.
 
+## W4 evidence
+
+### D5 — complete
+
+- Implementation Task/Dispatch: `task_016c17e311b0` /
+  `ctx_7d9ceef63626`; runtime
+  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Original implementation commits:
+  `1de92defcfb44def69baa095588cf3d01a1f0f26` and
+  `8335240cda736b2d80d629c9a2b6977f420a1eb0`, both with the required trailer.
+  D5 added independent Go derivation, exact live seed/provenance assertions,
+  synthetic reference-PPS normalization acceptance, stable seed-manifest
+  artifacts, strict comparison, and actual-D3 wave-partition acceptance while
+  preserving the fifteen-spec suite.
+- Initial implementation proof used one `26.12.11` digest set for manifest
+  `d5-manifest-261203` and Helm `d5-helm-261203`; both passed 15/15 and the
+  normalized seed manifests matched. The final test-code commit followed image
+  publication, so this evidence was retained but not treated as exact-final-HEAD
+  image provenance by review.
+- First GLM review Task: `task_c56a4fed9fe2`. After local Pi provider routing
+  was corrected to the OpenWebUI transport, its advertised 262K context, and
+  the working upstream model alias while preserving exact runtime attestation,
+  accepted Dispatch `ctx_6c3273c49e1f` returned **REQUEST_CHANGES**. It found a
+  warm-image race where the helper returned after the local port-forward socket
+  opened but before the remote EDS HTTP process listened. Two exact-HEAD
+  manifest attempts reproduced the EOF failure; no probabilistic pass was
+  accepted.
+- Readiness fix Task/Dispatch: `task_ab09e09147a0` /
+  `ctx_c08d28103a14`; commit
+  `196e496fbd7a4de39bd5fb4592d7c6958e2e49e3`. The helper now waits on the
+  read-only EDS state API with bounded probes and detects port-forward exit.
+  Local/race/fast checks passed. Exact-head `26.12.13` proof passed manifest
+  `d5fx-manifest-261203` and Helm `d5fx-helm-261204` at 15/15 with identical
+  manifests and clean teardown; the first Helm attempt was cleaned after an
+  explicitly bounded local-socket infrastructure failure.
+- Second GLM review Task/Dispatch: `task_7b503b5dee96` /
+  `ctx_b5fda5ab153a`; runtime
+  `simaicloud1/zai-org/GLM-5.3-Flash thinking=high`; **REQUEST_CHANGES**. It
+  found that the fail-fast branch consumed a one-shot exit channel and then
+  cleanup attempted a second receive, deadlocking instead of writing the
+  readiness artifact.
+- Process-lifecycle fix Task/Dispatch: `task_4ebd18ae84d3` /
+  `ctx_5a8be2502c2c`; commit
+  `288ad105cd56fce36cc306c3db29da4f89bc3fa5`. A single `cmd.Wait` owner now
+  publishes the result and closes a broadcast completion channel; all observers
+  are non-consuming and cleanup is idempotent. Focused old-pattern reproduction,
+  race tests, harness tests, and `make test-fast` passed. Exact-head `26.12.14`
+  proof passed manifest `d5fx2-manifest-261205` and Helm
+  `d5fx2-helm-261204` at 15/15 with identical manifests and clean teardown. An
+  authorized manifest rerun followed a documented cluster port-forward stream
+  drop; the new fail-fast artifact proved the correction without hanging.
+- Third/final GLM review Task/Dispatch: `task_6d46ef0acc93` /
+  `ctx_cae49feeca3b`; exact runtime
+  `simaicloud1/zai-org/GLM-5.3-Flash thinking=high`; **APPROVE** with no
+  blocking finding. Under gate `msg_290b142d77b2`, one fresh exact-HEAD
+  `26.12.15` image set passed manifest `d5r3-manifest-261205` and Helm
+  `d5r3-helm-261205` at 15/15; manifests were byte-identical, operational
+  identities differed, and teardown left no e2e namespace, lock, or experiment.
+- Registry bot-protection interruptions in implementation/review were handled
+  only by explicit coordinator-approved cooldowns and single filtered retries;
+  no insecure registry, TLS bypass, tag replacement, or retry loop was used.
+- Feature-branch landing: implementation `177205c`, live-gate test fixes
+  `c3f42d7`, remote-readiness fix `ecaa7c4`, and process-exit fix `a1a6f02`;
+  landed-tree `make test-fast` passed.
+- Reports are local ignored evidence under `artifacts/orchestration/`:
+  implementation report, first/second/final GLM review reports, and manifest
+  comparison receipts.
+
 ## Reviewer transition after W3
 
 The user retired `mistral/mistral-large-4 thinking=high` as the default review
@@ -266,14 +334,14 @@ All cluster commands require explicit `KUBECONFIG` and
    pushed; do not dispatch workers against uncommitted specs.
 4. Resume Orca Run `run_d673b64c601e` and confirm no smoke worker currently
    owns the serialized cluster gate.
-5. Dispatch D5 from the landed D1–D4 feature HEAD using explicit model argv
+5. Dispatch D6 from the landed D1–D5 feature HEAD using explicit model argv
    `ai.forge/qwen3.8-27b-nvfp4`.
-6. Require first-checkpoint model attestation, the exact orchestration commit
-   trailer, and coordinator authorization before every smoke mutation.
-7. Independently review D5 on its exact HEAD with
+6. Require first-checkpoint model attestation and the exact orchestration commit
+   trailer. D6 is documentation-only and does not receive a cluster gate.
+7. Independently review D6 on its exact HEAD with
    `simaicloud1/zai-org/GLM-5.3-Flash` at Pi thinking level `high`.
-8. Land approved D5 on the feature branch, rerun `make test-fast`, update this
-   ledger, and only then open D6.
+8. Land approved D6 on the feature branch, run final settlement checks, and
+   update the package status without merging to `main`.
 
 ## Manager-only final settlement
 
