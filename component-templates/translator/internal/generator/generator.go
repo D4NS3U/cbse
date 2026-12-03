@@ -168,8 +168,13 @@ func (g *ExampleGenerator) Generate(ctx context.Context, in GenerationInput) err
 	return nil
 }
 
-// writeScenarioJSON bakes the scenario identity and the looked-up parameters
-// into the runner. These are not credentials.
+// writeScenarioJSON bakes the scenario identity and the looked-up model
+// parameters into the runner. These are not credentials.
+//
+// The generated scenario file carries no seed: the scenario seed is published
+// by the EDS on the scenario-batch wire, persisted by the Scenario Manager,
+// and delivered to the runner by SM; the generated image must not bake a
+// second seed copy (the renamed Detail DB view stays available to the EDS).
 func writeScenarioJSON(runnerDir string, scenarioID, parametersetID int, res detaildb.LookupResult) error {
 	scenario := map[string]int{
 		"scenario_id":     scenarioID,
@@ -177,7 +182,6 @@ func writeScenarioJSON(runnerDir string, scenarioID, parametersetID int, res det
 		"arrival_rate":    res.ArrivalRate,
 		"service_rate":    res.ServiceRate,
 		"run_duration":    res.RunDuration,
-		"seed_policy":     res.SeedPolicy,
 	}
 	data, err := json.MarshalIndent(scenario, "", "  ")
 	if err != nil {

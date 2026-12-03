@@ -206,8 +206,14 @@ func UpdateScenarioComputedRepsForRound(ctx context.Context, db DB, scenarioID, 
 // (container_image), the requested and computed repetition counts, the
 // current runner round and the round's requested count (round_reps is the
 // Job's completion count; round 1 equals number_of_reps), the translation
-// attempt, and the static project identity needed to read the live
-// experiment from Kubernetes.
+// attempt, the static project identity needed to read the live
+// experiment from Kubernetes, and the two replication seed coordinates:
+// RootSeed from project.root_seed and ScenarioSeed from
+// scenario_status.scenario_seed through the existing project join. The
+// seeds are persisted scientific identity, not runtime configuration: they
+// are never stored in the status subresource, labels, annotations, NATS
+// subjects, or Secrets, and D2 consumes this projection to build the runner
+// Job environment.
 type RunnerStartProjection struct {
 	ID                   int
 	TranslationAttempt   int
@@ -218,6 +224,8 @@ type RunnerStartProjection struct {
 	ContainerImage       string
 	ProjectNamespace     string
 	ProjectName          string
+	RootSeed             int64
+	ScenarioSeed         int64
 }
 
 // LoadRunnerStartProjection loads the runner-start projection for one scenario
@@ -231,7 +239,8 @@ func LoadRunnerStartProjection(ctx context.Context, db DB, scenarioID int) (*Run
 	query := fmt.Sprintf(`
 		SELECT s.id, s.translation_attempts, s.number_of_reps, s.number_of_computed_reps,
 			s.runner_round, s.round_reps,
-			COALESCE(s.container_image, ''), p.project_namespace, p.project_name
+			COALESCE(s.container_image, ''), p.project_namespace, p.project_name,
+			p.root_seed, s.scenario_seed
 		FROM %s s
 		JOIN %s p ON p.id = s.project_id
 		WHERE s.id = $1 AND s.state = $2`,
@@ -242,6 +251,7 @@ func LoadRunnerStartProjection(ctx context.Context, db DB, scenarioID int) (*Run
 		&pr.ID, &pr.TranslationAttempt, &pr.NumberOfReps, &pr.NumberOfComputedReps,
 		&pr.Round, &pr.RoundReps,
 		&containerImage, &pr.ProjectNamespace, &pr.ProjectName,
+		&pr.RootSeed, &pr.ScenarioSeed,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

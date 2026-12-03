@@ -28,14 +28,18 @@ import (
 //
 //   - database_endpoint.test_dispatcher: the S05-A3 cross-client endpoint
 //     conformance suite (the generated runner leg).
-//   - test_seed, test_result, test_resultdb: pure-logic runner unit tests
-//     (seed derivation, result-record fields, Result DB SQL/transaction
-//     structure) that run without simpy or psycopg.
+//   - test_main, test_result, test_resultdb: pure-logic runner unit tests
+//     (entrypoint stream consumption and exact provenance, result-record
+//     fields, append-only Result DB SQL/transaction structure and shape
+//     verification) that run without simpy or psycopg.
 //   - test_model: the SimPy queue-horizon, no-completion, and PRNG tests, which
 //     skip when simpy is not installed.
 //
-// The suites run against the shipped modules written from the embed.FS, not the
-// source tree. The whole test is skipped when python3 is unavailable.
+// The suites run against the shipped modules written from the embed.FS, with
+// the D3 runner-base cbse_random source directory on PYTHONPATH so the
+// generated-runner tests import the real base module instead of a duplicate
+// fixture implementation. The whole test is skipped when python3 is
+// unavailable.
 func TestPythonRunnerConformance(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available; skipping Python runner conformance")
@@ -49,11 +53,39 @@ func TestPythonRunnerConformance(t *testing.T) {
 		t.Fatalf("embedded database_endpoint/__init__.py must declare RESOLUTION_DEADLINE_SECONDS = 10.0")
 	}
 
+	// The D3 runner-base source directory (component-templates/translator/
+	// runner-base) as an absolute path relative to this package; the
+	// entrypoint tests import cbse_random from exactly this path through
+	// PYTHONPATH.
+	runnerBaseDir := filepath.Join("..", "..", "runner-base")
+	if info, err := os.Stat(filepath.Join(runnerBaseDir, "cbse_random.py")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("D3 runner-base source cbse_random.py must exist for the generated-runner tests: %v", err)
+	}
+	absRunnerBaseDir, err := filepath.Abs(runnerBaseDir)
+	if err != nil {
+		t.Fatalf("abs runner-base dir: %v", err)
+	}
+	t.Setenv("PYTHONPATH", absRunnerBaseDir)
+
 	dir := t.TempDir()
 	// Write the entire shipped runnermod (modules + test files), excluding
 	// __pycache__, so the suites run against the shipped code.
 	if err := writeRunnermod(t, dir); err != nil {
 		t.Fatal(err)
+	}
+
+	// Guard: the shipped entrypoint consumes the base-image facade and the
+	// shipped context carries no private derivation module.
+	mainSrc, err := runnerFS.ReadFile("runnermod/main.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mainSrc), "cbse_random.derive_stream()") ||
+		!strings.Contains(string(mainSrc), "random.Random(stream.effective_seed)") {
+		t.Fatalf("embedded main.py must consume the base-image cbse_random facade:\n%s", mainSrc)
+	}
+	if _, err := runnerFS.ReadFile("runnermod/seed.py"); err == nil {
+		t.Fatal("the transitional seed.py must not ship in the generated runner")
 	}
 
 	// 1. Dispatcher conformance (relative imports -> run as a module).
@@ -65,7 +97,7 @@ func TestPythonRunnerConformance(t *testing.T) {
 
 	// 2. Pure-logic + SimPy runner unit tests. test_model skips without simpy.
 	if out, err := runPython(t, dir, "python3", "-m", "unittest",
-		"test_seed", "test_result", "test_resultdb", "test_model"); err != nil {
+		"test_main", "test_result", "test_resultdb", "test_model"); err != nil {
 		t.Fatalf("runner unit tests failed: %v\n%s", err, out)
 	} else if !strings.Contains(out, "OK") {
 		t.Fatalf("runner unit tests did not report OK:\n%s", out)

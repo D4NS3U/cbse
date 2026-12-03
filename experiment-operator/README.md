@@ -20,7 +20,7 @@ The operator serves a single API version:
 
 The CRD is checked in under `config/crd/bases/`. `spec` fields are immutable
 after creation where the CRD marks them with CEL validations (the database
-specs, the translator's image/repository/baseimage/builderImage/service
+specs, `spec.randomness`, the translator's image/repository/baseimage/builderImage/service
 settings, and `spec.runner.jobTemplate`); the intended update path is to
 delete and recreate the `SimulationExperiment`. The object name must be a
 lowercase DNS label of at most 63 characters, so it is safe to use as a label
@@ -37,6 +37,38 @@ per-experiment Experimental Design Service and Post Processing Service images
 and their service settings. `spec.runner.jobTemplate`
 optionally overrides the default runner Job template; the operator validates
 it, and the Scenario Manager builds the effective Job from it.
+
+## Randomness (deterministic replication streams)
+
+Every new `SimulationExperiment` object must supply the required immutable
+experiment root seed:
+
+```yaml
+spec:
+  randomness:
+    rootSeed: 123456789
+```
+
+- `spec.randomness` and `spec.randomness.rootSeed` are required; the accepted
+  range is the integer `0..9223372036854775807` (0..MaxInt64), enforced with
+  a CEL range rule.
+- The complete `randomness` object is immutable after creation (enforced by
+  CEL); to change the root seed, delete and recreate the experiment.
+- There is no server-generated root-seed mode and no derivation selector in
+  the CR. The seed-derivation algorithm is part of the digest-pinned runner
+  base image, and the `seed_derivation` value in results is artifact
+  provenance, not a user setting.
+- The root seed is scientific provenance, not a secret. See the
+  [reproducibility guide](../docs/REPRODUCIBILITY.md) for the full contract:
+  the scenario seed, the global replication index, the four runtime
+  coordinates, the `cbse-sha256-u63-v1` derivation, and result provenance.
+
+The runner Job-template policy (`internal/jobtemplate`) additionally reserves
+the four framework runtime variable names — `CBSE_ROOT_SEED`,
+`CBSE_SCENARIO_SEED`, `CBSE_REPLICATION_OFFSET`, and `CBSE_COMPLETION_INDEX`
+— in every regular and init container of a custom `spec.runner.jobTemplate`;
+a template that defines any of them is rejected before the experiment reaches
+`InProgress`.
 
 ## What the reconciler provisions
 

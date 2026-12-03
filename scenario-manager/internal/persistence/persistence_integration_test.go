@@ -108,14 +108,14 @@ func TestEnsureSchemaCreatesValidatesAndPersists(t *testing.T) {
 	}
 
 	// Register a project idempotently.
-	id1, err := RegisterProject(ctx, db, "default", "smoke")
+	id1, err := RegisterProject(ctx, db, "default", "smoke", 123456789)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	if id1 <= 0 {
 		t.Fatalf("id1 = %d", id1)
 	}
-	id2, err := RegisterProject(ctx, db, "default", "smoke")
+	id2, err := RegisterProject(ctx, db, "default", "smoke", 123456789)
 	if err != nil {
 		t.Fatalf("re-register: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestEnsureSchemaCreatesValidatesAndPersists(t *testing.T) {
 		t.Fatalf("idempotent register returned %d then %d", id1, id2)
 	}
 	// Isolation: a same-named project in a different namespace is distinct.
-	id3, err := RegisterProject(ctx, db, "other-ns", "smoke")
+	id3, err := RegisterProject(ctx, db, "other-ns", "smoke", 123456789)
 	if err != nil {
 		t.Fatalf("register other ns: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestEnsureSchemaCreatesValidatesAndPersists(t *testing.T) {
 	}
 
 	// Terminal bulk update for a different project with non-terminal scenarios.
-	projTerm, _ := RegisterProject(ctx, db, "default", "terminal")
+	projTerm, _ := RegisterProject(ctx, db, "default", "terminal", 123456789)
 	sCreated, _ := insertScenario(ctx, db, projTerm, ScenarioStateCreated, `null`)
 	sSched, _ := insertScenario(ctx, db, projTerm, ScenarioStateScheduled, `null`)
 	sFinished, _ := insertScenario(ctx, db, projTerm, ScenarioStateFinished, `null`)
@@ -227,13 +227,78 @@ func TestEnsureSchemaCreatesValidatesAndPersists(t *testing.T) {
 	}
 }
 
+// TestRegisterProjectRootSeedMismatchFailsClosed proves the seed-contract
+// registration semantics against the real database: an equal root seed
+// re-registers idempotently (same id, no error), a differing root seed fails
+// closed with ErrRootSeedMismatch without overwriting the stored root seed,
+// and the original project row/identity is left unchanged.
+func TestRegisterProjectRootSeedMismatchFailsClosed(t *testing.T) {
+	db, _ := openTestDB(t)
+	ctx := context.Background()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	const ns, name = "seedns", "seedproj"
+	const firstSeed, otherSeed = int64(123456789), int64(987654321)
+
+	// Initial registration stores the first root seed.
+	id1, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("initial register: %v", err)
+	}
+
+	// Equal re-registration is idempotent: same id, no error.
+	id2, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("equal re-register: %v", err)
+	}
+	if id2 != id1 {
+		t.Fatalf("equal re-register returned %d; want %d", id2, id1)
+	}
+
+	// A differing root seed fails closed with the sentinel and must not
+	// overwrite the stored seed or change the row identity.
+	_, err = RegisterProject(ctx, db, ns, name, otherSeed)
+	if !errors.Is(err, ErrRootSeedMismatch) {
+		t.Fatalf("mismatch register err = %v; want ErrRootSeedMismatch", err)
+	}
+
+	var stored int64
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT root_seed FROM %s WHERE id = $1`, ProjectTable()), id1).Scan(&stored); err != nil {
+		t.Fatalf("select stored root_seed: %v", err)
+	}
+	if stored != firstSeed {
+		t.Fatalf("stored root_seed = %d after mismatch; want unchanged %d (no overwrite)", stored, firstSeed)
+	}
+
+	// The original row/identity is unchanged: the id still resolves and the
+	// namespace/name are intact.
+	got, err := ProjectIDByNamespaceAndName(ctx, db, ns, name)
+	if err != nil {
+		t.Fatalf("identity lookup after mismatch: %v", err)
+	}
+	if got != id1 {
+		t.Fatalf("identity after mismatch = %d; want unchanged %d", got, id1)
+	}
+
+	// The scientific identity is still re-registrable with its own seed.
+	id3, err := RegisterProject(ctx, db, ns, name, firstSeed)
+	if err != nil {
+		t.Fatalf("re-register after mismatch: %v", err)
+	}
+	if id3 != id1 {
+		t.Fatalf("re-register after mismatch returned %d; want %d", id3, id1)
+	}
+}
+
 func TestCancelAndRecoverUnpublishedClaims(t *testing.T) {
 	db, _ := openTestDB(t)
 	ctx := context.Background()
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
-	pid, _ := RegisterProject(ctx, db, "default", "cancel")
+	pid, _ := RegisterProject(ctx, db, "default", "cancel", 123456789)
 	sCancel, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 	sRecover, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 
@@ -276,6 +341,13 @@ func TestCancelAndRecoverUnpublishedClaims(t *testing.T) {
 	}
 }
 
+// helperScenarioSeed is the deterministic scenario seed the raw test helpers
+// supply. scenario_status.scenario_seed is NOT NULL without a default, so every
+// direct scenario insert must provide a value. The production intake path
+// supplies the EDS-published per-scenario seed; these helpers bypass that path
+// and use a single valid, deterministic value.
+const helperScenarioSeed = int64(1001)
+
 // insertScenario inserts one scenario row in the given state and returns its id.
 // round_reps mirrors number_of_reps (the round-1 value) because the column is
 // NOT NULL without a default.
@@ -286,9 +358,9 @@ func insertScenario(ctx context.Context, db DB, projectID int, state string, rec
 	} else {
 		recipeArg = json.RawMessage(recipe)
 	}
-	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, recipe_info) VALUES ($1, $2, 0, 1, 1, 0, $3) RETURNING id`, ScenarioStatusTable())
+	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, recipe_info, scenario_seed) VALUES ($1, $2, 0, 1, 1, 0, $3, $4) RETURNING id`, ScenarioStatusTable())
 	var id int
-	err := db.QueryRowContext(ctx, query, projectID, state, recipeArg).Scan(&id)
+	err := db.QueryRowContext(ctx, query, projectID, state, recipeArg, helperScenarioSeed).Scan(&id)
 	return id, err
 }
 
@@ -327,10 +399,10 @@ func TestInsertScenarioBatch(t *testing.T) {
 	}
 
 	records := []ScenarioIntakeRecord{
-		{Priority: 5, NumberOfReps: 2, RecipeInfo: json.RawMessage(`{"k":"v"}`)},
-		{Priority: 1, NumberOfReps: 4}, // nil recipe_info and nil confidence_metric
+		{Priority: 5, NumberOfReps: 2, RecipeInfo: json.RawMessage(`{"k":"v"}`), ScenarioSeed: 1001},
+		{Priority: 1, NumberOfReps: 4, ScenarioSeed: 1002}, // nil recipe_info and nil confidence_metric
 	}
-	inserted, err := InsertScenarioBatch(ctx, db, "default", "batch", records)
+	inserted, err := InsertScenarioBatch(ctx, db, "default", "batch", 123456789, records)
 	if err != nil || inserted != 2 {
 		t.Fatalf("InsertScenarioBatch: inserted=%d err=%v", inserted, err)
 	}
@@ -360,7 +432,7 @@ func TestInsertScenarioBatch(t *testing.T) {
 	}
 
 	// Idempotent project registration: a second batch reuses the same project id.
-	inserted2, err := InsertScenarioBatch(ctx, db, "default", "batch", []ScenarioIntakeRecord{{Priority: 0, NumberOfReps: 1}})
+	inserted2, err := InsertScenarioBatch(ctx, db, "default", "batch", 123456789, []ScenarioIntakeRecord{{Priority: 0, NumberOfReps: 1, ScenarioSeed: 1003}})
 	if err != nil || inserted2 != 1 {
 		t.Fatalf("second InsertScenarioBatch: inserted=%d err=%v", inserted2, err)
 	}
@@ -377,7 +449,7 @@ func TestMarkScenarioStartingRunners(t *testing.T) {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 
-	pid, _ := RegisterProject(ctx, db, "default", "ready")
+	pid, _ := RegisterProject(ctx, db, "default", "ready", 123456789)
 	sID, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 
 	// Drive the scenario through Created -> Scheduled -> published, the only
@@ -436,7 +508,7 @@ func TestNextCreatedScenarioForTranslationDiscovery(t *testing.T) {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 
-	pid, _ := RegisterProject(ctx, db, "default", "discovery")
+	pid, _ := RegisterProject(ctx, db, "default", "discovery", 123456789)
 	// Two Created scenarios; discovery returns the lowest id.
 	sLow, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 	sHigh, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
@@ -486,7 +558,7 @@ func TestNextStaleUnpublishedTranslationClaimDiscovery(t *testing.T) {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 
-	pid, _ := RegisterProject(ctx, db, "default", "stale")
+	pid, _ := RegisterProject(ctx, db, "default", "stale", 123456789)
 	sStale, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 	if _, err := ClaimScenarioForTranslation(ctx, NewStore(db), sStale); err != nil {
 		t.Fatalf("claim: %v", err)
@@ -533,7 +605,7 @@ func TestMarkScenarioTranslationAttemptFailedConsumesPublishedAttempt(t *testing
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 
-	pid, _ := RegisterProject(ctx, db, "default", "attemptfail")
+	pid, _ := RegisterProject(ctx, db, "default", "attemptfail", 123456789)
 	sID, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
 	// Drive the scenario through Created -> Scheduled -> published, the normal
 	// state when a Translator ready arrives. Both publication timestamps are
@@ -697,9 +769,9 @@ func scenarioRoundColumns(t *testing.T, ctx context.Context, db DB, id int) (run
 // insertScenarioReps inserts one scenario row with a specific repetition count
 // (number_of_reps and round_reps both set to reps, the round-1 invariant).
 func insertScenarioReps(ctx context.Context, db DB, projectID int, state string, reps int) (int, error) {
-	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps) VALUES ($1, $2, 0, $3, $3, 0) RETURNING id`, ScenarioStatusTable())
+	query := fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, number_of_computed_reps, scenario_seed) VALUES ($1, $2, 0, $3, $3, 0, $4) RETURNING id`, ScenarioStatusTable())
 	var id int
-	err := db.QueryRowContext(ctx, query, projectID, state, reps).Scan(&id)
+	err := db.QueryRowContext(ctx, query, projectID, state, reps, helperScenarioSeed).Scan(&id)
 	return id, err
 }
 
@@ -713,10 +785,10 @@ func TestIntakeSuppliesRoundOneValues(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
-	pid, _ := RegisterProject(ctx, db, "default", "rounds")
-	inserted, err := InsertScenarioBatch(ctx, db, "default", "rounds", []ScenarioIntakeRecord{
-		{Priority: 0, NumberOfReps: 2},
-		{Priority: 1, NumberOfReps: 4},
+	pid, _ := RegisterProject(ctx, db, "default", "rounds", 123456789)
+	inserted, err := InsertScenarioBatch(ctx, db, "default", "rounds", 123456789, []ScenarioIntakeRecord{
+		{Priority: 0, NumberOfReps: 2, ScenarioSeed: 1004},
+		{Priority: 1, NumberOfReps: 4, ScenarioSeed: 1005},
 	})
 	if err != nil || inserted != 2 {
 		t.Fatalf("InsertScenarioBatch: inserted=%d err=%v", inserted, err)
@@ -757,7 +829,7 @@ func TestComputedRepsSingleRoundEqualityPin(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
-	pid, _ := RegisterProject(ctx, db, "default", "pin")
+	pid, _ := RegisterProject(ctx, db, "default", "pin", 123456789)
 	sID, _ := insertScenarioReps(ctx, db, pid, ScenarioStateInProcessing, 3)
 
 	// Partial updates accumulate monotonically within round 1.
@@ -828,7 +900,7 @@ func TestRoundClaimAndEvaluationGuards(t *testing.T) {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
 	store := NewStore(db)
-	pid, _ := RegisterProject(ctx, db, "default", "loop")
+	pid, _ := RegisterProject(ctx, db, "default", "loop", 123456789)
 
 	// Round 1: 2 reps.
 	sID, _ := insertScenarioReps(ctx, db, pid, ScenarioStateInProcessing, 2)
@@ -970,7 +1042,7 @@ func TestScenarioStateCountsByProject(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
-	if _, err := RegisterProject(ctx, db, "aggns", "aggproj"); err != nil {
+	if _, err := RegisterProject(ctx, db, "aggns", "aggproj", 123456789); err != nil {
 		t.Fatalf("register project: %v", err)
 	}
 	pid, err := ProjectIDByNamespaceAndName(ctx, db, "aggns", "aggproj")
@@ -1048,7 +1120,7 @@ func TestFinalizationMarkerLifecycle(t *testing.T) {
 
 	// The finalization-only case: MarkFinalized registers a not-yet-registered
 	// project and sets the marker.
-	if err := MarkFinalized(ctx, db, "default", "fin-proj"); err != nil {
+	if err := MarkFinalized(ctx, db, "default", "fin-proj", 123456789); err != nil {
 		t.Fatalf("MarkFinalized: %v", err)
 	}
 	pid, err := ProjectIDByNamespaceAndName(ctx, db, "default", "fin-proj")
@@ -1075,7 +1147,7 @@ func TestFinalizationMarkerLifecycle(t *testing.T) {
 	}
 
 	// Idempotent: a redelivered final batch re-marks without duplicating.
-	if err := MarkFinalized(ctx, db, "default", "fin-proj"); err != nil {
+	if err := MarkFinalized(ctx, db, "default", "fin-proj", 123456789); err != nil {
 		t.Fatalf("repeated MarkFinalized: %v", err)
 	}
 	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE project_id = $1`, table), pid).Scan(&rows); err != nil {
@@ -1086,7 +1158,7 @@ func TestFinalizationMarkerLifecycle(t *testing.T) {
 	}
 
 	// Distinct projects hold distinct markers.
-	if err := MarkFinalized(ctx, db, "default", "fin-other"); err != nil {
+	if err := MarkFinalized(ctx, db, "default", "fin-other", 123456789); err != nil {
 		t.Fatalf("MarkFinalized second project: %v", err)
 	}
 	var total int
