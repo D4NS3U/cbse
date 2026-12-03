@@ -2,7 +2,7 @@
 
 This is the starting point for developers who want to provide their own Experimental Design Service (EDS), Translator, or PostProcessingService image for CBSE. It explains what CBSE owns, what a component must own, and which integration contracts exist in the current `alpha4` API.
 
-CBSE is still evolving. Treat the subjects and payloads below as the current `alpha4` contract, not as a promise of long-term API stability. The only served and stored API version is `alpha4`; the `alpha2` and `alpha3` versions are retired — they are not served or stored, and no conversion webhook exists for them. In `alpha4`, EDS intake, the Translator handoff, runner-Job orchestration, and observation are implemented, while the PostProcessingService communication contract is not.
+CBSE is still evolving. Treat the subjects and payloads below as the current `alpha4` contract, not as a promise of long-term API stability. The only served and stored API version is `alpha4`; the `alpha2` and `alpha3` versions are retired — they are not served or stored, and no conversion webhook exists for them. In `alpha4`, EDS intake, the Translator handoff, runner-Job orchestration, observation, and the PostProcessingService evaluation request/verdict contract are implemented.
 
 The alpha4 reference component images are built from the repository: the reference Translator (`component-templates/translator/`), its runner base (`component-templates/translator/runner-base/`), the reference Experimental Design Service (`component-templates/experimental-design-service/`), and the Scenario Detail Database (`component-templates/scenario-detail-database/`). They share a common set of component design goals: each is built from a locked, digest-pinned source image recorded in `test/e2e/images.lock.env` with no environment override; each runs as a numeric non-root user (`1000:1000`); each is published in the nested repository layout (`${CBSE_REGISTRY}/<component>:<version>`) with a canonical tag plus an immutable provenance tag and referenced in production by its pushed digest; and none bakes credentials into the image. See the per-component README files for the exact build, communication, and cleanup contracts.
 
@@ -379,23 +379,15 @@ For malformed requests that cannot become valid through redelivery, log a creden
 
 ## Designing a PostProcessingService
 
-You can provide a `postProcessingService` image in the `alpha4` spec, but the Operator does not provision a PostProcessingService workload and Scenario Manager does not call one. `PostProcessing` is a scenario state entered after the runner Job completes successfully; it is a boundary, not a service integration.
+The Operator provisions the per-experiment PPS from `spec.postProcessingService`: a single-container Deployment (`<exp>-pps`) and a Service (`<exp>-pps-svc`), the image, port, command, and args passed through verbatim under the restricted profile, and the experiment-scoped Result DB connection Secret `<experiment-name>-resultdb-sct` mounted read-only at `/resultdb-connection` (the same Secret the Translator mounts). `PostProcessing` is the scenario state entered after the runner Job completes successfully; it is the entry point of the PPS evaluation integration, not an unhandled boundary.
 
-There is no interoperable PostProcessingService API yet. Scenario Manager does not call a PostProcessingService, does not send it a NATS message, and does not supply result-database connection details for it.
+The communication contract is durable JetStream on stream `cbse_pps`:
 
-Consequently, a custom PostProcessingService can be made deployment-compatible now (by the installation), but not CBSE-workflow-compatible. Do not invent an HTTP route or NATS subject and describe it as a CBSE contract. Until an explicit contract is added, design the domain calculation behind a narrow internal function so that its future transport adapter can be replaced without rewriting the calculation.
+- **Evaluation request.** The Scenario Manager discovers `PostProcessing` scenarios, claims one for an exact evaluation attempt, ensures the per-experiment durable consumer `pps-<12-char UID prefix>` (filter `cbse.<namespace>.<project>.pps.request`, explicit ACK, one in-flight delivery), and publishes the request on `cbse.<namespace>.<project>.pps.request`: `experiment_uid`, `namespace`, `project`, `scenario_id`, `runner_round`, `number_of_reps` (the replications computed so far), and `confidence_metric` — every field required, unknown fields poison.
+- **Verdict.** The PPS evaluates the scenario and publishes the verdict on `cbse.<namespace>.<project>.pps.<scenario_id>.evaluation`. `verdict` is one of `met` (precision reached), `additional_runners` (precision not reached, a new runner round is required), or `stop_unmet` (the maximum-replications stop criterion); the payload carries the identifying fields, `metric`, `sample_mean`, `half_width`, `replications`, `confidence_metric`, `additional_runners`, and `max_replications` (all required).
+- **Guarded transitions.** The Scenario Manager consumes the verdict through its own `scenario-manager-pps-evaluation` durable consumer and, only when the row is still in `PostProcessing` at the verdict's `runner_round`, applies: `PostProcessing -> Finished` for `met`; `PostProcessing -> StartingRunners` for `additional_runners` (increments `runner_round`, sets the next round's requested repetitions to `additional_runners`, and resets the round's computed counter); `PostProcessing -> Failed` for `stop_unmet`. A stale verdict — the row left `PostProcessing`, the scenario is gone, the round no longer matches, or the payload's experiment UID differs from the live experiment — is ACKed as a no-op or poison without state mutation.
 
-A future contract needs to define at least:
-
-- how a scenario and execution attempt are identified;
-- how result data is located without exposing database credentials broadly;
-- whether the operation is request/reply, asynchronous messaging, or another durable workflow;
-- how the service reports confidence reached versus more repetitions required;
-- ownership of repetition-count changes and guarded state transitions;
-- idempotency, timeout, retry, stale-result, and cancellation behavior; and
-- which failures are domain failures and which are retryable infrastructure failures.
-
-Until those decisions are implemented, make the container self-contained, able to start and remain healthy on the configured port, non-root compatible, and explicit about any configuration it still requires.
+A custom PostProcessingService image must implement this contract end to end: validate the environment and the mounted Secret at startup, bind the `pps-<12-char UID prefix>` durable consumer (never create, update, delete, or adopt it — a missing consumer is retried at the 10-second cadence until the Scenario Manager ensures it, and a mismatched consumer is an ownership collision that fails startup), process the request payloads, read the Result DB through the mounted Secret, evaluate the cumulative attempt rows, and publish the verdict contract. The reference module in `component-templates/post-processing-service/` implements it, including the attempt-normalization contract (lowest-`id` row canonical per replication index, equal later payloads excluded, differing later payloads rejected with a credential-free diagnostic, one ordered logical observation per index) and why first-row-only, latest-row-only, and blind-`DISTINCT` selection are invalid; the full requirements are in the [PPS README](../component-templates/post-processing-service/README.md#attempt-normalization-and-custom-pps-conformance) and the [reproducibility guide](REPRODUCIBILITY.md#custom-postprocessingservices).
 
 ## Understanding the current scenario lifecycle
 
@@ -412,6 +404,9 @@ Created --claim and publish--> Scheduled --matching Translator ready--> Starting
                                                                            v
                                                                   InProcessing --Job Complete--> PostProcessing
                                                                   InProcessing --Job Failed/Collision/Forbidden--> Failed
+                                                                  PostProcessing --met verdict--> Finished
+                                                                  PostProcessing --additional_runners verdict--> StartingRunners (new round)
+                                                                  PostProcessing --stop_unmet verdict--> Failed
 ```
 
 The Basic Scenario Selection Logic (BSSL) is one serial worker per Scenario Manager process. It checks immediately and then waits five seconds between iterations. It selects the globally lowest positive scenario ID in `Created`; the stored `priority` does not currently affect selection. Each iteration is recovery-first: it reclaims stale unpublished translation claims before discovering the next `Created` scenario.
@@ -420,11 +415,11 @@ The runner-start scheduler discovers `StartingRunners` scenarios in ascending ID
 
 The observation scheduler discovers `InProcessing` scenarios on a fixed five-second interval and observes the deterministic runner Job. On completion it records the computed repetition count in the scenario row and applies the guarded `InProcessing -> PostProcessing` transition; on Job failure, collision, or forbidden access it applies `InProcessing -> Failed`.
 
-The full state vocabulary also contains `Finished`, but the current product has no implemented transition into it. `PostProcessing` is a boundary: no component consumes it yet, and the selection loop treats it as a no-op.
+The `PostProcessing` state is consumed by the Scenario Manager's evaluation-publication loop: it claims the scenario for an exact evaluation attempt, re-applies the lifecycle gate, ensures the per-experiment `pps-<12-char UID prefix>` durable consumer on stream `cbse_pps`, and publishes the evaluation request on `cbse.<namespace>.<project>.pps.request`. The PPS verdict returns on `cbse.<namespace>.<project>.pps.<scenario_id>.evaluation` and is consumed by the Scenario Manager's `scenario-manager-pps-evaluation` durable consumer, which applies the guarded verdict transition — `PostProcessing -> Finished` for `met`, `PostProcessing -> StartingRunners` for `additional_runners`, and `PostProcessing -> Failed` for `stop_unmet` — so `Finished` is reached through the same guarded-transition model as every other state. The full request/verdict contract is described in [Designing a PostProcessingService](#designing-a-postprocessingservice).
 
 The durable state transitions are guarded so repeated workers, stale messages, and restarts do not blindly overwrite newer work. Component implementations should preserve that model: claim state before an external effect, use deterministic external identity, and verify ownership before adopting an existing object.
 
-When the experiment is deleted, the Scenario Manager's deletion cleanup deletes ownership-verified runner Jobs, deletes the per-experiment Translator consumer after ownership verification, and purges the experiment's Translator ready subjects; when an experiment enters a terminal failure, the terminal action moves its unfinished scenarios to `Failed`.
+When the experiment is deleted, the Scenario Manager's deletion cleanup deletes ownership-verified runner Jobs, deletes the per-experiment Translator consumer after ownership verification, purges the experiment's Translator ready subjects, purges the experiment's `cbse.<namespace>.<project>.pps.request` and `cbse.<namespace>.<project>.pps.*.evaluation` subjects from stream `cbse_pps`, and deletes the per-experiment PPS consumer after ownership verification; when an experiment enters a terminal failure, the terminal action moves its unfinished scenarios to `Failed`.
 
 ## Deterministic replication streams (component ownership)
 
