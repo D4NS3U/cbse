@@ -1,6 +1,6 @@
 # Deterministic replication streams
 
-**Status: APPROVED FOR IMPLEMENTATION — contracts are pinned; W1 dispatches D1 and D3 in parallel.**
+**Status: COMPLETE ON FEATURE BRANCH — D1–D6 are independently approved, landed, and verified; merge to `main` remains separately gated.**
 
 Companion thesis explanation:
 [`THESIS_EXPLANATION.md`](THESIS_EXPLANATION.md). Any accepted change to the
@@ -84,29 +84,31 @@ general replay API remain future work.
 - The manifest and Helm installation modes run one unchanged smoke suite.
 - Images remain digest-pinned; no insecure registry or TLS bypass is introduced.
 
-## 3. Current behavior and defect
+## 3. Pre-feature behavior and defect
 
-The reference generated runner currently calculates:
+Before this feature, the reference generated runner calculated:
 
 ```text
 effective_seed = first 63 bits of SHA-256(seed_policy + ":" + hostname)
 ```
 
-and constructs `random.Random(effective_seed)`. The result persists
+and constructed `random.Random(effective_seed)`. The result persisted
 `seed_policy` and `effective_seed`.
 
 For an Indexed Job the full Pod name has a random suffix, while the documented
 Pod hostname is `$(job-name)-$(index)`. A replacement Pod for the same index in
-the same Job therefore normally keeps the same current reference seed. The
-principal defect is not same-Job retry instability. It is that statistical
-identity remains coupled to Kubernetes Job identity, changes when an experiment
-is recreated, and cannot be reconstructed from explicit scientific
-coordinates.
+the same Job therefore normally kept the same pre-feature reference seed. The
+principal defect was not same-Job retry instability. Statistical identity was
+coupled to Kubernetes Job identity, changed when an experiment was recreated,
+and could not be reconstructed from explicit scientific coordinates. The
+landed D4 runner replaced this behavior with the explicit coordinate hierarchy
+specified below; old and new effective seeds are intentionally not compatible.
 
 Additional PPS waves create new Jobs whose local completion indices restart at
-zero. Scenario Manager already persists `number_of_computed_reps`, the
-cross-round successful total, and the runner-start projection already loads it,
-but the current request drops it before effective-Job construction.
+zero. Before D2, Scenario Manager already persisted `number_of_computed_reps`,
+the cross-round successful total, and the runner-start projection loaded it,
+but the request dropped it before effective-Job construction. D2 now carries
+that value into the effective Job as the cumulative replication offset.
 
 ## 4. Workflow decisions
 
@@ -418,8 +420,12 @@ of Pod completion/insertion order.
 | [D5](slices/D5-dual-installer-reproducibility-acceptance.md) | W4 | D4 | Full manifest/Helm deterministic-stream and recreation evidence |
 | [D6](slices/D6-documentation-and-thesis-settlement.md) | W5 | D5 | User/operator documentation and final thesis synchronization |
 
-D1 and D3 may run in parallel because their target paths do not overlap. All
-later dependencies are real integration dependencies; do not bypass them.
+All six slices are complete. D6 landed as `1a01667` with its approved lifecycle
+documentation correction `6858947`; the complete per-slice receipts are in
+[`IMPLEMENTATION_HANDOFF.md`](IMPLEMENTATION_HANDOFF.md).
+
+D1 and D3 were eligible to run in parallel because their target paths did not
+overlap. All later dependencies were enforced as real integration dependencies.
 
 ## 9. Verification gates
 
