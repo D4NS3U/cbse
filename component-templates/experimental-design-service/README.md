@@ -189,6 +189,31 @@ The in-memory design state is the process's design: a restart starts with
 an empty design (the ruled in-memory state); the saved rows remain in the
 DB, and a fresh design gets fresh ids from 5 upward.
 
+## Scenario seed semantics
+
+The `scenario_seed` replaces the retired `seed_policy` name end to end (entry
+table, recipe foreign key, view projection, and scenario-batch wire field),
+with the same entry/recipe workflow and no compatibility alias. It is a
+required design value: the accepted range is `0..9223372036854775807` (stored
+as PostgreSQL `BIGINT`), neither the EDS nor the Scenario Manager invents a
+missing value, and the EDS publishes the value resolved from the saved
+`simulation_parameters` view in every scenario record.
+
+The scenario seed is the platform's explicit common-random-number mechanism:
+
+- Scenarios that reuse the same scenario seed receive equal effective seeds
+  at equal global replication indices, so their indexed streams are aligned.
+- A shared scenario seed does not by itself give each runner a different
+  stream, and it does not imply that any particular pair of RNG
+  implementations has independent or non-overlapping subsequences.
+- Scenarios that require independent streams must use different scenario
+  seeds.
+
+The seed the EDS designs is one half of the experiment's stream identity; the
+other half — the experiment root seed in the CR, the cumulative global
+replication index, and the runtime derivation — is documented in the
+[reproducibility guide](../../docs/REPRODUCIBILITY.md).
+
 ## Building
 
 ```

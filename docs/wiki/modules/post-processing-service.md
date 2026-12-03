@@ -1,5 +1,10 @@
 # Reference Post Processing Service (PPS)
 
+> Attempt-normalization claims on this page were manually updated for the
+> deterministic replication-streams feature; updated source links reference
+> feature-branch HEAD `0a9e9c5` instead of the original generation pin
+> `c993397`.
+
 The per-experiment component that completes the scenario end-state of the
 CBSE alpha4 flow. When the Scenario Manager (SM) has moved a scenario to
 `PostProcessing`, it publishes one **evaluation request** per scenario to the
@@ -260,19 +265,29 @@ per evaluation request:
    (`sslmode=disable`);
 2. sets `SET statement_timeout = '30000'` (30 seconds, mirroring the
    runner's statement-timeout discipline);
-3. runs `SELECT result FROM public.scenario_<scenario-id>_results` — one
-   result table per scenario (`ResultTableName`);
-4. extracts the finite-float `mean_wait_time` from each JSONB result record.
+3. runs `SELECT id, replication_index, result FROM public.scenario_<scenario-id>_results ORDER BY replication_index ASC, id ASC` — one
+   result table per scenario (`ResultTableName`), reading every attempt row
+   across all completed Jobs/waves (never only the latest Job);
+4. normalizes the cumulative attempt rows to exactly one canonical logical
+   observation per replication index (lowest `id` canonical, later equal
+   complete payloads excluded as harmless duplicates, later differing
+   scientific/provenance payloads rejected from the sample with a
+   credential-free structured diagnostic, no stored row mutated — see
+   [normalization](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/post-processing-service/internal/evaluation/normalization.go));
+5. extracts the finite-float `mean_wait_time` from each canonical observation.
 
-A row whose `mean_wait_time` is missing, JSON null, non-numeric, or non-finite
-is skipped and counted as malformed (`FetchResult.Malformed`, logged); it
-enters no computation. An empty table returns a zero-row result without
-error. The result row shape is built by the runner's
-`build_result` in
-[`component-templates/translator/internal/generator/runnermod/result.py`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/internal/generator/runnermod/result.py)
+A canonical observation whose `mean_wait_time` is missing, JSON null,
+non-numeric, or non-finite is skipped and counted as malformed (`FetchResult.Malformed`, logged); it
+enters no computation, and PPS does not fall through to a later attempt row.
+An empty table returns a zero-row result without error. The attempt row shape
+is built by the runner's `build_result` in
+[`component-templates/translator/internal/generator/runnermod/result.py`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/translator/internal/generator/runnermod/result.py)
 and carries exactly: `parameterset_id`, `arrival_rate`, `service_rate`,
-`run_duration`, `seed_policy` (the baked scenario parameters),
-`effective_seed`, `completed_customers`, `mean_wait_time` (the reference KPI
+`run_duration`, `root_seed`, `scenario_seed`, `replication_index`,
+`effective_seed`, `seed_derivation`, `rng_algorithm` (the baked scenario
+parameters plus the runtime seed provenance — documented in the
+[reproducibility guide](../../REPRODUCIBILITY.md#result-provenance)),
+`completed_customers`, `mean_wait_time` (the reference KPI
 the PPS reads; `scenario_id` is excluded — it is the table/partition key).
 
 Fetch failures are returned to the caller, which leaves the request
