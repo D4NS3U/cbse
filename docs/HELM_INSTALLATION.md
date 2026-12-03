@@ -291,6 +291,12 @@ metadata:
   namespace: <release-namespace>
 spec:
   defaultServiceType: ClusterIP
+  # The required immutable experiment root seed: an integer in
+  # 0..9223372036854775807. Choose it deliberately and record it with the
+  # study — it is public provenance, not a secret, and there is no
+  # server-generated mode.
+  randomness:
+    rootSeed: 123456789
   detailDatabase:
     image: <your-registry>/scenario-detail-database@sha256:<64-hex-digest>
     dbname: <database-name>
@@ -327,12 +333,37 @@ spec:
 
 Rules this example encodes:
 
+- `spec.randomness.rootSeed` is required for newly admitted experiments, is
+  immutable after creation (delete and recreate the `SimulationExperiment` to
+  change it), and carries no derivation selector — the derivation algorithm
+  is part of the digest-pinned runner base image; see the
+  [reproducibility guide](REPRODUCIBILITY.md) for the full deterministic
+  replication-stream contract;
 - every image field is a digest-pinned reference (the operator rejects
   floating tags);
 - `translator.registryAuthSecretRef.name` must equal `cbse-registry-auth`
   (the fixed name validated during provisioning);
 - `translator.repository` is the repository the generated runner images are
   pushed to and must match what the Scenario Manager accepts.
+
+Root-seed guidance for first experiments and recreation:
+
+- **First experiment.** Pick the root seed before creating the CR (any
+  integer in `0..9223372036854775807`; zero and MaxInt64 are valid). The EDS
+  scenario seeds complete the stream hierarchy: reuse a scenario seed across
+  scenarios for aligned common-random-number streams, or use different
+  scenario seeds for independent streams.
+- **Recreation.** To recreate the same stream assignments (for example on
+  another cluster), recreate the CR with the same `rootSeed`, the same EDS
+  design (entries and recipes), and the same image digests. The CR UID, Job
+  names, and Pod names will differ; the per-replication effective seeds will
+  not.
+- **Independent replication.** For an independent statistical replication of
+  a study, use a new `rootSeed` with the study's design as intended.
+- **Helm itself never chooses seeds.** No chart value, hook, or default
+  supplies or rotates a root seed; upgrades do not touch existing CRs' seed
+  values, and the `randomness` object's CEL immutability rejects any attempt
+  to change it in place.
 
 Once the experiment reaches `InProgress`, drive the Experimental Design
 Service through a local port-forward of the per-experiment EDS Service (the
@@ -401,6 +432,10 @@ Upgrades preserve the invariants that make them safe in v0.1:
   workload identity churn occurs.
 - The pre-install/pre-upgrade registry validation runs again and fails fast
   if `cbse-registry-auth` has gone missing or changed type.
+- Experiments are not release objects: an upgrade never renders, mutates, or
+  migrates `SimulationExperiment` resources, so a CR's immutable
+  `spec.randomness.rootSeed` (and the rest of its spec) is untouched by the
+  upgrade.
 
 Limitation: every chart-owned workload is **single replica**. An upgrade
 rollout briefly restarts each workload; there is no zero-downtime guarantee

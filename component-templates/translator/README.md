@@ -270,6 +270,83 @@ be exactly one JSON object containing one positive integer `parameterset_id` and
 no other fields; any deviation is a permanent `RecipeError` that the framework
 treats as a confirmed empty-image outcome.
 
+## Reproducible replication streams (runner-base contract)
+
+Every generated runner consumes the deterministic replication-stream contract
+implemented once in the digest-pinned runner base image, not in the Translator
+or the generated source. A replacement generator and its generated runners must
+preserve this contract; the full user-facing reference is the
+[reproducibility guide](../../docs/REPRODUCIBILITY.md).
+
+### The `cbse_random` base module
+
+The runner base image installs the importable module `cbse_random` at a fixed,
+root-owned, world-readable location with a fixed `PYTHONPATH`, so a generated
+non-root runner imports it directly:
+
+```python
+import cbse_random
+
+stream = cbse_random.derive_stream()
+```
+
+The public API is exactly:
+
+```python
+DERIVATION_ID = "cbse-sha256-u63-v1"
+
+@dataclass(frozen=True)
+class StreamDescriptor:
+    root_seed: int
+    scenario_seed: int
+    replication_index: int
+    effective_seed: int
+    seed_derivation: str
+
+def derive_stream(environ=None) -> StreamDescriptor:
+    ...
+```
+
+`derive_stream` reads and strictly parses the four framework runtime variables
+the Scenario Manager injects into the `runner` container — `CBSE_ROOT_SEED`,
+`CBSE_SCENARIO_SEED`, `CBSE_REPLICATION_OFFSET`, and `CBSE_COMPLETION_INDEX` —
+validates each in `0..9223372036854775807`, calculates
+`replication_index = offset + completion_index` with overflow rejection, and
+derives the effective seed with the fixed `cbse-sha256-u63-v1` algorithm
+(SHA-256 over the exact 24-byte unsigned-64-bit-big-endian coordinate payload,
+first eight digest bytes masked to 63 bits). Any missing, malformed,
+out-of-range, or overflowing input raises `StreamContractError`; there is no
+hostname, time, or environment fallback, and `DERIVATION_ID` is provenance
+emitted by the artifact, not a selection argument.
+
+### Responsibilities of the generated runner
+
+- **Local RNG adaptation.** The base module stops at the effective seed and
+  constructs no model RNG. The generated runner chooses and initializes its
+  own RNG from `stream.effective_seed` — the reference runner uses
+  `random.Random(stream.effective_seed)`; another generator may adapt the same
+  integer to a different library or counter-based generator.
+- **Required result provenance.** The result record must carry the six
+  provenance fields — `root_seed`, `scenario_seed`, `replication_index`,
+  `effective_seed`, `seed_derivation`, `rng_algorithm` — as JSON integers
+  (plus the string identifiers), sourced from the runtime `StreamDescriptor`
+  rather than any baked scenario data. The generated `scenario.json` carries
+  no seed field; the generated image must not bake a second seed copy.
+- **Append-only attempt writes.** Every execution attempt performs one
+  append-only insert of `(replication_index, result)` into
+  `scenario_<id>_results`; the runner never updates or deletes a prior row and
+  requires no uniqueness constraint, trigger, or stored procedure in the
+  Result DB.
+- **No local reimplementation.** Do not copy `cbse_random` into the generated
+  build context, do not reimplement the parsing or the SHA-256 encoding
+  locally, and do not add a second derivation algorithm or a compatibility
+  hostname branch. The import must come from the immutable base layer; one
+  algorithm per base-image digest is the byte-level portability guarantee.
+
+The four `CBSE_*` variable names are framework-owned: a custom runner template
+must not define them in any regular or init container, and the Operator
+rejects such templates before `InProgress`.
+
 ## Deterministic tag and OCI identity annotations
 
 The generated runner image is pushed to a deterministic tag

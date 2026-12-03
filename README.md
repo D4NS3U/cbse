@@ -34,7 +34,7 @@ CBSE runs a full simulation experiment on Kubernetes. The implemented and smoke-
 - **Reference Scenario Detail Database** (`component-templates/scenario-detail-database/`)
   - A container image providing the `public.simulation_parameters` schema and its fixed parameter rows, which the Translator queries
 - **Simulation runners**
-  - `simrun-*` Jobs run the digest-pinned runner image non-root, one indexed repetition per requested repetition, each with a distinct seed
+  - `simrun-*` Jobs run the digest-pinned runner image non-root, one indexed repetition per requested repetition, each with a distinct deterministic stream assigned by the required experiment root seed, the scenario seed, and the global replication index (see the [reproducibility guide](docs/REPRODUCIBILITY.md))
   - Result rows persist in the experiment's per-scenario PostgreSQL Result DB tables
 - **PostProcessing**
   - A scenario reaches the `PostProcessing` state once all of its requested repetitions are computed
@@ -55,6 +55,7 @@ Want to supply your own Experimental Design Service, Translator, or PostProcessi
 The most useful follow-up references are:
 
 - [Helm installation guide](docs/HELM_INSTALLATION.md) for installing the shared control plane with the `cbse` chart.
+- [Reproducibility guide](docs/REPRODUCIBILITY.md) — the canonical guide to deterministic replication streams: the root seed API, scenario seeds, the global replication index, effective-seed derivation, result provenance, and recreation.
 - [Testing guide](docs/CBSE_TESTING_GUIDE.md) for repository tests, smoke architecture, and diagnostics.
 - [Cluster requirements](docs/CLUSTER_REQUIREMENTS.md) for the runtime cluster requirements, including the `UserNamespacesSupport` feature gate.
 - [Experiment Operator README](experiment-operator/README.md) for operator development and generated API assets.

@@ -1,5 +1,8 @@
 # End-to-End Sequence Diagrams
 
+> Seed- and attempt-related steps were manually updated for the deterministic
+> replication-streams feature (see [REPRODUCIBILITY.md](../../REPRODUCIBILITY.md)).
+
 Sequence diagrams of the four end-to-end flows at `alpha4` — provisioning, design, execution rounds, and finalization — composing one experiment lifecycle. Participants are the real components from [architecture.md](../architecture.md); every subject and payload matches [modules/communication-interfaces.md](../modules/communication-interfaces.md). JetStream messages are durable (WorkQueue streams); Core NATS availability is plain request/reply.
 
 ## 1. Provisioning — the Experiment Operator builds the component set
@@ -94,7 +97,7 @@ sequenceDiagram
     SM->>NATS: publish id, translation_attempt, recipe_info, confidence_metric on cbse.ns.proj.trans.request
     SM->>CoreDB: MarkScenarioTranslationRequestPublished (on PubAck)
     NATS->>TR: deliver to durable translator-uid12 (MaxAckPending 1)
-    TR->>DDB: SELECT arrival_rate, service_rate, run_duration, seed_policy FROM public.simulation_parameters WHERE parameterset_id = $1
+    TR->>DDB: SELECT arrival_rate, service_rate, run_duration FROM public.simulation_parameters WHERE parameterset_id = $1
     TR->>TR: generate build context (baked scenario.json, resultdb.json, embedded runnermod)
     TR->>REG: BuildKit build + push, verify digest and identity annotations
     TR->>NATS: publish translation_attempt, container_image on cbse.ns.proj.trans.id.ready (PubAck)
@@ -103,15 +106,17 @@ sequenceDiagram
     SM->>SM: validate digest + repository equals spec.translator.repository
     SM->>CoreDB: MarkScenarioStartingRunners (Scheduled to StartingRunners, store container_image)
     Note over SM: runnerstart scheduler
-    SM->>RUN: create Job simrun-uid12-s-id-a-attempt (image = container_image, SA simrunner-uid12)
+    SM->>RUN: create Job simrun-uid12-s-id-a-attempt (image = container_image, SA simrunner-uid12, + CBSE_ROOT_SEED/CBSE_SCENARIO_SEED/CBSE_REPLICATION_OFFSET/CBSE_COMPLETION_INDEX envs)
     SM->>CoreDB: StartingRunners to InProcessing
-    RUN->>RDB: one transaction: pg_advisory_xact_lock(0, id), CREATE TABLE IF NOT EXISTS scenario_id_results, INSERT JSONB result
+    RUN->>RUN: cbse_random.derive_stream() from the four injected coordinates (cbse-sha256-u63-v1), rng = random.Random(effective_seed)
+    RUN->>RDB: one transaction: pg_advisory_xact_lock(0, id), CREATE TABLE IF NOT EXISTS scenario_id_results (id, replication_index, result), shape check, append-only INSERT (replication_index, JSONB result)
     Note over SM: observation scheduler (5 s): Job Complete records number_of_computed_reps
     SM->>CoreDB: InProcessing to PostProcessing
     Note over SM: evaluationpub loop
     SM->>NATS: publish experiment_uid, namespace, project, scenario_id, runner_round, number_of_reps, confidence_metric on cbse.ns.proj.pps.request (after ensuring pps-uid12)
     NATS->>PPS: deliver to durable pps-uid12 (MaxAckPending 1)
-    PPS->>RDB: SELECT result FROM scenario_id_results (extract finite mean_wait_time)
+    PPS->>RDB: SELECT id, replication_index, result FROM scenario_id_results ORDER BY replication_index ASC, id ASC (all waves)
+    PPS->>PPS: normalize to one canonical observation per index (lowest id), reject differing later payloads with a diagnostic; extract finite mean_wait_time
     PPS->>PPS: 95% CI half-width h = t(0.975, n-1) * s / sqrt(n) vs confidence_metric epsilon
     PPS->>NATS: publish verdict on cbse.ns.proj.pps.id.evaluation (PubAck)
     PPS->>NATS: ACK request

@@ -40,10 +40,11 @@ internal/subject/              the two subject templates + validation
 internal/wire/                 request/verdict payloads, strict unmarshal + domain validation
 internal/messaging/            NATS connect, durable consumer bind, AckExplicit processing loop,
                                PubAck-gated verdict publisher
-internal/resultdb/             mounted-Secret parsing, read-only pgx result-row fetch,
-                               mean_wait_time extraction
+internal/resultdb/             mounted-Secret parsing, read-only pgx attempt-row fetch
+                               (id, replication_index, result)
 internal/evaluation/           the paper-exact statistical strategy, the deterministic policy,
-                               the additional-rep estimator, and the caps
+                               the additional-rep estimator, the caps, and the
+                               append-only attempt normalization
 ```
 
 ## Runtime configuration
@@ -132,8 +133,9 @@ Published on `cbse.<namespace>.<project>.pps.<scenario_id>.evaluation`
 
 ### Statistical (default, paper-exact)
 
-Over the pooled `mean_wait_time` observations (one per completed replication,
-pooled across rounds):
+Over the pooled `mean_wait_time` observations — one canonical logical
+observation per completed replication index, pooled across all completed
+waves after the [attempt normalization](#attempt-normalization-and-custom-pps-conformance):
 
 1. Sample mean X̄ and sample variance s² (two-pass: mean first, then
    s² = Σ(xᵢ − X̄)² / (n − 1)).
@@ -194,15 +196,55 @@ hand-computed vectors (see `internal/evaluation` tests).
   retried at a 10-second cadence until the SM ensures it; a mismatched
   consumer is an ownership collision that fails startup.
 - One request at a time (AckExplicit): read request → validate (poison:
-  ACK + log) → query Result DB (failure: **NAK** for redelivery) → evaluate
-  per policy → publish the verdict (PubAck-gated; failure: **NAK**) → ACK.
+  ACK + log) → query Result DB (failure: **NAK** for redelivery) → normalize
+  the cumulative attempt rows to one canonical logical observation per
+  replication index (conflicting later payloads are rejected from the sample
+  with a credential-free structured warning) → evaluate per policy → publish
+  the verdict (PubAck-gated; failure: **NAK**) → ACK.
   During the Result DB query the PPS sends 30-second in-progress
   acknowledgements so the server does not redeliver under the 2-minute
   AckWait.
-- Read-only Result DB: `SELECT result FROM public.scenario_<id>_results`
-  with a 30-second statement timeout; the PPS never writes the Result DB and
-  never touches the Core DB. No built-in retry — a transient DB failure NAKs
-  the request and JetStream redelivery is the retry.
+- Read-only Result DB: `SELECT id, replication_index, result FROM
+  public.scenario_<id>_results ORDER BY replication_index ASC, id ASC` with a
+  30-second statement timeout; the PPS reads every attempt row across all
+  completed Jobs/waves (never only the latest Job), never writes the Result
+  DB, and never touches the Core DB. No built-in retry — a transient DB
+  failure NAKs the request and JetStream redelivery is the retry.
+
+## Attempt normalization and custom PPS conformance
+
+Runners append one physical row per execution attempt (a retry appends a
+second row for the same replication index instead of overwriting the
+first), so the statistical policy normalizes the cumulative attempt rows
+before KPI extraction. The reference contract:
+
+1. group rows by `replication_index`;
+2. the lowest-`id` row per index is the canonical logical observation;
+3. later rows whose complete scientific/provenance JSONB payload equals the
+   canonical payload (JSONB value semantics: key order irrelevant, array
+   order and values significant, numerically equal numbers equal) are
+   harmless duplicates, excluded from the sample;
+4. a later row that differs in any scientific result or provenance field is
+   rejected from the sample and reported through a credential-free
+   structured warning naming the replication index and the canonical and
+   rejected attempt ids; evaluation continues with the canonical first row
+   and no stored row is mutated or deleted;
+5. exactly one canonical observation per replication index is passed to the
+   evaluation in ascending `replication_index` order.
+
+A custom PPS that evaluates scientific result data must implement the same
+logical-observation semantics (cumulative reads, complete-payload
+comparison, lowest-`id` canonical selection, differing-payload diagnostics,
+one ordered observation per index). The canonical guide — including why
+first-row-only, latest-row-only, and blind-`DISTINCT` selection hide retry
+conflicts or inflate the sample — is in the
+[reproducibility guide](../../docs/REPRODUCIBILITY.md#custom-postprocessingservices).
+
+The normalization is a pure selection over stored rows: it never updates or
+deletes Result DB rows, never substitutes a later row for a malformed
+canonical payload (a malformed canonical row still fails under the existing
+malformed-result behavior), and never changes KPI extraction, confidence
+calculations, or wave-size policy.
 
 ## Security
 

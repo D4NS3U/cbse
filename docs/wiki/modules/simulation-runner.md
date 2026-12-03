@@ -1,19 +1,24 @@
 # Simulation Runner (generated)
 
-The Simulation Runner is not a checked-in component: it is a container image the [Translator](translator.md) generates once per (scenario, translation attempt) and the Scenario Manager (SM) runs as one Kubernetes Job per (scenario, attempt, runner round). Each Pod of the Job is one independent simulation repetition: it starts the baked scenario, runs the SimPy model to the horizon, and inserts exactly one JSONB result row into the experiment's Result DB. The runner receives no command, arguments, or environment variables from SM — everything it needs is baked into the image at generation time.
+> Seed- and attempt-related claims on this page were manually updated for the
+> deterministic replication-streams feature; updated source links reference
+> feature-branch HEAD `0a9e9c5` instead of the original generation pin
+> `c993397`.
+
+The Simulation Runner is not a checked-in component: it is a container image the [Translator](translator.md) generates once per (scenario, translation attempt) and the Scenario Manager (SM) runs as one Kubernetes Job per (scenario, attempt, runner round). Each Pod of the Job is one independent simulation repetition: it starts the baked scenario, runs the SimPy model to the horizon, and appends exactly one JSONB result row (one physical attempt row) into the experiment's Result DB. The model and connection configuration are baked into the image at generation time; the four deterministic stream coordinates (`CBSE_ROOT_SEED`, `CBSE_SCENARIO_SEED`, `CBSE_REPLICATION_OFFSET`, `CBSE_COMPLETION_INDEX`) are injected by SM into the `runner` container as environment variables and are the only runtime inputs the runner receives (see the [reproducibility guide](../../REPRODUCIBILITY.md)).
 
 ## Image composition
 
 The generated Dockerfile (written by `internal/generator/generator.go` in the Translator) is: `FROM <digest-pinned runner base image>`, `WORKDIR /runner`, `COPY --chown=1000:1000 runner/ /runner/`, `USER 1000:1000`, `ENTRYPOINT ["python3", "/runner/main.py"]`.
 
-The base is the repository-built `runner-base` image ([`component-templates/translator/runner-base/Dockerfile`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/runner-base/Dockerfile)): locked `PYTHON_BASE_IMAGE` (Python 3.14.6-slim, linux/amd64) with exactly `simpy==4.1.2`, `psycopg==3.3.4`, and the precompiled `psycopg-binary==3.3.4` cp314 manylinux x86_64 wheel, installed through `pip --require-hashes` from the hash-locked [`requirements.lock`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/runner-base/requirements.lock) (these three entries are the complete dependency closure on CPython 3.14 / linux). The base contains no model, no scenario parameters, no database configuration, and no credentials; Psycopg is the client used to reach the Result DB — there is no PostgreSQL server in the runner image.
+The base is the repository-built `runner-base` image ([`component-templates/translator/runner-base/Dockerfile`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/translator/runner-base/Dockerfile)): locked `PYTHON_BASE_IMAGE` (Python 3.14.6-slim, linux/amd64) with exactly `simpy==4.1.2`, `psycopg==3.3.4`, and the precompiled `psycopg-binary==3.3.4` cp314 manylinux x86_64 wheel, installed through `pip --require-hashes` from the hash-locked [`requirements.lock`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/runner-base/requirements.lock) (these three entries are the complete dependency closure on CPython 3.14 / linux). The base additionally installs the deterministic replication-stream facade [`cbse_random.py`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/translator/runner-base/cbse_random.py) at the fixed root-owned, world-readable path `/opt/cbse/lib/cbse_random.py` with a fixed `PYTHONPATH=/opt/cbse/lib`, and the build imports the facade and executes one literal golden-vector check before the layer is committed. The base contains no model, no scenario parameters, no database configuration, and no credentials; Psycopg is the client used to reach the Result DB — there is no PostgreSQL server in the runner image.
 
 The generated `/runner/` directory therefore contains:
 
 | File | Origin |
 | --- | --- |
-| `main.py`, `model.py`, `seed.py`, `result.py`, `resultdb.py`, `database_endpoint/` (`__init__.py`, `dispatcher.py`, `dns.py`, `ipv4.py`, `ipv6.py`) | copied verbatim from the Translator's embedded `runnermod/` tree (`//go:embed all:runnermod`); `test_*` files and `__pycache__` are excluded from generated images |
-| `scenario.json` | written by the generator: `scenario_id`, `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`, `seed_policy` |
+| `main.py`, `model.py`, `result.py`, `resultdb.py`, `database_endpoint/` (`__init__.py`, `dispatcher.py`, `dns.py`, `ipv4.py`, `ipv6.py`) | copied verbatim from the Translator's embedded `runnermod/` tree (`//go:embed all:runnermod`); `test_*` files and `__pycache__` are excluded from generated images; the derivation facade is **not** copied — it comes from the base layer |
+| `scenario.json` | written by the generator: `scenario_id`, `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration` — no seed field; the stream coordinates arrive as SM-injected runtime variables |
 | `resultdb.json` | written by the generator (mode 0600): Result DB `host`, `port`, `dbname`, `user`, `password` |
 
 ## File by file
@@ -23,11 +28,11 @@ The generated `/runner/` directory therefore contains:
 [`runnermod/main.py`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/internal/generator/runnermod/main.py):
 
 1. Loads the baked `/runner/scenario.json` and `/runner/resultdb.json`.
-2. Gets the Pod hostname with `socket.gethostname()` (from the container runtime — SM provides nothing).
-3. Derives the effective seed: `derive_seed(scenario["seed_policy"], hostname)`, then builds a local `random.Random(effective_seed)`.
+2. Derives the stream coordinates through the base-image facade: `stream = cbse_random.derive_stream()` — the facade reads the four SM-injected framework variables and fails closed (`StreamContractError`) on any missing, malformed, or overflowing coordinate; there is no hostname read and no environment fallback.
+3. Initializes the local RNG: `rng = random.Random(stream.effective_seed)`.
 4. Runs the model: `completed, mean_wait = model.run(arrival_rate, service_rate, run_duration, rng)`.
-5. Builds the result record: `result.build_result(scenario, completed, mean_wait, effective_seed)`.
-6. Inserts it: `resultdb.insert(scenario["scenario_id"], result_record, db_config)`. Any exception (any database failure) writes to stderr and exits with status 1, failing the Pod — the comment states the intent: "any DB failure must fail the Pod."
+5. Builds the result record: `result.build_result(scenario, stream, completed, mean_wait)`.
+6. Inserts it: `resultdb.insert(scenario["scenario_id"], result_record, db_config)` — one append-only `(replication_index, result)` row. Any exception (any database failure) writes to stderr and exits with status 1, failing the Pod — the comment states the intent: "any DB failure must fail the Pod."
 
 ### `model.py` — the simulation
 
@@ -38,22 +43,28 @@ The generated `/runner/` directory therefore contains:
 - The environment runs until `run_duration`. A non-positive horizon returns `(0, 0.0)` directly because SimPy requires `env.run(until)` to be greater than the current time (0).
 - `mean_wait_time` is the arithmetic mean of the wait times of completed customers, and `0.0` when no customer completes.
 
-### `seed.py` — effective seed derivation
+### Runner-base `cbse_random` — effective seed derivation
 
-[`runnermod/seed.py`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/internal/generator/runnermod/seed.py) (pure stdlib, no third-party dependencies): `digest = hashlib.sha256("{seed_policy}:{hostname}".encode("utf-8")).digest()`, then `seed = int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF`.
+[`runner-base/cbse_random.py`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/translator/runner-base/cbse_random.py) (pure stdlib, no third-party dependencies, installed by the base layer): the facade reads exactly the four framework runtime variables (`CBSE_ROOT_SEED`, `CBSE_SCENARIO_SEED`, `CBSE_REPLICATION_OFFSET`, `CBSE_COMPLETION_INDEX`) as canonical unsigned decimal strings in `0..9223372036854775807`, calculates `replication_index = offset + completion_index` with explicit overflow rejection, and derives the effective seed with derivation id `cbse-sha256-u63-v1`:
 
-The effective seed is the first eight bytes of `sha256("<seed_policy>:<hostname>")` interpreted big-endian, masked to a non-negative 63-bit integer suitable for `random.Random`. An empty hostname raises `SystemExit`. The properties are: the same hostname produces a stable seed, and different hostnames produce different seeds — since every Pod of an indexed Job gets its own hostname, the repetitions of one round are mutually independent draws. The smoke suite asserts `effective_seed` is distinct across all repetitions of a round.
+```python
+payload = struct.pack(">QQQ", root_seed, scenario_seed, replication_index)
+digest = hashlib.sha256(payload).digest()
+effective_seed = int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF
+```
+
+The payload is exactly 24 bytes of unsigned 64-bit big-endian data; the first eight digest bytes are interpreted big-endian and masked to a non-negative 63-bit integer suitable for `random.Random`. The normative cross-language golden vectors are pinned in [`devlog/changes/experiment-replicatability/FEATURE.md`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/devlog/changes/experiment-replicatability/FEATURE.md) (section 7.5). There is no algorithm selector, hostname argument, or Job-name argument; the derivation depends on nothing in the Pod's infrastructure identity, so a replacement Pod for the same completion index reconstructs the same effective seed. The properties are: the same `(root_seed, scenario_seed, replication_index)` yields the same effective seed, and different replication indices within a scenario yield different effective seeds — the acceptance suite asserts distinctness across all tested indices, and scenarios that intentionally reuse a scenario seed reproduce equal indexed streams. The facade emits a frozen `StreamDescriptor` (`root_seed`, `scenario_seed`, `replication_index`, `effective_seed`, `seed_derivation`); choosing the local RNG from it is the generated runner's responsibility, not the facade's.
 
 ### `result.py` — result record construction
 
-[`runnermod/result.py`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/internal/generator/runnermod/result.py) builds the JSONB record with exactly eight fields, pinned by the `RESULT_FIELDS` tuple: `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`, `seed_policy`, `effective_seed`, `completed_customers`, `mean_wait_time`. The record deliberately excludes `scenario_id` (the table is the scenario's key) and carries no credentials.
+[`runnermod/result.py`](https://github.com/D4NS3U/cbse/blob/0a9e9c5/component-templates/translator/internal/generator/runnermod/result.py) builds the JSONB record with exactly twelve fields, pinned by the `RESULT_FIELDS` tuple: `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`, `root_seed`, `scenario_seed`, `replication_index`, `effective_seed`, `seed_derivation`, `rng_algorithm`, `completed_customers`, `mean_wait_time`. The seed provenance fields are sourced from the runtime `StreamDescriptor` (never from the baked scenario data, which carries no seed field at all); `rng_algorithm` is the fixed constant `python-random-mt19937`. The record deliberately excludes `scenario_id` (the table is the scenario's key), any Pod/Job identity, and any credentials.
 
 ### `resultdb.py` — the result write
 
 [`runnermod/resultdb.py`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/internal/generator/runnermod/resultdb.py):
 
 - `_connect` supplies a `psycopg.connect(host=..., port=..., user=..., password=..., dbname=..., sslmode="disable", connect_timeout=<remaining seconds>)` callable to the `database_endpoint.dispatcher.dial` shared endpoint contract (10-second shared deadline, candidate addresses in resolver order).
-- `insert(scenario_id, result_obj, db_config)` sets the table name `scenario_<scenario_id>_results` and executes, in a **single** psycopg transaction, in order: `SET statement_timeout = 30000`; `SELECT pg_advisory_xact_lock(0, <scenario_id>)`; `CREATE TABLE IF NOT EXISTS scenario_<id>_results (id BIGSERIAL PRIMARY KEY, result JSONB NOT NULL)`; `INSERT INTO scenario_<id>_results (result) VALUES (%s)` with `json.dumps(result_obj)` as the parameter.
+- `insert(scenario_id, result_obj, db_config)` sets the table name `scenario_<scenario_id>_results`, requires the record to carry a non-negative integer `replication_index` provenance field, and executes, in a **single** psycopg transaction, in order: `SET statement_timeout = 30000`; `SELECT pg_advisory_xact_lock(0, <scenario_id>)`; `CREATE TABLE IF NOT EXISTS scenario_<id>_results (id BIGSERIAL PRIMARY KEY, replication_index BIGINT NOT NULL CHECK (replication_index >= 0), result JSONB NOT NULL)`; then it verifies an existing table exposes exactly that shape (`id BIGSERIAL` primary key, non-null `replication_index BIGINT` with the `replication_index >= 0` check, non-null `result JSONB`, no other columns — a legacy or incompatible table is an actionable error with no insert, and the runner never alters, backfills, drops, or recreates); finally `INSERT INTO scenario_<id>_results (replication_index, result) VALUES (%s, %s)` with the record's `replication_index` and `json.dumps(result_obj)` as parameters. Every execution attempt appends a new row — including a retry for the same replication index — and never updates or deletes a prior row.
 
 - The statement timeout, advisory lock, schema check, and insert share one transaction because psycopg 3 closes the connection when a second `with conn:` transaction block opens after the first commits against PostgreSQL 18.6 — the original two-transaction shape (lock+CREATE, then a separate INSERT) fails with `OperationalError("the connection is closed")`. The `pg_advisory_xact_lock(0, <scenario_id>)` still releases at the single transaction's commit, so concurrent first-use table creation for the same scenario is serialized.
 - The runner performs **no inner retry**: a timeout or permission failure exits non-zero via `main.py` and consumes the Pod attempt (the retry budget is the Job's `backoffLimit`, owned by SM).
@@ -78,20 +89,20 @@ SM's runner-start scheduler discovers `scenario_status` rows in `StartingRunners
 - **Name** (`lifecycle.RunnerJobName`): `simrun-<uid12>-s<scenario-id>-a<attempt>` for round 1 (byte-identical to the pre-round form) and `simrun-<uid12>-s<scenario-id>-a<attempt>-r<round>` for rounds ≥ 2, so every round's Job name never collides with an earlier round's completed Job. The name is stable across SM replicas and restarts.
 - **Spec**: `completionMode: Indexed` with `completions = parallelism = round_reps` (the round's requested repetition count, validated 1–100000), a single shared `backoffLimit: 4` across all completion indexes, and the optional `activeDeadlineSeconds` from a custom `spec.runner.jobTemplate`.
 - **Ownership and identity**: owner reference to the `SimulationExperiment` (controller: true), and five reserved labels on the Job and Pod under `experiment.cbse.terministic.de/`: `project`, `experiment-uid`, `scenario-id`, `translation-attempt`, `runner-round` (always set, "1" for round 1).
-- **Pod contract** (applied to the default template — one container named `runner` with the digest-pinned image — or merged over an Operator-validated custom `spec.runner.jobTemplate`, which must contain exactly one container named `runner`): ServiceAccount `simrunner-<uid12>`, `automountServiceAccountToken: false`, `restartPolicy: Never`, `RuntimeDefault` seccomp, and per container `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`; `cbse-registry-auth` is always present in `imagePullSecrets`.
+- **Pod contract** (applied to the default template — one container named `runner` with the digest-pinned image — or merged over an Operator-validated custom `spec.runner.jobTemplate`, which must contain exactly one container named `runner`): ServiceAccount `simrunner-<uid12>`, `automountServiceAccountToken: false`, `restartPolicy: Never`, `RuntimeDefault` seccomp, and per container `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`; `cbse-registry-auth` is always present in `imagePullSecrets`. SM appends the four framework stream coordinates to the `runner` container's environment in stable order — `CBSE_ROOT_SEED` and `CBSE_SCENARIO_SEED` as the persisted decimal seeds, `CBSE_REPLICATION_OFFSET` as the persisted decimal offset (explicit `0` in round 1), and `CBSE_COMPLETION_INDEX` as a Downward-API projection of `metadata.annotations['batch.kubernetes.io/job-completion-index']` (API version `v1`) — and fails closed on a missing/duplicate `runner` container or an existing reserved name (the Operator's template validation already rejects custom templates that define them).
 
 A successful `AlreadyExists` at the deterministic name is confirmed by exact ownership verification (a mismatch is a collision and a permanent scenario failure). On success SM applies the guarded `StartingRunners → InProcessing` transition; a lost guard (lifecycle gate closed between create and transition) deletes the just-created Job using the returned UID as the sole precondition.
 
 ### Per-Pod execution
 
-Each completion index runs one Pod of the generated image, executing `main.py` in order: load `/runner/scenario.json` + `/runner/resultdb.json`; `hostname = socket.gethostname()` (unique per Pod); `effective_seed = derive_seed(seed_policy, hostname)`; `model.run(...)` to the `run_duration` horizon; `resultdb.insert(scenario_id, record)` (one JSONB row, single transaction); exit 0.
+Each completion index runs one Pod of the generated image, executing `main.py` in order: load `/runner/scenario.json` + `/runner/resultdb.json`; `stream = cbse_random.derive_stream()` from the four injected framework variables; `rng = random.Random(stream.effective_seed)`; `model.run(...)` to the `run_duration` horizon; `resultdb.insert(scenario_id, record)` (one append-only JSONB row, single transaction); exit 0.
 
 Consequences of the contract:
 
-- One row per Pod: an indexed Job with `completions = N` produces exactly N rows in `scenario_<id>_results` on the no-failure path (the smoke suite asserts `COUNT(*) == number_of_reps`).
-- Distinct seeds: each Pod's hostname differs, so the derived `effective_seed` differs across repetitions.
+- One row per attempt: an indexed Job with `completions = N` produces exactly N rows in `scenario_<id>_results` on the no-failure path; a retry appends a further row for the same replication index, so the physical row count can exceed `number_of_computed_reps` while the canonical logical indices remain exactly `0..N-1`.
+- Deterministic stream per index: the effective seed is a pure function of the persisted root seed, persisted scenario seed, and the global replication index (offset + completion index); a replacement Pod for the same index derives the same seed, and the index continues across rounds, so round 2's pods pick up where round 1's indices left off.
 - Any database failure makes the Pod exit 1; Kubernetes replaces failed Pods while the global `backoffLimit: 4` remains, and marks the Job `Failed` when the budget is exhausted — there is no in-runner retry.
-- All rounds of a scenario insert into the *same* `scenario_<id>_results` table; rows accumulate across rounds.
+- All rounds of a scenario insert into the *same* `scenario_<id>_results` table; attempt rows accumulate across rounds.
 
 ### Observation and the per-round lifecycle
 
@@ -126,7 +137,7 @@ Failure semantics end at the Job: a failed Job (budget exhausted) or a permanent
 
 ## Effective seed derivation (summary)
 
-`effective_seed = int.from_bytes(sha256(f"{seed_policy}:{hostname}")[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF` — a non-negative 63-bit integer, deterministic per (seed policy, hostname), with no third-party dependencies. The `seed_policy` value itself comes from the Translator's Detail DB lookup at generation time; the hostname comes from the Pod at run time. The result record persists the effective seed per row so every repetition is reproducible from its stored seed.
+`effective_seed = int.from_bytes(SHA-256(uint64be(root_seed) || uint64be(scenario_seed) || uint64be(replication_index))[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF` — a non-negative 63-bit integer, deterministic per `(root_seed, scenario_seed, replication_index)`, with no third-party dependencies. The root seed is the CR's required immutable `spec.randomness.rootSeed` (persisted in the Core DB `project` row); the scenario seed is the EDS-designed value persisted in the scenario row; the global replication index is the cumulative completed count before the round plus the Kubernetes completion index. The obsolete hostname-derived form (`sha256("<seed_policy>:<hostname>")`) is retired and incompatible — no new runner computes it, and historical results are interpreted through their recorded `effective_seed` and image digest. The result record persists all six provenance fields (`root_seed`, `scenario_seed`, `replication_index`, `effective_seed`, `seed_derivation`, `rng_algorithm`) per row so every attempt is reproducible from its stored coordinates; the full contract, including common-random-number semantics and custom-PPS conformance, is in the [reproducibility guide](../../REPRODUCIBILITY.md).
 
 ## Related
 

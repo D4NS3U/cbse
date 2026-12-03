@@ -63,6 +63,9 @@ metadata:
   namespace: simulations
 spec:
   defaultServiceType: ClusterIP
+  # The required immutable experiment root seed (0..9223372036854775807).
+  randomness:
+    rootSeed: 123456789
   # Exactly one of image or host must be set per database.
   detailDatabase:
     image: registry.example/scenario-detail-database@sha256:<digest>
@@ -181,7 +184,7 @@ The reference EDS lives in [`component-templates/experimental-design-service/`](
 - **Start** first runs the pre-flight: every batch-referenced `parameterset_id` must resolve in the `simulation_parameters` view, else a clean refusal names the missing ids (preventing the scenario from reaching the Translator's `RecipeError` path — a silent stall, not a failure). It then publishes one batch containing exactly the scenarios not yet published; an empty delta is refused ("no new scenarios to publish"). The experiment can be re-armed: design further scenarios, save, start again — the Scenario Manager accepts multiple batches into one `InProgress` experiment.
 - **Finish** publishes the finalization batch (`scenarios: []`, `final: true`) — the explicit close of the experiment's scenario lifecycle. Finalization is **irrevocable**: the server refuses a second Finish and any Start after finalization (409), and the Scenario Manager rejects later batches (below). Before start the UI self-enforces the ordering; after finalization the server enforces it.
 
-**The Detail DB contract.** The Detail DB is the EDS's only store; its write surface is exactly the entry tables and `recipes` — never ids 1–4, never the view, never any other schema or table. At startup the EDS self-provisions the canonical six objects — the four per-parameter entry tables (`arrival_rate`, `service_rate`, `run_duration`, `seed_policy`), the `recipes` locator table, and the `simulation_parameters` **view** over their join — with `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` (the only valid idempotent view form in PostgreSQL; `CREATE VIEW IF NOT EXISTS` does not exist). Against a pre-created matching schema the DDL is a no-op, so both delivery branches work: the seeded reference image and a user-pre-created host schema. No baseline INSERTs happen on the dynamic branch. EDS-assigned ids are `MAX(id)+1` with the floor 5 in every table; ids 1–4 are the read-only reference baseline, and any write targeting them is refused. The seed and the grants are documented in the [Scenario Detail Database README](../component-templates/scenario-detail-database/README.md).
+**The Detail DB contract.** The Detail DB is the EDS's only store; its write surface is exactly the entry tables and `recipes` — never ids 1–4, never the view, never any other schema or table. At startup the EDS self-provisions the canonical six objects — the four per-parameter entry tables (`arrival_rate`, `service_rate`, `run_duration`, `scenario_seed`), the `recipes` locator table, and the `simulation_parameters` **view** over their join — with `CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE VIEW` (the only valid idempotent view form in PostgreSQL; `CREATE VIEW IF NOT EXISTS` does not exist). Against a pre-created matching schema the DDL is a no-op, so both delivery branches work: the seeded reference image and a user-pre-created host schema. No baseline INSERTs happen on the dynamic branch. EDS-assigned ids are `MAX(id)+1` with the floor 5 in every table; ids 1–4 are the read-only reference baseline, and any write targeting them is refused. The seed and the grants are documented in the [Scenario Detail Database README](../component-templates/scenario-detail-database/README.md). The `scenario_seed` entry table is the renamed `seed_policy` concept (required, `0..9223372036854775807`, no compatibility alias); its semantics — common random numbers when reused across scenarios — are in the [reproducibility guide](REPRODUCIBILITY.md#the-scenario-seed).
 
 **The publisher skeleton.** Each Start and Finish re-enters the proven bounded-retry skeleton (the mock's reference semantics): connection retries 60 attempts × 2 s; the availability request retries 60 × 2 s with a 5 s per-request timeout (retried on timeout and transient transport errors); a reply with `status != "ready"`, a missing `batch_subject`, or a missing/mismatched `experiment_type` echo is a **hard error** — no retry, the reason is surfaced to the UI. The batch publishes to the reply's `batch_subject` through JetStream, and success requires the JetStream PubAck. A healthy connection is reused across actions; on loss the skeleton reconnects.
 
@@ -235,6 +238,7 @@ Publish the batch through JetStream to `batch_subject` (stream `cbse_eds_scenari
       "recipe_info": {
         "parameterset_id": 5
       },
+      "scenario_seed": 7001,
       "confidence_metric": 0.95
     },
     {
@@ -243,6 +247,7 @@ Publish the batch through JetStream to `batch_subject` (stream `cbse_eds_scenari
       "recipe_info": {
         "parameterset_id": 6
       },
+      "scenario_seed": 7002,
       "confidence_metric": 0.95
     }
   ]
@@ -257,6 +262,7 @@ Publish the batch through JetStream to `batch_subject` (stream `cbse_eds_scenari
 | `priority` | Stored with the scenario; the selector does not schedule by priority |
 | `number_of_reps` | Requested repetitions; must be in `1..100000` or the whole batch is permanent poison, and is executed as the runner Job's completion count |
 | `recipe_info` | JSON consumed later by the user-defined Translator; the reference contract is the single field `parameterset_id`, the locator of one `simulation_parameters` row |
+| `scenario_seed` | Required integer in `0..9223372036854775807`, resolved by the EDS from the saved Detail DB view and published explicitly; missing, null, string, or out-of-range is permanent batch poison. Reusing a value across scenarios is the explicit common-random-number mechanism (equal effective seeds at equal replication indices) |
 | `confidence_metric` | Optional numeric target for future post-processing |
 | `final` | Absent or `false` = a normal scenario batch (the legacy state, byte-identical on the wire); `true` = the finalization batch ([below](#3-the-finalization-protocol)) |
 
@@ -320,15 +326,13 @@ Scenario Manager publishes on stream `cbse_translator`:
   "id": 42,
   "translation_attempt": 1,
   "recipe_info": {
-    "arrival_rate": 4.2,
-    "servers": 3,
-    "seed": 1042
+    "parameterset_id": 5
   },
   "confidence_metric": 0.95
 }
 ```
 
-`id` is the Scenario Manager's positive scenario ID. `translation_attempt` is a positive, monotonically increasing attempt for that scenario. `recipe_info` and `confidence_metric` are the values supplied by EDS.
+`id` is the Scenario Manager's positive scenario ID. `translation_attempt` is a positive, monotonically increasing attempt for that scenario. `recipe_info` and `confidence_metric` are the values supplied by EDS; the reference contract is the single `parameterset_id` locator, and the request carries no seed — the runner's stream coordinates arrive as framework-owned runtime variables injected by the Scenario Manager into the Job (see [Deterministic replication streams](#deterministic-replication-streams-component-ownership)).
 
 The durable consumer is fixed by the Operator: `translator-<12-char-UID-prefix>` (injected as `TRANSLATOR_CONSUMER`), on stream `cbse_translator`, with explicit ACK policy, a two-minute `AckWait`, and a single in-flight delivery per Translator. Do not rename or reconfigure it; an existing durable with a mismatched configuration is an identity collision that the reference framework rejects without adopting it.
 
@@ -421,6 +425,24 @@ The full state vocabulary also contains `Finished`, but the current product has 
 The durable state transitions are guarded so repeated workers, stale messages, and restarts do not blindly overwrite newer work. Component implementations should preserve that model: claim state before an external effect, use deterministic external identity, and verify ownership before adopting an existing object.
 
 When the experiment is deleted, the Scenario Manager's deletion cleanup deletes ownership-verified runner Jobs, deletes the per-experiment Translator consumer after ownership verification, and purges the experiment's Translator ready subjects; when an experiment enters a terminal failure, the terminal action moves its unfinished scenarios to `Failed`.
+
+## Deterministic replication streams (component ownership)
+
+CBSE assigns every logical replication of a scenario a distinct, deterministically reproducible random-number stream without a central RNG, Pod names, hostnames, wall-clock time, node identity, or scheduling order. The canonical, user-facing reference is the [reproducibility guide](REPRODUCIBILITY.md); the ownership matrix is:
+
+| Component | Owns | Never owns |
+| --- | --- | --- |
+| `SimulationExperiment` CR (user) | the required immutable root seed `spec.randomness.rootSeed` (`0..9223372036854775807`; immutable via CEL; no generated mode; no derivation selector) | the scenario seed, the replication index |
+| Experiment Operator | CR admission (requiredness, range, immutability) and runner-template validation that reserves the four framework variable names | seed values, stream derivation |
+| EDS | the required per-scenario `scenario_seed` through the entry/recipe workflow, published resolved in every scenario batch | the root seed, the replication index |
+| Scenario Manager | persisting the root seed in the `project` row and the scenario seed in each `scenario_status` row; injecting `CBSE_ROOT_SEED`, `CBSE_SCENARIO_SEED`, `CBSE_REPLICATION_OFFSET` (the cumulative offset before the round, explicitly `0` in round 1) and the Downward-API `CBSE_COMPLETION_INDEX` into the effective Job | the derivation, the effective seed |
+| Kubernetes | the per-Pod `batch.kubernetes.io/job-completion-index` | the offset |
+| Runner base image (digest-pinned) | the single derivation implementation (`cbse_random`, `cbse-sha256-u63-v1`) and the runtime `StreamDescriptor` | the local model RNG, result storage |
+| Translator / generated runner | choosing and initializing the local RNG from the effective seed; writing result provenance; appending one `(replication_index, result)` row per attempt | stream identity, any local reimplementation of the derivation |
+| Result DB (user-owned) | append-only physical attempt rows; no CBSE logic, no uniqueness constraint | sample semantics |
+| PostProcessingService | reading all attempts across all completed waves, normalizing to one canonical logical observation per replication index (lowest `id` canonical, equal later payloads excluded, differing later payloads rejected with a credential-free diagnostic), and evaluating | row mutation, KPI-free replacement of the canonical first row |
+
+The platform distributes stable identity coordinates, not random values: there is deliberately no seed-allocation service and no shared RNG whose results would depend on concurrent request order. A custom component must not re-implement stream derivation, must not invent the framework variable names, and must keep operational identifiers (Pod/Job names, timestamps, attempt ids) out of the scientific result payload.
 
 ## Common design goals
 

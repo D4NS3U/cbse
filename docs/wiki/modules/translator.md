@@ -1,5 +1,10 @@
 # Translator
 
+> Seed-related claims on this page were manually updated for the
+> deterministic replication-streams feature; updated source links reference
+> feature-branch HEAD `0a9e9c5` instead of the original generation pin
+> `c993397`.
+
 The Translator is the reference component that turns one scenario translation request from the Scenario Manager into a pushed, digest-verified simulation runner image. It is a standalone Go module (`github.com/D4NS3U/cbse/component-templates/translator`, source root [`component-templates/translator/`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/translator/)) built with `GOWORK=off` against its own `go.mod`, because its `moby/buildkit` and Docker dependencies require newer `k8s.io/*` modules than the Experiment Operator's controller-runtime workspace.
 
 The module is split into a **framework** and a **replaceable generator**:
@@ -25,7 +30,7 @@ sequenceDiagram
     TR->>TR: strict decode (raw poison: ACK, no marker)
     TR->>TR: marker check, then registry tag recovery
     TR->>DD: SELECT ... WHERE parameterset_id = $1
-    DD-->>TR: one row (arrival_rate, service_rate, run_duration, seed_policy)
+    DD-->>TR: one row (arrival_rate, service_rate, run_duration)
     TR->>TR: write runner/ + Dockerfile into attempt workspace
     TR->>BK: solve: build+push tag runner-<uid12>-s<sid>-a<att>
     BK-->>TR: pushed digest
@@ -89,10 +94,10 @@ The framework owns a pod-local workspace rooted at `/workspace` (`internal/works
 
 ### detaildb lookup contract
 
-`internal/detaildb/detaildb.go` owns the single schema-qualified parameterized statement, depending on no `search_path`: `SELECT arrival_rate, service_rate, run_duration, seed_policy FROM public.simulation_parameters WHERE parameterset_id = $1`.
+`internal/detaildb/detaildb.go` owns the single schema-qualified parameterized statement, depending on no `search_path`: `SELECT arrival_rate, service_rate, run_duration FROM public.simulation_parameters WHERE parameterset_id = $1`. The lookup carries no seed: the scenario seed is published by the EDS on the scenario-batch wire, persisted by the Scenario Manager, and delivered to the runner as a runtime coordinate, so the generated image bakes no second seed copy.
 
 - **Statement timeout**: `SET statement_timeout = '30000'` is executed before the query. There is no per-attempt connect timeout: the shared 10-second endpoint-contract deadline (applied by `databaseendpoint.DialConn` through the context) bounds resolution and all candidate connection attempts together.
-- **Cardinality and values**: the lookup requires exactly one row (zero or multiple rows are permanent failures) and defensively re-checks the table constraints: `arrival_rate`, `service_rate`, `run_duration` must be `> 0`, `seed_policy` must be `>= 0`. A NULL or non-integer scan is a permanent result failure.
+- **Cardinality and values**: the lookup requires exactly one row (zero or multiple rows are permanent failures) and defensively re-checks the table constraints: `arrival_rate`, `service_rate`, `run_duration` must be `> 0`. A NULL or non-integer scan is a permanent result failure.
 - **One delayed retry**: on a first *transient* failure the lookup waits exactly 30 seconds (cancellable by context) and repeats the whole connect+query once; a second failure is permanent. Transience is classified by SQLSTATE: connection-exception class `08`, transaction-rollback `40`, insufficient-resource `53`, and `57P01`/`57P02`/`57P03` are transient, as is any network-level error with no SQLSTATE (refusal, timeout, DNS failure). Authentication (`28`), insufficient privilege (`42501`), schema errors (`42xxx`), and all other server errors are permanent. `context.Canceled`/`DeadlineExceeded` are not transient; they propagate as cancellation (no empty-failure outcome).
 
 The real connector (`internal/detaildb/pgx_connector.go`) is pgx v5: it builds the config from a keyword/value DSN with separate host/port fields and `sslmode=disable` (no `postgresql://` URI string concatenation), sets the password on the parsed config afterward, and must use `pgx.ParseConfig` (hand-constructed `ConnConfig` literals make `pgx.Connect` panic). The dial itself goes through the shared `databaseendpoint` contract (below).
@@ -109,7 +114,7 @@ The real connector (`internal/detaildb/pgx_connector.go`) is pgx v5: it builds t
 
 `internal/generator/embed.go` embeds the `runnermod/` tree (`//go:embed all:runnermod`) and `writeEmbeddedRunner` copies it into `runner/`, skipping `test_*` files and `__pycache__` so they never ship in a generated image. The generator additionally writes:
 
-- **`runner/scenario.json`** (0644): the scenario identity and looked-up parameters — `scenario_id`, `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`, `seed_policy`. These are baked parameters, not credentials.
+- **`runner/scenario.json`** (0644): the scenario identity and looked-up parameters — `scenario_id`, `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`. These are baked parameters, not credentials, and the file carries no seed field (the runner's stream coordinates are SM-injected runtime variables; see [simulation-runner.md](simulation-runner.md) and the [reproducibility guide](../../REPRODUCIBILITY.md)).
 - **`runner/resultdb.json`** (0600): the Result DB connection — `host`, `port`, `dbname`, `user`, `password`. This is the documented trusted-prototype assumption that a generated image contains Result DB credentials; the framework never prints or annotates these values.
 - **`Dockerfile`**: `FROM <digest-pinned BaseImage>`, `WORKDIR /runner`, `COPY --chown=1000:1000 runner/ /runner/`, `USER 1000:1000`, `ENTRYPOINT ["python3", "/runner/main.py"]`. It copies only the generated files and baked Result DB configuration and does not reinstall dependencies, which the runner base image already carries.
 
@@ -130,13 +135,13 @@ After the push, `internal/registry/registry.go` resolves the tag over the distri
 
 `internal/sqldoc/sqldoc_test.go` is the lockstep guard between the Translator's reference lookup and the repository-owned Detail DB seed. The package contains only the test (no production Go file). It reads [`component-templates/scenario-detail-database/10-simulation-parameters.sql`](https://github.com/D4NS3U/cbse/blob/c993397/component-templates/scenario-detail-database/10-simulation-parameters.sql) (path resolved relative to the package directory) and asserts:
 
-- the four per-parameter entry tables (`arrival_rate`, `service_rate`, `run_duration`, `seed_policy`) verbatim, with their `id`/`value` columns and `CHECK` constraints;
+- the four per-parameter entry tables (`arrival_rate`, `service_rate`, `run_duration`, `scenario_seed`) verbatim, with their `id`/`value` columns and `CHECK` constraints (`scenario_seed` is `BIGINT` end to end);
 - the `recipes` locator table with `parameterset_id` primary key and one foreign key per parameter;
-- the `simulation_parameters` view with the exact legacy projection columns (`r.parameterset_id`, `a.value AS arrival_rate`, `s.value AS service_rate`, `d.value AS run_duration`, `p.value AS seed_policy`) and the four join lines;
+- the `simulation_parameters` view with the exact projection columns (`r.parameterset_id`, `a.value AS arrival_rate`, `s.value AS service_rate`, `d.value AS run_duration`, `p.value AS scenario_seed`) and the four join lines;
 - the explicit grants (the Translator's `SELECT` on the view and the EDS user's write access on the entry and `recipes` tables);
 - exactly one baseline `INSERT` block per table, every row id in 1–4, and no EDS row (id ≥ 5) seeded.
 
-The test skips when the reference SQL file is absent; when present, seed/contract drift fails `make test-fast` (which runs `GOWORK=off go vet ./...` and `GOWORK=off go test -race ./...` inside the module). The `internal/generator/conformance_test.go` file separately runs the embedded Python runner test suites (`database_endpoint.test_dispatcher`, `test_seed`, `test_result`, `test_resultdb`, `test_model`) against the shipped `embed.FS` modules and guards that `database_endpoint/__init__.py` still declares `RESOLUTION_DEADLINE_SECONDS = 10.0`.
+The test skips when the reference SQL file is absent; when present, seed/contract drift fails `make test-fast` (which runs `GOWORK=off go vet ./...` and `GOWORK=off go test -race ./...` inside the module). The `internal/generator/conformance_test.go` file separately runs the embedded Python runner test suites (`database_endpoint.test_dispatcher`, `test_main`, `test_result`, `test_resultdb`, `test_model`) against the shipped `embed.FS` modules and guards that `database_endpoint/__init__.py` still declares `RESOLUTION_DEADLINE_SECONDS = 10.0`. The derivation facade is tested separately: the runner base image build runs a literal golden-vector check on `cbse_random`, and the direct unit suite (`component-templates/translator/runner-base/test_cbse_random.py`) runs in `make test-fast`.
 
 ## Configuration
 

@@ -1,5 +1,10 @@
 # Reference Experimental Design Service (EDS)
 
+> Seed-related claims on this page were manually updated for the
+> deterministic replication-streams feature; updated source links reference
+> feature-branch HEAD `0a9e9c5` instead of the original generation pin
+> `c993397`.
+
 The per-experiment component declared by `spec.experimentalDesignService` on the
 [SimulationExperiment](../diagrams/class-diagram.md) CR and provisioned by the
 operator's `reconcileEDS`. It lets the experimenter design the experiment
@@ -74,7 +79,7 @@ retries, PubAck loss) surfaces as a **502**.
 | `GET /` | — | the embedded `ui/index.html` (served with `Content-Type: text/html; charset=utf-8` from the `embed.FS`, no templating) | thin Facade over the API: every button maps to exactly one endpoint, and the e2e drives the same API |
 | `GET /api/state` | — | `{design:{entries,recipes,scenarios}, flow:{saved,started,finalized,last_handshake?,last_publish?}, db_rows}` | `db_rows` is the full `simulation_parameters` view projection (all rows, baseline included); `scenarios` carry a zero-based `index` and a `published` flag |
 | `POST /api/entries` | `{parameter, value}` | `{id}` | value-domain check (`ValueDomain`), then assigns the next EDS id (below) and appends the in-memory entry |
-| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, seed_policy_id}` | `{parameterset_id}` | all four FKs must reference entries **assigned in this process** (per parameter); assigns the next `parameterset_id` |
+| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id}` | `{parameterset_id}` | all four FKs must reference entries **assigned in this process** (per parameter); assigns the next `parameterset_id` |
 | `POST /api/scenarios` | `{priority, number_of_reps, confidence_metric, parameterset_id}` | `{index}` | guards: `priority > 0`, `number_of_reps` in 1..100000 (`wire.MinReps`/`MaxReps`), `confidence_metric` finite and > 0, `parameterset_id` must reference a recipe in this process |
 | `DELETE /api/scenarios/<index>` | — | `204 No Content` | removes an **unpublished** scenario; a published one is refused with 409 (it already exists in the Scenario Manager); unknown index is 404 |
 | `POST /api/save` | — | `{saved_entries, saved_recipes}` | the single-transaction save into the Detail DB (below) |
@@ -179,7 +184,7 @@ Non-final batches marshal **without** the `final` field (omitempty); the
 golden tests pin this byte-for-byte:
 
 ```json
-{"batch_id":"eds-exp-1","project":"exp","scenarios":[{"priority":1,"number_of_reps":20,"recipe_info":{"parameterset_id":5},"confidence_metric":0.91}]}
+{"batch_id":"eds-exp-1","project":"exp","scenarios":[{"priority":1,"number_of_reps":20,"recipe_info":{"parameterset_id":5},"scenario_seed":7001,"confidence_metric":0.91}]}
 ```
 
 The finalization batch carries the **present empty array** and `final: true`:
@@ -190,13 +195,20 @@ The finalization batch carries the **present empty array** and `final: true`:
 
 Each `ScenarioRecord` carries the per-scenario subset the EDS provides —
 `priority`, `number_of_reps`, `recipe_info.parameterset_id` (the Detail DB
-locator), `confidence_metric` — and the Scenario Manager fills the remaining
+locator), the required integer `scenario_seed` (resolved from the saved
+`simulation_parameters` view before publishing; `0..9223372036854775807`), and
+`confidence_metric` — and the Scenario Manager fills the remaining
 `scenario_status` columns on insert. Batch ids are process-scoped:
 `eds-<project>-<n>` from a monotonically increasing `batchSeq`
 (`NextBatchID`). Every batch is validated against the process identity before
 publication: `project` must exactly equal the identity's project (a mismatch is
 poison), and every record must satisfy `priority > 0`, `number_of_reps` in
-1..100000, `parameterset_id > 0`, `confidence_metric` finite and > 0.
+1..100000, `parameterset_id > 0`, a present in-range integer `scenario_seed`
+(a missing, null, string, fractional, negative, or out-of-range value is
+permanent batch validation failure), and `confidence_metric` finite and > 0.
+Reusing the same scenario seed across scenarios is the explicit
+common-random-number mechanism (equal effective seeds at equal replication
+indices); see the [reproducibility guide](../../REPRODUCIBILITY.md#the-scenario-seed).
 
 ### Ack semantics
 
@@ -245,23 +257,27 @@ for the reference seeded image and restated verbatim as `canonicalDDL` in
 CREATE TABLE IF NOT EXISTS public.arrival_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
 CREATE TABLE IF NOT EXISTS public.service_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
 CREATE TABLE IF NOT EXISTS public.run_duration (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
-CREATE TABLE IF NOT EXISTS public.seed_policy  (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value >= 0));
+CREATE TABLE IF NOT EXISTS public.scenario_seed (id BIGINT PRIMARY KEY CHECK (id > 0), value BIGINT NOT NULL CHECK (value >= 0));
 CREATE TABLE IF NOT EXISTS public.recipes (
     parameterset_id INTEGER PRIMARY KEY CHECK (parameterset_id > 0),
     arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),
     service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),
     run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),
-    seed_policy_id  INTEGER NOT NULL REFERENCES public.seed_policy(id)
+    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id)
 );
 CREATE OR REPLACE VIEW public.simulation_parameters AS
     SELECT r.parameterset_id, a.value AS arrival_rate, s.value AS service_rate,
-           d.value AS run_duration, p.value AS seed_policy
+           d.value AS run_duration, p.value AS scenario_seed
     FROM public.recipes r
     JOIN public.arrival_rate a ON a.id = r.arrival_rate_id
     JOIN public.service_rate  s ON s.id = r.service_rate_id
     JOIN public.run_duration  d ON d.id = r.run_duration_id
-    JOIN public.seed_policy   p ON p.id = r.seed_policy_id;
+    JOIN public.scenario_seed p ON p.id = r.scenario_seed_id;
 ```
+
+(The `scenario_seed` table is the renamed `seed_policy` concept: `BIGINT` end
+to end, accepted value range `0..9223372036854775807`, no compatibility
+alias.)
 
 `Store.EnsureSchema` (ruled R3) runs exactly these statements at startup,
 before serving. Against a pre-created matching schema (the seeded reference
@@ -274,7 +290,7 @@ baseline INSERTs**: it is a no-op against the seeded image.
 The seeded image's immutable baseline (ids 1–4, read-only in all five tables;
 the EDS id-space starts at 5) is:
 
-| id | arrival_rate | service_rate | run_duration | seed_policy |
+| id | arrival_rate | service_rate | run_duration | scenario_seed |
 |---|---|---|---|---|
 | 1 | 2 | 4 | 100 | 1001 |
 | 2 | 3 | 5 | 120 | 1002 |
@@ -282,7 +298,7 @@ the EDS id-space starts at 5) is:
 | 4 | 5 | 8 | 180 | 1004 |
 
 with `recipes` rows `(parameterset_id, arrival_rate_id, service_rate_id,
-run_duration_id, seed_policy_id)` = `(1,1,1,1,1)`, `(2,2,2,2,2)`, `(3,3,3,3,3)`,
+run_duration_id, scenario_seed_id)` = `(1,1,1,1,1)`, `(2,2,2,2,2)`, `(3,3,3,3,3)`,
 `(4,4,4,4,4)`. The view therefore projects the legacy rows
 `(1,2,4,100,1001)`, `(2,3,5,120,1002)`, `(3,4,7,150,1003)`, `(4,5,8,180,1004)`.
 
@@ -290,7 +306,7 @@ run_duration_id, seed_policy_id)` = `(1,1,1,1,1)`, `(2,2,2,2,2)`, `(3,3,3,3,3)`,
 
 A **recipe** is one `recipes` locator row: `parameterset_id` plus one FK per
 parameter (`arrival_rate_id`, `service_rate_id`, `run_duration_id`,
-`seed_policy_id`) locating the entry rows a scenario resolves against. An
+`scenario_seed_id`) locating the entry rows a scenario resolves against. An
 **entry** is one row in one of the four per-parameter tables, addressed by its
 EDS-assigned id.
 
@@ -325,7 +341,8 @@ before opening the transaction, then in one `BEGIN ... COMMIT`:
   assigned.
 
 `ValueDomain` mirrors the DDL CHECKs at the API: `arrival_rate`, `service_rate`,
-`run_duration` are positive integers; `seed_policy` is an integer ≥ 0.
+`run_duration` are positive integers; `scenario_seed` is an integer in
+`0..9223372036854775807` (required — the EDS never invents a missing value).
 `ViewRows` returns the full `simulation_parameters` projection ordered by
 `parameterset_id` (the API's `db_rows`); `Resolve(ids)` reports which of the
 given `parameterset_id`s do **not** resolve in the view (the Start pre-flight),
