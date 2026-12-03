@@ -135,9 +135,11 @@ const shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 // a fully specified experimental-design service that passes provisioning
 // validation.
 func validExperiment(name string) *experimentalpha4.SimulationExperiment {
+	rootSeed := int64(123456789)
 	return &experimentalpha4.SimulationExperiment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: alpha4TestNamespace},
 		Spec: experimentalpha4.SimulationExperimentSpec{
+			Randomness: experimentalpha4.RandomnessSpec{RootSeed: &rootSeed},
 			DetailDatabase: experimentalpha4.DatabaseSpec{
 				Image:    "registry.unibw.de/i31bdase/cbse-test/detaildb@sha256:" + shaA,
 				DBName:   "detail",

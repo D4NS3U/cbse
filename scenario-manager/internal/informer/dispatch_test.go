@@ -17,6 +17,7 @@ package informer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,8 +58,10 @@ func fakeK8s(t *testing.T, objs ...client.Object) client.Client {
 // experiment builds a SimulationExperiment fixture with the given phase, an
 // optional SM finalizer, and an optional deletionTimestamp (deleting=true).
 func experiment(namespace, name, uid, phase string, finalizer bool, deleting bool) *experimentalpha4.SimulationExperiment {
+	rootSeed := int64(123456789)
 	exp := &experimentalpha4.SimulationExperiment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(uid)},
+		Spec:       experimentalpha4.SimulationExperimentSpec{Randomness: experimentalpha4.RandomnessSpec{RootSeed: &rootSeed}},
 		Status:     experimentalpha4.SimulationExperimentStatus{Phase: phase},
 	}
 	if finalizer {
@@ -147,16 +150,16 @@ func (m *recordingMsg) DeletePPSConsumer(_ context.Context, uid, namespace, proj
 func newDispatcher(t *testing.T, k8s client.Client, store lifecycle.ProjectStore, msg interface {
 	lifecycle.MessagingCleaner
 	lifecycle.PPSCleaner
-}, register func(context.Context, string, string) error) *Dispatcher {
+}, register func(context.Context, string, string, int64) error) *Dispatcher {
 	t.Helper()
 	rootCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	var registerCalls []string
 	var registerMu sync.Mutex
 	if register == nil {
-		register = func(ctx context.Context, namespace, project string) error {
+		register = func(ctx context.Context, namespace, project string, rootSeed int64) error {
 			registerMu.Lock()
-			registerCalls = append(registerCalls, namespace+"/"+project)
+			registerCalls = append(registerCalls, fmt.Sprintf("%s/%s/%d", namespace, project, rootSeed))
 			registerMu.Unlock()
 			return nil
 		}
@@ -188,10 +191,12 @@ func TestHandleAddNonDeletingRegistersProject(t *testing.T) {
 	store := &recordingStore{projectID: 1}
 	msg := &recordingMsg{}
 	var registered string
+	var gotSeed int64
 	var mu sync.Mutex
-	d := NewDispatcher(k8s, store, msg, func(ctx context.Context, namespace, project string) error {
+	d := NewDispatcher(k8s, store, msg, func(ctx context.Context, namespace, project string, rootSeed int64) error {
 		mu.Lock()
 		registered = namespace + "/" + project
+		gotSeed = rootSeed
 		mu.Unlock()
 		return nil
 	})
@@ -208,6 +213,11 @@ func TestHandleAddNonDeletingRegistersProject(t *testing.T) {
 	if got != "ns/proj" {
 		t.Fatalf("registered = %q; want ns/proj", got)
 	}
+	// The root seed is sourced from the live CR (the canonical fixture
+	// value), never invented by the SM.
+	if gotSeed != 123456789 {
+		t.Fatalf("registered root seed = %d; want the live CR value 123456789", gotSeed)
+	}
 	// The finalizer was added.
 	current := &experimentalpha4.SimulationExperiment{}
 	if err := k8s.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: "proj"}, current); err != nil {
@@ -215,6 +225,39 @@ func TestHandleAddNonDeletingRegistersProject(t *testing.T) {
 	}
 	if len(current.Finalizers) != 1 || current.Finalizers[0] != lifecycle.FinalizerName {
 		t.Fatalf("finalizers = %v; want [%s]", current.Finalizers, lifecycle.FinalizerName)
+	}
+}
+
+// TestHandleAddLegacyCRWithoutRootSeedFailsClosed proves that a legacy
+// experiment whose stored spec carries no root seed (nil randomness.rootSeed)
+// is never registered: missing legacy data stays observable as nil and fails
+// closed, and there is no rootless project-row creation path.
+func TestHandleAddLegacyCRWithoutRootSeedFailsClosed(t *testing.T) {
+	exp := experiment("ns", "legacy", "uid-2", lifecycle.PhaseInProgress, false, false)
+	exp.Spec.Randomness.RootSeed = nil // legacy stored data
+	k8s := fakeK8s(t, exp)
+	store := &recordingStore{projectID: 1}
+	msg := &recordingMsg{}
+	var registered bool
+	var mu sync.Mutex
+	d := NewDispatcher(k8s, store, msg, func(ctx context.Context, namespace, project string, rootSeed int64) error {
+		mu.Lock()
+		registered = true
+		mu.Unlock()
+		return nil
+	})
+	d.SetRetryCadence(2 * time.Millisecond)
+	rootCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d.SetRootContext(rootCtx)
+
+	d.HandleAdd(exp)
+
+	mu.Lock()
+	got := registered
+	mu.Unlock()
+	if got {
+		t.Fatal("a legacy CR without a root seed must not be registered")
 	}
 }
 

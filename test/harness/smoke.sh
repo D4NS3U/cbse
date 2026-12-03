@@ -432,3 +432,20 @@ sed \
 cd "${root}/test/e2e"
 go test -tags=e2e -count=1 -v -timeout 40m ./... \
   -ginkgo.v -ginkgo.junit-report="${artifact_dir}/junit.xml"
+
+# D5 deterministic-seed artifact plumbing: the suite writes
+# ${CBSE_ARTIFACT_DIR}/seed-manifest.json at the terminal successful point
+# (the stable, schema-limited scientific seed assignment; it carries no run
+# or cluster identity). Validate it against the strict seed-manifest schema
+# before the run can pass, leaving a credential-free receipt in the run
+# artifact; the D5 cross-run comparison consumes the two manifests.
+manifest="${artifact_dir}/seed-manifest.json"
+[[ -f "${manifest}" ]] || {
+  echo "seed manifest is missing from ${manifest} at the terminal successful point" >&2
+  exit 1
+}
+python3 "${root}/test/harness/compare-seed-manifests.py" validate "${manifest}" \
+  >"${artifact_dir}/seed-manifest-validation.txt" 2>&1 || {
+  echo "seed manifest validation failed (see seed-manifest-validation.txt)" >&2
+  exit 1
+}

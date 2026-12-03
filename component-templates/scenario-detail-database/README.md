@@ -11,7 +11,7 @@ design-layer schema, reworked by the experimental-design-service feature
   by the image `Dockerfile` and executed once by the official PostgreSQL
   first-start initialization, as the configured `POSTGRES_USER` account. It
   creates the design-layer schema — the four per-parameter entry tables
-  (`arrival_rate`, `service_rate`, `run_duration`, `seed_policy`), the
+  (`arrival_rate`, `service_rate`, `run_duration`, `scenario_seed`), the
   `recipes` locator table, and the `simulation_parameters` **view** over
   their join — documents the required access through explicit grants to the
   owning account, and inserts the four immutable baseline rows (ids 1–4) in
@@ -29,46 +29,49 @@ verbatim:
 CREATE TABLE IF NOT EXISTS public.arrival_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
 CREATE TABLE IF NOT EXISTS public.service_rate (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
 CREATE TABLE IF NOT EXISTS public.run_duration (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value > 0));
-CREATE TABLE IF NOT EXISTS public.seed_policy  (id INTEGER PRIMARY KEY CHECK (id > 0), value INTEGER NOT NULL CHECK (value >= 0));
+CREATE TABLE IF NOT EXISTS public.scenario_seed (id BIGINT PRIMARY KEY CHECK (id > 0), value BIGINT NOT NULL CHECK (value >= 0));
 CREATE TABLE IF NOT EXISTS public.recipes (
     parameterset_id INTEGER PRIMARY KEY CHECK (parameterset_id > 0),
     arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),
     service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),
     run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),
-    seed_policy_id  INTEGER NOT NULL REFERENCES public.seed_policy(id)
+    scenario_seed_id  BIGINT NOT NULL REFERENCES public.scenario_seed(id)
 );
 CREATE OR REPLACE VIEW public.simulation_parameters AS
     SELECT r.parameterset_id,
            a.value AS arrival_rate,
            s.value AS service_rate,
            d.value AS run_duration,
-           p.value AS seed_policy
+           p.value AS scenario_seed
     FROM public.recipes r
     JOIN public.arrival_rate a ON a.id = r.arrival_rate_id
     JOIN public.service_rate  s ON s.id = r.service_rate_id
     JOIN public.run_duration  d ON d.id = r.run_duration_id
-    JOIN public.seed_policy   p ON p.id = r.seed_policy_id;
+    JOIN public.scenario_seed   p ON p.id = r.scenario_seed_id;
 ```
 
 - The four entry tables each carry one `value` column: `arrival_rate`,
-  `service_rate`, and `run_duration` are positive integers; `seed_policy` is
-  an integer `>= 0`.
+  `service_rate`, and `run_duration` are positive integers; `scenario_seed`
+  is a required `BIGINT` in `0..9223372036854775807` (Go `int64`). The
+  retired name `seed_policy` is gone; there is no compatibility alias.
 - `recipes` is the locator table: one row per `parameterset_id`, one foreign
   key per parameter, pointing at the entry row the scenario resolves.
 - `simulation_parameters` is a **view** over `recipes` joined with the four
-  entry tables, projecting the exact legacy columns (`parameterset_id`,
-  `arrival_rate`, `service_rate`, `run_duration`, `seed_policy`). The view
+  entry tables, projecting the renamed columns (`parameterset_id`,
+  `arrival_rate`, `service_rate`, `run_duration`, `scenario_seed`). The view
   is created in the `CREATE OR REPLACE VIEW` form — the only valid
   idempotent view form in PostgreSQL (`CREATE VIEW IF NOT EXISTS` does not
   exist) — a semantic no-op against a matching pre-created view and
-  identical on a fresh data directory.
+  identical on a fresh data directory. The `scenario_seed` column is the
+  Experimental Design Service's saved-view seed source: the EDS resolves each
+  scenario's recipe through the view before publishing.
 
 ### Baseline rows (ids 1–4, read-only)
 
 The seed inserts one immutable row per id 1–4 in every table, so the view
-computes the legacy single-table projection exactly:
+computes the baseline rows exactly:
 
-| `parameterset_id` | `arrival_rate` | `service_rate` | `run_duration` | `seed_policy` |
+| `parameterset_id` | `arrival_rate` | `service_rate` | `run_duration` | `scenario_seed` |
 | --- | --- | --- | --- | --- |
 | 1 | 2 | 4 | 100 | 1001 |
 | 2 | 3 | 5 | 120 | 1002 |
@@ -89,7 +92,7 @@ GRANT SELECT ON TABLE public.simulation_parameters TO CURRENT_USER;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.arrival_rate TO CURRENT_USER;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.service_rate TO CURRENT_USER;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.run_duration TO CURRENT_USER;
-GRANT SELECT, INSERT, UPDATE ON TABLE public.seed_policy TO CURRENT_USER;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.scenario_seed TO CURRENT_USER;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.recipes TO CURRENT_USER;
 ```
 
@@ -112,11 +115,14 @@ FK columns of recipe ids the EDS assigned are UPDATEd.
 The example generator (in `../translator/internal/generator`) reads this
 schema through the single predefined parameterized lookup owned by the
 Translator's `detaildb` package (`../translator/internal/detaildb`,
-`SELECT arrival_rate, service_rate, run_duration, seed_policy FROM
+`SELECT arrival_rate, service_rate, run_duration FROM
 public.simulation_parameters WHERE parameterset_id = $1`) and never executes
-SQL text received in a message. The rework to the six-object schema is
-view-transparent: the lookup contract (the query text, the `parameterset_id`
-key, the four-value projection) is unchanged by construction.
+SQL text received in a message. The lookup carries only the three model
+parameters: the `scenario_seed` column stays in the view for the
+Experimental Design Service's saved-view resolution, but the Translator
+selects no seed column and the generated scenario file carries no seed copy
+(the scenario seed travels on the EDS wire and is persisted by the Scenario
+Manager).
 
 ## Lockstep with the repository-owned SQL
 

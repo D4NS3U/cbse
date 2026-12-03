@@ -15,6 +15,8 @@
 package effectivejob
 
 import (
+	"encoding/json"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -464,12 +466,14 @@ func TestBuildDoesNotMutateExperiment(t *testing.T) {
 		}},
 	}
 	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
-	if _, err := Build(BuildRequest{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest}); err != nil {
+	if _, err := Build(BuildRequest{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest,
+		RootSeed: 123456789, ScenarioSeed: 1001, ReplicationOffset: 30}); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	// The CR's template runner container must still have an empty image.
-	if c := exp.Spec.Runner.JobTemplate.Spec.Template.Spec.Containers[0]; c.Image != "" {
-		t.Fatalf("Build mutated experiment template runner image to %q", c.Image)
+	// The CR's template runner container must still have an empty image and no
+	// framework coordinate env: the builder is non-mutating.
+	if c := exp.Spec.Runner.JobTemplate.Spec.Template.Spec.Containers[0]; c.Image != "" || len(c.Env) != 0 {
+		t.Fatalf("Build mutated experiment template runner: image=%q env=%+v", c.Image, c.Env)
 	}
 	// The CR's labels must be untouched.
 	if got := exp.Spec.Runner.JobTemplate.Labels["keep"]; got != "me" {
@@ -514,5 +518,274 @@ func TestBuildImagePullSecretsSortsUnordered(t *testing.T) {
 		if ips[i].Name != w {
 			t.Fatalf("imagePullSecrets[%d] = %q, want %q", i, ips[i].Name, w)
 		}
+	}
+}
+
+// frameworkCoordEnv is the expected four framework runtime coordinate entries,
+// in the stable injection order, for the given persisted coordinates.
+func frameworkCoordEnv(rootSeed, scenarioSeed int64, offset int) []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{Name: "CBSE_ROOT_SEED", Value: strconv.FormatInt(rootSeed, 10)},
+		{Name: "CBSE_SCENARIO_SEED", Value: strconv.FormatInt(scenarioSeed, 10)},
+		{Name: "CBSE_REPLICATION_OFFSET", Value: strconv.Itoa(offset)},
+		{Name: "CBSE_COMPLETION_INDEX", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+			APIVersion: "v1",
+			FieldPath:  "metadata.annotations['batch.kubernetes.io/job-completion-index']",
+		}}},
+	}
+}
+
+// requireFrameworkCoordEnv asserts the runner container carries exactly the
+// expected user env followed by the four framework coordinates in stable
+// order, and that only the completion index uses a Downward API projection.
+func requireFrameworkCoordEnv(t *testing.T, runner *corev1.Container, userEnv []corev1.EnvVar, rootSeed, scenarioSeed int64, offset int) {
+	t.Helper()
+	want := append(append([]corev1.EnvVar{}, userEnv...), frameworkCoordEnv(rootSeed, scenarioSeed, offset)...)
+	if len(runner.Env) != len(want) {
+		t.Fatalf("runner env len = %d, want %d: %+v", len(runner.Env), len(want), runner.Env)
+	}
+	for i, w := range want {
+		if !reflect.DeepEqual(runner.Env[i], w) {
+			t.Fatalf("runner env[%d] = %+v, want %+v", i, runner.Env[i], w)
+		}
+	}
+	// The framework coordinates occupy the last four positions: the three
+	// persisted values are literals and only the completion index uses a
+	// Downward API projection.
+	framework := runner.Env[len(runner.Env)-4:]
+	for i := 0; i < 3; i++ {
+		if framework[i].ValueFrom != nil {
+			t.Fatalf("persisted coordinate %s must be a literal value, got valueFrom %+v", framework[i].Name, framework[i].ValueFrom)
+		}
+	}
+	if w := framework[3]; w.Name != "CBSE_COMPLETION_INDEX" || w.Value != "" || w.ValueFrom == nil || w.ValueFrom.FieldRef == nil {
+		t.Fatalf("completion index must be a Downward API fieldRef only: %+v", w)
+	} else if w.ValueFrom.FieldRef.APIVersion != "v1" || w.ValueFrom.FieldRef.FieldPath != "metadata.annotations['batch.kubernetes.io/job-completion-index']" {
+		t.Fatalf("completion index fieldRef = %+v, want v1 job-completion-index annotation", w.ValueFrom.FieldRef)
+	}
+}
+
+// TestBuildInjectsFrameworkCoordinatesCustomTemplate proves D2.3 on a custom
+// template: the four framework coordinates are appended after the preserved
+// user env in stable order with exact values, the completion index is the
+// only Downward API projection, and no init or sidecar container receives any
+// of the four variables.
+func TestBuildInjectsFrameworkCoordinatesCustomTemplate(t *testing.T) {
+	userEnv := []corev1.EnvVar{
+		{Name: "USER_FIRST", Value: "1"},
+		{Name: "USER_DOWNWARD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
+	}
+	tmpl := &batchv1.JobTemplateSpec{
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "runner", Env: userEnv, EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "runner-cfg"}}}}},
+					{Name: "sidecar", Image: validDigest, Env: []corev1.EnvVar{{Name: "SIDE", Value: "x"}}},
+				},
+				InitContainers: []corev1.Container{{Name: "init-setup", Image: validDigest, Env: []corev1.EnvVar{{Name: "INIT", Value: "y"}}}},
+			},
+		}},
+	}
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
+	job, err := Build(BuildRequest{Experiment: exp, ScenarioID: 9, TranslationAttempt: 2, Round: 2, NumberOfReps: 3, ContainerImage: validDigest,
+		RootSeed: 123456789, ScenarioSeed: 1001, ReplicationOffset: 30})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	runner := job.Spec.Template.Spec.Containers[0]
+	requireFrameworkCoordEnv(t, &runner, userEnv, 123456789, 1001, 30)
+	if len(runner.EnvFrom) != 1 || runner.EnvFrom[0].ConfigMapRef == nil {
+		t.Fatalf("user envFrom not preserved: %+v", runner.EnvFrom)
+	}
+
+	// The ordinary sidecar and the init container are not assigned framework
+	// stream coordinates: their env is exactly the user env, unchanged.
+	if got := job.Spec.Template.Spec.Containers[1].Env; len(got) != 1 || got[0].Name != "SIDE" {
+		t.Fatalf("sidecar env mutated: %+v", got)
+	}
+	if got := job.Spec.Template.Spec.InitContainers[0].Env; len(got) != 1 || got[0].Name != "INIT" {
+		t.Fatalf("init container env mutated: %+v", got)
+	}
+}
+
+// TestBuildDefaultAndCustomTemplateParity proves both the default and the
+// custom template receive the same four variables with the same values and
+// fieldRef.
+func TestBuildDefaultAndCustomTemplateParity(t *testing.T) {
+	tmpl := &batchv1.JobTemplateSpec{
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "runner", Env: []corev1.EnvVar{{Name: "USER", Value: "v"}}}},
+			},
+		}},
+	}
+	req := BuildRequest{Experiment: newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil),
+		ScenarioID: 3, TranslationAttempt: 1, Round: 2, NumberOfReps: 2, ContainerImage: validDigest,
+		RootSeed: 123456789, ScenarioSeed: 1001, ReplicationOffset: 30}
+	defaultJob, err := Build(req)
+	if err != nil {
+		t.Fatalf("Build default: %v", err)
+	}
+	req.Experiment = newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
+	customJob, err := Build(req)
+	if err != nil {
+		t.Fatalf("Build custom: %v", err)
+	}
+
+	want := frameworkCoordEnv(123456789, 1001, 30)
+	dEnv := defaultJob.Spec.Template.Spec.Containers[0].Env
+	cEnv := customJob.Spec.Template.Spec.Containers[0].Env
+	if len(dEnv) != len(want) {
+		t.Fatalf("default template runner env len = %d, want %d", len(dEnv), len(want))
+	}
+	// The custom template's user env precedes the identical four coordinates.
+	if len(cEnv) != len(want)+1 {
+		t.Fatalf("custom template runner env len = %d, want %d", len(cEnv), len(want)+1)
+	}
+	for i, w := range want {
+		if !reflect.DeepEqual(dEnv[i], w) || !reflect.DeepEqual(cEnv[i+1], w) {
+			t.Fatalf("coordinate mismatch at %d: default %+v custom %+v want %+v", i, dEnv[i], cEnv[i+1], w)
+		}
+	}
+}
+
+// TestBuildRoundOffsetIndependentOfRoundAndReps proves the round/job name is
+// not a seed-coordinate value: round 1 and round 2 with the same persisted
+// coordinates carry byte-identical coordinate env even though their Job
+// names differ, and a later round with cumulative offset 30 carries 30.
+func TestBuildRoundOffsetIndependentOfRoundAndReps(t *testing.T) {
+	build := func(round, reps int) *batchv1.Job {
+		job, err := Build(BuildRequest{Experiment: newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil),
+			ScenarioID: 3, TranslationAttempt: 1, Round: round, NumberOfReps: reps, ContainerImage: validDigest,
+			RootSeed: 123456789, ScenarioSeed: 1001, ReplicationOffset: 30})
+		if err != nil {
+			t.Fatalf("Build round %d: %v", round, err)
+		}
+		return job
+	}
+	r1 := build(1, 4)
+	r2 := build(2, 5)
+	if r1.Name == r2.Name {
+		t.Fatalf("round 1 and round 2 Job names collide: %q", r1.Name)
+	}
+	e1 := r1.Spec.Template.Spec.Containers[0].Env
+	e2 := r2.Spec.Template.Spec.Containers[0].Env
+	if len(e1) != 4 || len(e2) != 4 {
+		t.Fatalf("env len round1=%d round2=%d, want 4 each", len(e1), len(e2))
+	}
+	for i := range e1 {
+		if !reflect.DeepEqual(e1[i], e2[i]) {
+			t.Fatalf("coordinate env differs between rounds at %d: %+v vs %+v (names must not be coordinates)", i, e1[i], e2[i])
+		}
+	}
+	if got := e1[2]; got.Name != "CBSE_REPLICATION_OFFSET" || got.Value != "30" {
+		t.Fatalf("round-2 offset env = %+v, want CBSE_REPLICATION_OFFSET=30", got)
+	}
+}
+
+// TestBuildReplacementByteIdentical proves replacement construction for the
+// same request is byte-identical: a retry that rebuilds the effective Job from
+// the same persisted coordinates produces the same serialized manifest.
+func TestBuildReplacementByteIdentical(t *testing.T) {
+	req := func() BuildRequest {
+		return BuildRequest{Experiment: newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil),
+			ScenarioID: 4, TranslationAttempt: 2, Round: 2, NumberOfReps: 6, ContainerImage: validDigest,
+			RootSeed: 123456789, ScenarioSeed: 1001, ReplicationOffset: 30}
+	}
+	j1, err := Build(req())
+	if err != nil {
+		t.Fatalf("Build first: %v", err)
+	}
+	j2, err := Build(req())
+	if err != nil {
+		t.Fatalf("Build replacement: %v", err)
+	}
+	b1, err := json.Marshal(j1)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	b2, err := json.Marshal(j2)
+	if err != nil {
+		t.Fatalf("marshal replacement: %v", err)
+	}
+	if string(b1) != string(b2) {
+		t.Fatalf("replacement construction not byte-identical:\nfirst=%s\nreplacement=%s", b1, b2)
+	}
+}
+
+// TestBuildRejectsReservedCoordConflict proves fail-closed behavior on an
+// existing exact reserved variable, whether in the runner or in an init
+// container.
+func TestBuildRejectsReservedCoordConflict(t *testing.T) {
+	conflicts := []struct {
+		name string
+		env  corev1.EnvVar
+		init bool
+	}{
+		{name: "runner root seed", env: corev1.EnvVar{Name: "CBSE_ROOT_SEED", Value: "0"}},
+		{name: "runner scenario seed", env: corev1.EnvVar{Name: "CBSE_SCENARIO_SEED", ValueFrom: &corev1.EnvVarSource{}}},
+		{name: "runner replication offset", env: corev1.EnvVar{Name: "CBSE_REPLICATION_OFFSET", Value: "5"}},
+		{name: "runner completion index", env: corev1.EnvVar{Name: "CBSE_COMPLETION_INDEX", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.annotations['batch.kubernetes.io/job-completion-index']"}}}},
+		{name: "init container completion index", init: true, env: corev1.EnvVar{Name: "CBSE_COMPLETION_INDEX", Value: "forged"}},
+	}
+	for _, c := range conflicts {
+		t.Run(c.name, func(t *testing.T) {
+			tmpl := &batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers:     []corev1.Container{{Name: "runner"}},
+						InitContainers: []corev1.Container{{Name: "init-setup", Image: validDigest}},
+					},
+				}},
+			}
+			if c.init {
+				tmpl.Spec.Template.Spec.InitContainers[0].Env = []corev1.EnvVar{c.env}
+			} else {
+				tmpl.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{c.env}
+			}
+			exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
+			_, err := Build(BuildRequest{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest,
+				RootSeed: 1, ScenarioSeed: 1, ReplicationOffset: 0})
+			if err == nil {
+				t.Fatalf("reserved env %s accepted: want fail-closed error", c.env.Name)
+			}
+		})
+	}
+}
+
+// TestBuildRejectsNegativeSeedOrOffset proves invalid coordinate values fail
+// closed before the Job is constructed (and so before any Kubernetes create).
+func TestBuildRejectsNegativeSeedOrOffset(t *testing.T) {
+	base := BuildRequest{Experiment: newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil),
+		ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest,
+		RootSeed: 0, ScenarioSeed: 0, ReplicationOffset: 0}
+	negative := func(mutate func(*BuildRequest), what string) {
+		t.Run(what, func(t *testing.T) {
+			req := base
+			mutate(&req)
+			if _, err := Build(req); err == nil {
+				t.Fatalf("%s: expected error, got nil", what)
+			}
+		})
+	}
+	negative(func(r *BuildRequest) { r.RootSeed = -1 }, "negative root seed")
+	negative(func(r *BuildRequest) { r.ScenarioSeed = -1 }, "negative scenario seed")
+	negative(func(r *BuildRequest) { r.ReplicationOffset = -1 }, "negative replication offset")
+}
+
+// TestBuildZeroAndMaxInt64SeedsSerialize proves the persisted coordinate
+// serialization at the boundaries: zero and MaxInt64 serialize to their exact
+// decimal spellings.
+func TestBuildZeroAndMaxInt64SeedsSerialize(t *testing.T) {
+	job, err := Build(BuildRequest{Experiment: newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil),
+		ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest,
+		RootSeed: 0, ScenarioSeed: 9223372036854775807, ReplicationOffset: 0})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	env := job.Spec.Template.Spec.Containers[0].Env
+	if env[0].Value != "0" || env[1].Value != "9223372036854775807" || env[2].Value != "0" {
+		t.Fatalf("boundary serialization = %q/%q/%q, want 0/9223372036854775807/0", env[0].Value, env[1].Value, env[2].Value)
 	}
 }

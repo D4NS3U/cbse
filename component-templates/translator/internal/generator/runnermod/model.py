@@ -32,8 +32,8 @@ def run(arrival_rate, service_rate, run_duration, rng):
     """Run the single-server queue and return (completed_customers, mean_wait_time).
 
     arrival_rate, service_rate, and run_duration are positive integers; rng is a
-    local random.Random instance the caller derived from the seed policy and the
-    runtime hostname.
+    local random.Random instance the caller derived from the runtime stream's
+    effective seed.
     """
     env = simpy.Environment()
     resource = simpy.Resource(env, capacity=1)

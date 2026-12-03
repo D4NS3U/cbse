@@ -188,8 +188,28 @@ func validateContainer(container *corev1.Container, path *field.Path, kind conta
 	return errs
 }
 
-// validateEnv validates each env var: a DNS env-var name, mutual exclusion of
-// value and valueFrom, and the selected valueFrom source.
+// reservedEnvNames are the exact framework-owned environment variable names
+// the Scenario Manager injects into the regular runner container as random-
+// stream runtime coordinates. A custom template must not claim any of them in
+// any regular or init container (CBSE owns the random-stream coordinate); the
+// CBSE_ prefix alone is not reserved.
+var reservedEnvNames = map[string]struct{}{
+	"CBSE_ROOT_SEED":          {},
+	"CBSE_SCENARIO_SEED":      {},
+	"CBSE_REPLICATION_OFFSET": {},
+	"CBSE_COMPLETION_INDEX":   {},
+}
+
+// isReservedEnvName reports whether an env-var name is one of the exact
+// framework-owned random-stream coordinate names.
+func isReservedEnvName(name string) bool {
+	_, reserved := reservedEnvNames[name]
+	return reserved
+}
+
+// validateEnv validates each env var: a DNS env-var name, rejection of the
+// reserved framework coordinate names, mutual exclusion of value and
+// valueFrom, and the selected valueFrom source.
 func validateEnv(vars []corev1.EnvVar, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	for i := range vars {
@@ -199,6 +219,9 @@ func validateEnv(vars []corev1.EnvVar, path *field.Path) field.ErrorList {
 			errs = append(errs, required(itemPath.Child("name"), "name is required"))
 		} else {
 			errs = append(errs, messagesAsErrors(itemPath.Child("name"), utilvalidation.IsEnvVarName(variable.Name))...)
+			if isReservedEnvName(variable.Name) {
+				errs = append(errs, forbidden(itemPath.Child("name"), "environment variable name is reserved by the CBSE random-stream coordinate"))
+			}
 		}
 		if variable.ValueFrom != nil {
 			if variable.Value != "" {

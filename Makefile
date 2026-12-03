@@ -18,7 +18,7 @@ CBSE_REGISTRY ?=
 TEST_IMAGE_VERSION ?= $(shell date -u +%-y.%-m.%-d)
 CBSE_IMAGE_COMPONENTS ?= exop,sm,eds-mock,eds,translator,runner-base,scenario-detail-database,pps
 
-.PHONY: help test-fast test-smoke test-helm-smoke test-e2e-retained publish-test-images test-diagnose test-clean test-tools helm-tools helm-lint helm-render test-helm-chart test-helm-lifecycle helm-image-values verify-generated
+.PHONY: help test-fast test-runner-base test-smoke test-helm-smoke test-e2e-retained publish-test-images test-diagnose test-clean test-tools helm-tools helm-lint helm-render test-helm-chart test-helm-lifecycle helm-image-values verify-generated compare-seed-manifests
 
 help:
 	@echo "CBSE test commands:"
@@ -34,9 +34,11 @@ help:
 	@echo "  make test-helm-chart"
 	@echo "  make test-helm-lifecycle KUBECONFIG=/path/to/config HELM_IMAGES_ENV=/path/to/digest-images.env CBSE_EXPECTED_CONTEXT=<context>"
 	@echo "  make helm-image-values IMAGES_ENV=/path/to/digest-images.env OUTPUT=/path/to/private-values.yaml"
+	@echo "  make compare-seed-manifests MANIFEST_A=<run-a>/seed-manifest.json MANIFEST_B=<run-b>/seed-manifest.json"
 
 test-fast: verify-generated
 	$(TEST_DIR)/harness/test-harness.sh
+	$(MAKE) test-runner-base
 	$(MAKE) test-helm-chart
 	@unformatted="$$(gofmt -l $$(find experiment-operator scenario-manager component-templates/translator component-templates/post-processing-service component-templates/experimental-design-service $(TEST_DIR)/e2e -name '*.go' -type f))"; \
 	if [[ -n "$${unformatted}" ]]; then echo "Unformatted Go files:"; echo "$${unformatted}"; exit 1; fi
@@ -57,6 +59,12 @@ test-fast: verify-generated
 	cd experiment-operator && \
 	KUBEBUILDER_ASSETS="$$(./bin/setup-envtest use $$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}') --bin-dir "$(ROOT)/experiment-operator/bin" -p path)" \
 	go test ./...
+
+# Direct stdlib unit tests for the runner-base derivation facade
+# (component-templates/translator/runner-base/cbse_random.py). Runs with the
+# repository Python; needs no SimPy, Psycopg, Docker, network, or cluster.
+test-runner-base:
+	cd component-templates/translator/runner-base && python3 -m unittest -v test_cbse_random
 
 verify-generated:
 	$(MAKE) -C experiment-operator controller-gen
@@ -99,6 +107,14 @@ helm-image-values:
 	@test -n "$(IMAGES_ENV)" || { echo "IMAGES_ENV is required (digest-pinned images.env)" >&2; exit 2; }
 	@test -n "$(OUTPUT)" || { echo "OUTPUT is required (private values file destination)" >&2; exit 2; }
 	IMAGES_ENV="$(IMAGES_ENV)" OUTPUT="$(OUTPUT)" $(TEST_DIR)/harness/generate-helm-values.sh
+
+# D5 convenience: validate two runs' seed manifests against the strict
+# schema and report exit 0 only when their normalized scientific stream
+# assignments are identical (the dual-installer reproducibility comparison).
+compare-seed-manifests:
+	@test -n "$(MANIFEST_A)" || { echo "MANIFEST_A is required (first seed-manifest.json path)" >&2; exit 2; }
+	@test -n "$(MANIFEST_B)" || { echo "MANIFEST_B is required (second seed-manifest.json path)" >&2; exit 2; }
+	python3 $(TEST_DIR)/harness/compare-seed-manifests.py compare "$(MANIFEST_A)" "$(MANIFEST_B)"
 
 publish-test-images:
 	@test -n "$(CBSE_REGISTRY)" || { echo "CBSE_REGISTRY is required (environment-provided; see docs/CBSE_TESTING_GUIDE.md)" >&2; exit 2; }

@@ -16,9 +16,11 @@
 // Scenario Result Database client. It owns the mounted connection Secret
 // parsing (host, port, dbname, user, password — always sslmode=disable, no
 // sslmode key), the single schema-qualified parameterized-free SQL statement
-// that selects a scenario's result rows, the 30-second statement timeout, and
-// the extraction of the mean_wait_time observations from the runner's JSONB
-// result records.
+// that selects a scenario's cumulative attempt rows across every completed
+// Job/wave, the 30-second statement timeout, and the typed attempt record
+// (row identity, global replication index, complete JSONB payload) that the
+// evaluation package normalizes into logical observations before KPI
+// extraction.
 //
 // The PPS is the sole Result DB reader and only ever issues SELECTs: it
 // never writes the Result DB and never touches the Core DB.
@@ -33,11 +35,8 @@
 package resultdb
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -157,16 +156,26 @@ type Connector interface {
 	Connect(ctx context.Context, host string, port int32, user, password, dbname string) (Conn, error)
 }
 
+// Attempt is one stored execution attempt of the scenario's result table:
+// the row identity, the global replication index, and the complete JSONB
+// payload.
+type Attempt struct {
+	// ID is the row identity (BIGSERIAL). It orders and audits attempts;
+	// it is never a statistical identity or a winner-selection rule.
+	ID int64
+	// ReplicationIndex is the global replication index the runner
+	// persisted (>= 0); it is the logical identity of the observation.
+	ReplicationIndex int64
+	// Result is the attempt's complete JSONB payload, verbatim.
+	Result []byte
+}
+
 // FetchResult is the validated observation set of a successful fetch.
 type FetchResult struct {
-	// Values are the finite mean_wait_time observations, one per usable
-	// result row, in row order.
-	Values []float64
-	// Malformed counts the result rows whose mean_wait_time was missing,
-	// non-numeric, or non-finite; they are included in no computation.
-	Malformed int
-	// Rows is the total number of result rows selected.
-	Rows int
+	// Attempts are every stored execution attempt of the scenario across
+	// all completed Jobs/waves (the cumulative sample), in exact
+	// (replication_index ASC, id ASC) order.
+	Attempts []Attempt
 }
 
 // statementTimeout is the per-statement timeout applied before the result
@@ -180,14 +189,19 @@ func ResultTableName(scenarioID int64) string {
 	return fmt.Sprintf("scenario_%d_results", scenarioID)
 }
 
-// Fetch reads all result rows of the scenario's result table from the
-// Scenario Result Database and extracts the mean_wait_time observations. It
-// connects through the supplied connector (the mounted Secret's endpoint),
-// sets the 30-second statement timeout, selects the JSONB result records
-// (SELECT result FROM public.scenario_<id>_results), and extracts the
-// finite-float mean_wait_time values. A row with a missing, non-numeric, or
-// non-finite mean_wait_time is skipped and counted as malformed. An empty
-// table returns a zero-row result without error.
+// Fetch reads every stored execution attempt of the scenario's result table
+// from the Scenario Result Database, cumulatively across all completed
+// Jobs/waves (it never filters to the most recently finished Job or current
+// round). It connects through the supplied connector (the mounted Secret's
+// endpoint), sets the 30-second statement timeout, and selects the attempt
+// identity and logical identity with
+//
+//	SELECT id, replication_index, result
+//	FROM public.scenario_<id>_results
+//	ORDER BY replication_index ASC, id ASC
+//
+// exposing the typed attempt records to the evaluation package. An empty
+// table returns an empty-attempt result without error.
 func Fetch(ctx context.Context, ep DatabaseConfig, scenarioID int64, connector Connector) (FetchResult, error) {
 	if scenarioID <= 0 {
 		return FetchResult{}, fmt.Errorf("result db fetch: scenario id %d must be > 0", scenarioID)
@@ -202,59 +216,24 @@ func Fetch(ctx context.Context, ep DatabaseConfig, scenarioID int64, connector C
 		return FetchResult{}, fmt.Errorf("result db set statement_timeout: %w", err)
 	}
 
-	sql := "SELECT result FROM " + "public." + ResultTableName(scenarioID)
+	sql := "SELECT id, replication_index, result FROM " + "public." + ResultTableName(scenarioID) +
+		" ORDER BY replication_index ASC, id ASC"
 	rows, err := conn.Query(ctx, sql)
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("result db query: %w", err)
 	}
 	defer rows.Close()
 
-	res := FetchResult{Values: []float64{}}
+	res := FetchResult{Attempts: []Attempt{}}
 	for rows.Next() {
-		var record []byte
-		if err := rows.Scan(&record); err != nil {
+		var attempt Attempt
+		if err := rows.Scan(&attempt.ID, &attempt.ReplicationIndex, &attempt.Result); err != nil {
 			return FetchResult{}, fmt.Errorf("result db scan: %w", err)
 		}
-		res.Rows++
-		v, ok := extractMeanWaitTime(record)
-		if !ok {
-			res.Malformed++
-			continue
-		}
-		res.Values = append(res.Values, v)
+		res.Attempts = append(res.Attempts, attempt)
 	}
 	if err := rows.Err(); err != nil {
 		return FetchResult{}, fmt.Errorf("result db rows: %w", err)
 	}
 	return res, nil
-}
-
-// resultRecord is the subset of the runner's JSONB result record the PPS
-// reads. mean_wait_time is the reference KPI; the remaining fields are the
-// baked scenario parameters and secondary metrics, which the PPS ignores.
-type resultRecord struct {
-	MeanWaitTime json.RawMessage `json:"mean_wait_time"`
-}
-
-// extractMeanWaitTime extracts the finite-float mean_wait_time value from a
-// runner JSONB result record. It reports false for a record that is not a
-// JSON object, that lacks mean_wait_time or carries JSON null, whose
-// mean_wait_time is not a JSON number, or whose numeric value is not finite.
-func extractMeanWaitTime(record []byte) (float64, bool) {
-	var rec resultRecord
-	if err := json.Unmarshal(record, &rec); err != nil {
-		return 0, false
-	}
-	raw := bytes.TrimSpace(rec.MeanWaitTime)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return 0, false // key absent or JSON null
-	}
-	var v float64
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return 0, false // not a JSON number
-	}
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, false
-	}
-	return v, true
 }
