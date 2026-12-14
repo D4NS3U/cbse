@@ -29,7 +29,16 @@ Kubernetes ≥1.30, alpha4, both installers. Preserve the existing image-only wi
 
 Follow root `AGENTS.md` and `MANAGER.md`; normative specs are read-only to workers. Do not log file bodies, credentials or private infrastructure. Translator ready redelivery must replay the same image reference **and** file data without rebuilding or regenerating a different result. No insecure registry flags, mutable image tags, widened template permissions or `go work sync`. No worker may weaken a test or implement beyond its assigned paths; stop and ask on unresolved contradictions.
 
-## Proposed slices (expand after decisions)
+## Draft implementation slices
+
+| Slice | Depends on |
+|---|---|
+| [A1 — Recipe and accepted outcome](slices/A1-recipe-and-accepted-outcome.md) | Agreed wire, size and schema contracts |
+| [A2 — ConfigMap and Job](slices/A2-configmap-and-job.md) | A1; runner file contract shared with A3 |
+| [A3 — Translator generation and replay](slices/A3-translator-generation-and-replay.md) | A1; runner file contract shared with A2 |
+| [A4 — Acceptance and documentation](slices/A4-acceptance-and-documentation.md) | A2 and A3 |
+
+Scope summary:
 
 1. **EDS recipe, wire and persistence:** expose mode at EDS recipe creation, carry it in SM's translation request, test all three modes end to end through recipe decoding, and define shared examples and strict decoders, attempt-guarded accept/store/load, schema compatibility and DB-backed stale/duplicate tests. Confirm old image-only producers remain valid.
 2. **Runner and workload contract (after 1):** resolve the existing base digest for ConfigMap-only and define its startup, mount and Secret boundary; SM ConfigMap reconciliation, Job Builder, scoped RBAC in both installers and cleanup. Exercise collisions and a restart between ConfigMap and Job creation.
