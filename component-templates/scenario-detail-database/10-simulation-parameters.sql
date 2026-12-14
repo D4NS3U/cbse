@@ -20,7 +20,12 @@
 -- The Experimental Design Service's write surface is exactly the entry
 -- tables and recipes: it assigns new ids >= 5 and upserts its own rows
 -- (live locators) in one transaction. Baseline ids 1-4 are read-only in all
--- five tables; they remain the reference baseline.
+-- five tables; they remain the reference baseline. The recipes table carries
+-- the per-recipe artifact output mode (image, configmap, or both) with the
+-- legacy image default: the EDS emits recipe_info.artifact_mode explicitly
+-- for new recipes, and an absent value on the wire means image for legacy
+-- producers. There is no in-place migration for a pre-artifact_mode
+-- recipes table; fresh installs only.
 --
 -- The view is the renamed model-parameter view: it projects
 -- (parameterset_id, arrival_rate, service_rate, run_duration,
@@ -40,7 +45,8 @@ CREATE TABLE IF NOT EXISTS public.recipes (
     arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),
     service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),
     run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),
-    scenario_seed_id  BIGINT NOT NULL REFERENCES public.scenario_seed(id)
+    scenario_seed_id  BIGINT NOT NULL REFERENCES public.scenario_seed(id),
+    artifact_mode TEXT NOT NULL DEFAULT 'image' CHECK (artifact_mode IN ('image', 'configmap', 'both'))
 );
 CREATE OR REPLACE VIEW public.simulation_parameters AS
     SELECT r.parameterset_id,

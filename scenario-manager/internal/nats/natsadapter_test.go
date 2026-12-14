@@ -28,6 +28,7 @@ import (
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/persistence"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/subject"
+	natsgo "github.com/nats-io/nats.go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -147,7 +148,7 @@ func batchPayload(project string, reps int) []byte {
 	batch := communication.ScenarioBatch{
 		BatchID:   "b1",
 		Project:   project,
-		Scenarios: []communication.ScenarioRecord{{Priority: 1, NumberOfReps: reps}},
+		Scenarios: []communication.ScenarioRecord{{Priority: 1, NumberOfReps: reps, RecipeInfo: json.RawMessage(`{"parameterset_id":5}`), ScenarioSeed: 7001}},
 	}
 	data, _ := json.Marshal(batch)
 	return data
@@ -166,7 +167,7 @@ func finalBatchWithScenariosPayload(project string, reps int) []byte {
 	batch := communication.ScenarioBatch{
 		BatchID:   "fin",
 		Project:   project,
-		Scenarios: []communication.ScenarioRecord{{Priority: 1, NumberOfReps: reps}},
+		Scenarios: []communication.ScenarioRecord{{Priority: 1, NumberOfReps: reps, RecipeInfo: json.RawMessage(`{"parameterset_id":5}`), ScenarioSeed: 7001}},
 		Final:     true,
 	}
 	data, _ := json.Marshal(batch)
@@ -506,7 +507,7 @@ func TestEDSBatchFinalizationOnlyBatchRegistersAndMarks(t *testing.T) {
 // scenario_seed wire form can be shaped exactly (missing, null, string,
 // fractional, negative, or out-of-range).
 func rawBatchPayload(project string, scenarioSeedJSON string) []byte {
-	scenario := `{"priority":1,"number_of_reps":10`
+	scenario := `{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5}`
 	if scenarioSeedJSON != "" {
 		scenario += `,"scenario_seed":` + scenarioSeedJSON
 	}
@@ -807,6 +808,167 @@ func TestTranslatorReadyMalformedPayloadPoisonACK(t *testing.T) {
 	}
 	if rr.called {
 		t.Fatal("malformed payload must not invoke the handler")
+	}
+}
+
+// TestTranslatorReadyDecodesConfigMap proves the optional flat configmap
+// object is decoded into the ready message (and that a nested value is poison
+// before any handler runs).
+func TestTranslatorReadyDecodesConfigMap(t *testing.T) {
+	k8s := fakeK8s(t, phaseExperiment("ns", "proj", lifecycle.PhaseInProgress))
+	a, _, _, rr := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c := NewTranslatorReadyConsumer(a)
+
+	decision, err := c.handleTranslatorReady(context.Background(), subject.TranslatorReadySubject("ns", "proj", "7"),
+		[]byte(`{"translation_attempt":1,"container_image":"","configmap":{"run.sh":"#!/bin/sh\necho run"}}`), a.readyHandler)
+	if err != nil || decision != decisionACK {
+		t.Fatalf("decision=%v err=%v; want ACK nil", decision, err)
+	}
+	if !rr.called || rr.msg.ConfigMap == nil || rr.msg.ConfigMap["run.sh"] != "#!/bin/sh\necho run" {
+		t.Fatalf("configmap not carried: %+v", rr.msg.ConfigMap)
+	}
+
+	// A nested value is not a flat string map: strict decode fails (poison,
+	// handler not invoked).
+	a2, _, _, rr2 := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c2 := NewTranslatorReadyConsumer(a2)
+	decision2, _ := c2.handleTranslatorReady(context.Background(), subject.TranslatorReadySubject("ns", "proj", "7"),
+		[]byte(`{"translation_attempt":1,"container_image":"","configmap":{"a":{"b":"c"}}}`), a2.readyHandler)
+	if decision2 != decisionACK || rr2.called {
+		t.Fatalf("nested configmap: decision=%v called=%v; want ACK poison", decision2, rr2.called)
+	}
+}
+
+// TestTranslatorReadyOversizedPayloadIsPoison proves the serialized-ready
+// envelope limit rejects an oversized message before any decode or handler.
+func TestTranslatorReadyOversizedPayloadIsPoison(t *testing.T) {
+	k8s := fakeK8s(t, phaseExperiment("ns", "proj", lifecycle.PhaseInProgress))
+	a, _, _, rr := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c := NewTranslatorReadyConsumer(a)
+	c.envelopeLimit = 64 // tiny limit for the test
+
+	// A payload larger than the 64-byte limit (the image digest padding
+	// pushes it over).
+	payload := `{"translation_attempt":1,"container_image":"` + strings.Repeat("a", 100) + `"}`
+	decision, _ := c.handleTranslatorReady(context.Background(), subject.TranslatorReadySubject("ns", "proj", "7"),
+		[]byte(payload), a.readyHandler)
+	if decision != decisionACK {
+		t.Fatalf("decision = %v; want ACK (poison)", decision)
+	}
+	if rr.called {
+		t.Fatal("oversized payload must not invoke the handler")
+	}
+}
+
+// TestEffectiveReadyEnvelopeLimit pins the lower-limit-wins rule: the broker
+// limit wins when positive and below the canonical 1 MiB; absent (0) or
+// higher broker limits keep the canonical.
+func TestEffectiveReadyEnvelopeLimit(t *testing.T) {
+	if got := EffectiveReadyEnvelopeLimit(0); got != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("absent broker limit = %d; want canonical %d", got, ReadyEnvelopeLimitCanonical)
+	}
+	if got := EffectiveReadyEnvelopeLimit(1048577); got != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("higher broker limit = %d; want canonical", got)
+	}
+	if got := EffectiveReadyEnvelopeLimit(1048576); got != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("equal broker limit = %d; want canonical (inclusive)", got)
+	}
+	if got := EffectiveReadyEnvelopeLimit(1024); got != 1024 {
+		t.Fatalf("lower broker limit = %d; want 1024", got)
+	}
+}
+
+// limitJS wraps a nil natsgo.JetStreamContext, overriding only StreamInfo so
+// resolveEnvelopeLimit can read a configured broker/stream MaxMsgSize without
+// a live broker. Any other method would panic if called (none are).
+type limitJS struct {
+	natsgo.JetStreamContext
+	info *natsgo.StreamInfo
+}
+
+func (l *limitJS) StreamInfo(string, ...natsgo.JSOpt) (*natsgo.StreamInfo, error) {
+	if l.info == nil {
+		return nil, natsgo.ErrStreamNotFound
+	}
+	return l.info, nil
+}
+
+// TestReadyConsumerResolvesBrokerLimit proves the consumer refines its
+// serialized-ready envelope limit from the reconciled stream configuration:
+// a lower configured MaxMsgSize wins, an unset (0) keeps the canonical.
+func TestReadyConsumerResolvesBrokerLimit(t *testing.T) {
+	// Lower broker limit wins.
+	aLow := &Adapters{js: &limitJS{info: &natsgo.StreamInfo{Config: natsgo.StreamConfig{MaxMsgSize: 2048}}}}
+	cLow := NewTranslatorReadyConsumer(aLow)
+	if err := cLow.resolveEnvelopeLimit(); err != nil {
+		t.Fatalf("resolveEnvelopeLimit: %v", err)
+	}
+	if cLow.envelopeLimit != 2048 {
+		t.Fatalf("lower broker limit: envelopeLimit = %d; want 2048", cLow.envelopeLimit)
+	}
+
+	// Unset broker limit keeps the canonical.
+	aNone := &Adapters{js: &limitJS{info: &natsgo.StreamInfo{Config: natsgo.StreamConfig{MaxMsgSize: 0}}}}
+	cNone := NewTranslatorReadyConsumer(aNone)
+	if err := cNone.resolveEnvelopeLimit(); err != nil {
+		t.Fatalf("resolveEnvelopeLimit: %v", err)
+	}
+	if cNone.envelopeLimit != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("unset broker limit: envelopeLimit = %d; want canonical", cNone.envelopeLimit)
+	}
+
+	// A missing stream is an error (the stream is reconciled at startup).
+	aMissing := &Adapters{js: &limitJS{}}
+	cMissing := NewTranslatorReadyConsumer(aMissing)
+	if err := cMissing.resolveEnvelopeLimit(); err == nil {
+		t.Fatal("missing stream: want an error")
+	}
+}
+
+// TestTranslatorReadyCanonicalEnvelopeBoundaries proves the canonical
+// serialized-ready envelope limit boundary with JSON escaping in the payload:
+// exactly 1,048,576 wire bytes is accepted, one byte over is rejected before
+// any decode or handler invocation.
+func TestTranslatorReadyCanonicalEnvelopeBoundaries(t *testing.T) {
+	k8s := fakeK8s(t, phaseExperiment("ns", "proj", lifecycle.PhaseInProgress))
+	a, _, _, rr := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c := NewTranslatorReadyConsumer(a)
+
+	prefix := `{"translation_attempt":1,"container_image":"`
+	suffix := `"}`
+	limit := ReadyEnvelopeLimitCanonical
+	// Padding units of a\" (3 wire bytes each, one escaped quote) so the
+	// boundary exercises JSON escaping inside the serialized envelope.
+	units := (limit - len(prefix) - len(suffix)) / 3
+	build := func(extra int) []byte {
+		b := make([]byte, 0, limit+extra)
+		b = append(b, prefix...)
+		for i := 0; i < units; i++ {
+			b = append(b, 'a', '\\', '"')
+		}
+		for i := 0; i < extra; i++ {
+			b = append(b, 'a')
+		}
+		b = append(b, suffix...)
+		return b
+	}
+
+	if got := len(build(0)); got != limit {
+		t.Fatalf("boundary payload = %d bytes; want exactly %d (unit arithmetic off)", got, limit)
+	}
+	decision, err := c.handleTranslatorReady(context.Background(), subject.TranslatorReadySubject("ns", "proj", "7"), build(0), a.readyHandler)
+	if err != nil || decision != decisionACK || !rr.called {
+		t.Fatalf("exactly-at-limit: decision=%v err=%v called=%v; want ACK and handler", decision, err, rr.called)
+	}
+
+	a2, _, _, rr2 := testAdapters(t, k8s, nil, communication.TranslatorReadyHandled)
+	c2 := NewTranslatorReadyConsumer(a2)
+	if got := len(build(1)); got != limit+1 {
+		t.Fatalf("boundary payload = %d bytes; want %d (unit arithmetic off)", got, limit+1)
+	}
+	decision2, _ := c2.handleTranslatorReady(context.Background(), subject.TranslatorReadySubject("ns", "proj", "7"), build(1), a2.readyHandler)
+	if decision2 != decisionACK || rr2.called {
+		t.Fatalf("one-over-limit: decision=%v called=%v; want ACK poison, no handler", decision2, rr2.called)
 	}
 }
 

@@ -203,12 +203,13 @@ func UpdateScenarioComputedRepsForRound(ctx context.Context, db DB, scenarioID, 
 
 // RunnerStartProjection is the DB projection the runner-start reconciler loads
 // for one StartingRunners scenario. It carries the persisted runner digest
-// (container_image), the requested and computed repetition counts, the
-// current runner round and the round's requested count (round_reps is the
-// Job's completion count; round 1 equals number_of_reps), the translation
-// attempt, the static project identity needed to read the live
-// experiment from Kubernetes, and the two replication seed coordinates:
-// RootSeed from project.root_seed and ScenarioSeed from
+// (container_image), the accepted configmap file data (ConfigMap; nil means
+// the row stored SQL NULL and no ConfigMap is materialized), the requested and
+// computed repetition counts, the current runner round and the round's
+// requested count (round_reps is the Job's completion count; round 1 equals
+// number_of_reps), the translation attempt, the static project identity needed
+// to read the live experiment from Kubernetes, and the two replication seed
+// coordinates: RootSeed from project.root_seed and ScenarioSeed from
 // scenario_status.scenario_seed through the existing project join. The
 // seeds are persisted scientific identity, not runtime configuration: they
 // are never stored in the status subresource, labels, annotations, NATS
@@ -222,6 +223,7 @@ type RunnerStartProjection struct {
 	Round                int
 	RoundReps            int
 	ContainerImage       string
+	ConfigMap            []byte
 	ProjectNamespace     string
 	ProjectName          string
 	RootSeed             int64
@@ -239,7 +241,8 @@ func LoadRunnerStartProjection(ctx context.Context, db DB, scenarioID int) (*Run
 	query := fmt.Sprintf(`
 		SELECT s.id, s.translation_attempts, s.number_of_reps, s.number_of_computed_reps,
 			s.runner_round, s.round_reps,
-			COALESCE(s.container_image, ''), p.project_namespace, p.project_name,
+			COALESCE(s.container_image, ''), s.configmap,
+			p.project_namespace, p.project_name,
 			p.root_seed, s.scenario_seed
 		FROM %s s
 		JOIN %s p ON p.id = s.project_id
@@ -250,7 +253,8 @@ func LoadRunnerStartProjection(ctx context.Context, db DB, scenarioID int) (*Run
 	err := db.QueryRowContext(ctx, query, scenarioID, ScenarioStateStartingRunners).Scan(
 		&pr.ID, &pr.TranslationAttempt, &pr.NumberOfReps, &pr.NumberOfComputedReps,
 		&pr.Round, &pr.RoundReps,
-		&containerImage, &pr.ProjectNamespace, &pr.ProjectName,
+		&containerImage, &pr.ConfigMap,
+		&pr.ProjectNamespace, &pr.ProjectName,
 		&pr.RootSeed, &pr.ScenarioSeed,
 	)
 	if err != nil {

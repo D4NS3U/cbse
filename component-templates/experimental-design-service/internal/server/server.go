@@ -132,13 +132,16 @@ type designEntry struct {
 }
 
 // designRecipe is one in-memory recipe locator row. ScenarioSeedID is int64:
-// the scenario_seed entry table's id column is BIGINT.
+// the scenario_seed entry table's id column is BIGINT. ArtifactMode is the
+// recipe's resolved artifact output mode (always one of image, configmap,
+// both; an omitted API field resolves to image at creation).
 type designRecipe struct {
 	ParametersetID int
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
 	ScenarioSeedID int64
+	ArtifactMode   string
 }
 
 // designScenario is one in-memory scenario bound to a recipe in this
@@ -193,11 +196,12 @@ type entryJSON struct {
 }
 
 type recipeJSON struct {
-	ParametersetID int   `json:"parameterset_id"`
-	ArrivalRateID  int   `json:"arrival_rate_id"`
-	ServiceRateID  int   `json:"service_rate_id"`
-	RunDurationID  int   `json:"run_duration_id"`
-	ScenarioSeedID int64 `json:"scenario_seed_id"`
+	ParametersetID int    `json:"parameterset_id"`
+	ArrivalRateID  int    `json:"arrival_rate_id"`
+	ServiceRateID  int    `json:"service_rate_id"`
+	RunDurationID  int    `json:"run_duration_id"`
+	ScenarioSeedID int64  `json:"scenario_seed_id"`
+	ArtifactMode   string `json:"artifact_mode"`
 }
 
 type scenarioJSON struct {
@@ -314,6 +318,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 			ServiceRateID:  rc.ServiceRateID,
 			RunDurationID:  rc.RunDurationID,
 			ScenarioSeedID: rc.ScenarioSeedID,
+			ArtifactMode:   rc.ArtifactMode,
 		})
 	}
 	st.Design.Scenarios = make([]scenarioJSON, 0, len(a.scenarios))
@@ -386,18 +391,26 @@ func (a *App) handleAddEntry(w http.ResponseWriter, r *http.Request) {
 // ---- POST /api/recipes ----
 
 type addRecipeBody struct {
-	ArrivalRateID  int   `json:"arrival_rate_id"`
-	ServiceRateID  int   `json:"service_rate_id"`
-	RunDurationID  int   `json:"run_duration_id"`
-	ScenarioSeedID int64 `json:"scenario_seed_id"`
+	ArrivalRateID  int             `json:"arrival_rate_id"`
+	ServiceRateID  int             `json:"service_rate_id"`
+	RunDurationID  int             `json:"run_duration_id"`
+	ScenarioSeedID int64           `json:"scenario_seed_id"`
+	ArtifactMode   json.RawMessage `json:"artifact_mode"`
 }
 
 // handleAddRecipe assigns the next parameterset_id and adds the in-memory
 // recipe locator row. Every FK must reference an entry assigned in this
-// process (per parameter).
+// process (per parameter). The optional artifact_mode resolves to image when
+// omitted and is refused when present but invalid (an explicit null, a
+// non-string, or an unknown string is a 400 — never a default).
 func (a *App) handleAddRecipe(w http.ResponseWriter, r *http.Request) {
 	var body addRecipeBody
 	if err := decodeBody(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	mode, err := wire.DecodeRecipeArtifactMode(body.ArtifactMode)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -438,6 +451,7 @@ func (a *App) handleAddRecipe(w http.ResponseWriter, r *http.Request) {
 		ServiceRateID:  body.ServiceRateID,
 		RunDurationID:  body.RunDurationID,
 		ScenarioSeedID: body.ScenarioSeedID,
+		ArtifactMode:   mode,
 	})
 	a.dirty = true
 	a.mu.Unlock()
@@ -543,6 +557,7 @@ func (a *App) handleSave(w http.ResponseWriter, r *http.Request) {
 			ServiceRateID:  rc.ServiceRateID,
 			RunDurationID:  rc.RunDurationID,
 			ScenarioSeedID: rc.ScenarioSeedID,
+			ArtifactMode:   rc.ArtifactMode,
 		})
 	}
 	a.mu.Unlock()
@@ -637,6 +652,10 @@ func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	a.mu.Lock()
 	records := make([]wire.ScenarioRecord, 0, len(deltas))
+	modes := make(map[int]string, len(a.recipes))
+	for _, rc := range a.recipes {
+		modes[rc.ParametersetID] = rc.ArtifactMode
+	}
 	for _, d := range deltas {
 		seed, ok := seeds[d.psid]
 		if !ok {
@@ -648,7 +667,7 @@ func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
 		records = append(records, wire.ScenarioRecord{
 			Priority:         a.scenarios[d.scenarioIdx].Priority,
 			NumberOfReps:     a.scenarios[d.scenarioIdx].NumberOfReps,
-			RecipeInfo:       wire.RecipeInfo{ParametersetID: d.psid},
+			RecipeInfo:       wire.RecipeInfo{ParametersetID: d.psid, ArtifactMode: modes[d.psid]},
 			ScenarioSeed:     seed,
 			ConfidenceMetric: a.scenarios[d.scenarioIdx].ConfidenceMetric,
 		})

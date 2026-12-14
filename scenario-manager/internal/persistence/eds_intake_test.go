@@ -71,19 +71,28 @@ func TestMarkScenarioStartingRunnersValidation(t *testing.T) {
 	ctx := context.Background()
 	var db DB
 
-	if _, err := MarkScenarioStartingRunners(ctx, db, 0, "repo@sha256:abc"); err == nil {
+	if _, err := MarkScenarioStartingRunners(ctx, db, 0, 1, "repo@sha256:abc", nil); err == nil {
 		t.Fatal("zero id: want error")
 	}
-	if _, err := MarkScenarioStartingRunners(ctx, db, -1, "repo@sha256:abc"); err == nil {
+	if _, err := MarkScenarioStartingRunners(ctx, db, -1, 1, "repo@sha256:abc", nil); err == nil {
 		t.Fatal("negative id: want error")
 	}
-	if _, err := MarkScenarioStartingRunners(ctx, db, 1, ""); err == nil {
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, 0, "repo@sha256:abc", nil); err == nil {
+		t.Fatal("zero attempt: want error")
+	}
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, -1, "repo@sha256:abc", nil); err == nil {
+		t.Fatal("negative attempt: want error")
+	}
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, 1, "", nil); err == nil {
 		t.Fatal("empty container image: want error")
 	}
-	if _, err := MarkScenarioStartingRunners(ctx, db, 1, "   "); err == nil {
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, 1, "   ", nil); err == nil {
 		t.Fatal("blank container image: want error")
 	}
-	if _, err := MarkScenarioStartingRunners(ctx, db, 1, "repo@sha256:abc"); err == nil {
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, 1, "repo@sha256:abc", nil); err == nil {
 		t.Fatal("valid args with nil db: want error")
+	}
+	if _, err := MarkScenarioStartingRunners(ctx, db, 1, 1, "repo@sha256:abc", []byte(`{"a":"b"}`)); err == nil {
+		t.Fatal("valid args with configmap and nil db: want error")
 	}
 }
