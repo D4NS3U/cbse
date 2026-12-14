@@ -109,20 +109,31 @@ func InsertScenarioBatch(ctx context.Context, db DB, namespace, project string, 
 }
 
 // MarkScenarioStartingRunners applies the guarded Scheduled -> StartingRunners
-// transition and records the Translator-produced runner image digest. It is
-// the persistence backing for the Translator-ready handler: only a row that is
-// currently Scheduled AND has a non-null translation_request_published_at (the
-// request was durably accepted by the transport) may advance. A false result
-// means the row was no longer an eligible Scheduled attempt (already advanced,
-// cancelled back to Created, failed, or stale): the caller treats the ready
-// message as handled without a transition.
+// transition and records the accepted translation outcome: the effective
+// runner image digest and the nullable configmap file data. It is the
+// persistence backing for the Translator-ready handler: only a row that is
+// currently Scheduled for the EXACT translation attempt AND has a non-null
+// translation_request_published_at (the request was durably accepted by the
+// transport) may advance. The accepted digest, the configmap JSONB, and the
+// state transition land in the same guarded update, so an obsolete or
+// duplicate ready can never replace either artifact of the first accepted
+// outcome. A false result means the row was no longer an eligible Scheduled
+// attempt for the exact attempt (already advanced, cancelled back to
+// Created, failed, or stale): the caller treats the ready message as handled
+// without a transition.
 //
 // containerImage must be non-empty; the communication-layer adapter validates
-// the digest shape before this call. The transition sets updated_at = NOW()
-// and leaves the two publication timestamps intact for audit.
-func MarkScenarioStartingRunners(ctx context.Context, db DB, scenarioID int, containerImage string) (bool, error) {
+// the digest shape before this call (for the ConfigMap-only recipe the
+// handler resolves the effective image from spec.translator.baseimage). A nil
+// configMap stores SQL NULL (no mount); a non-nil configMap stores the
+// validated accepted file data as JSONB. The transition sets updated_at =
+// NOW() and leaves the two publication timestamps intact for audit.
+func MarkScenarioStartingRunners(ctx context.Context, db DB, scenarioID, attempt int, containerImage string, configMap []byte) (bool, error) {
 	if scenarioID <= 0 {
 		return false, errPositiveID
+	}
+	if attempt <= 0 {
+		return false, errPositiveAttempt
 	}
 	if strings.TrimSpace(containerImage) == "" {
 		return false, fmt.Errorf("container image must not be empty")
@@ -132,16 +143,22 @@ func MarkScenarioStartingRunners(ctx context.Context, db DB, scenarioID int, con
 	}
 
 	table := ScenarioStatusTable()
+	var configMapArg interface{}
+	if configMap != nil {
+		configMapArg = configMap
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET state = $2,
 			container_image = $3,
+			configmap = $4,
 			updated_at = NOW()
 		WHERE id = $1
-			AND state = $4
+			AND state = $5
+			AND translation_attempts = $6
 			AND translation_request_published_at IS NOT NULL`,
 		table)
-	res, err := db.ExecContext(ctx, query, scenarioID, ScenarioStateStartingRunners, containerImage, ScenarioStateScheduled)
+	res, err := db.ExecContext(ctx, query, scenarioID, ScenarioStateStartingRunners, containerImage, configMapArg, ScenarioStateScheduled, attempt)
 	if err != nil {
 		return false, fmt.Errorf("mark scenario %d starting runners: %w", scenarioID, err)
 	}

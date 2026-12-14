@@ -44,6 +44,111 @@ const (
 	MaxReps = 100000
 )
 
+// Artifact output mode values carried by recipe_info.artifact_mode. A new
+// EDS recipe emits the mode explicitly; an absent field means image for
+// legacy recipes (an explicit null, a non-string, and an unknown string are
+// never a default).
+const (
+	// ArtifactModeImage requests only the Translator-generated runner image.
+	ArtifactModeImage = "image"
+	// ArtifactModeConfigMap requests only the accepted ConfigMap file data
+	// (the effective runner image is the experiment base digest).
+	ArtifactModeConfigMap = "configmap"
+	// ArtifactModeBoth requests the accepted runner image and the ConfigMap
+	// file data.
+	ArtifactModeBoth = "both"
+)
+
+// resolveArtifactModeMode resolves one artifact_mode wire value from its raw
+// JSON form: the value must be a string of the three-value domain.
+func resolveArtifactModeMode(raw json.RawMessage) (string, error) {
+	if string(raw) == "null" {
+		return "", fmt.Errorf("recipe_info.artifact_mode must be one of %q, %q, %q (an explicit null is not an omission)", ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth)
+	}
+	var mode string
+	if err := json.Unmarshal(raw, &mode); err != nil {
+		return "", fmt.Errorf("recipe_info.artifact_mode must be a JSON string: %v", err)
+	}
+	switch mode {
+	case ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth:
+		return mode, nil
+	}
+	return "", fmt.Errorf("recipe_info.artifact_mode %q must be one of %q, %q, %q", mode, ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth)
+}
+
+// validateRecipeInfo applies the strict reference-recipe intake contract to a
+// decoded scenario record's recipe_info: exactly one JSON object carrying a
+// positive integer parameterset_id and — when present — a valid
+// artifact_mode. The Scenario Manager validates the reference locator's
+// shape; it does not interpret the model parameters the locator addresses.
+// Any violation is ErrBatchValidation (permanent poison: the caller ACKs the
+// delivery and inserts no rows).
+func validateRecipeInfo(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return fmt.Errorf("%w: recipe_info is missing or null", ErrBatchValidation)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return fmt.Errorf("%w: recipe_info is not a JSON object: %v", ErrBatchValidation, err)
+	}
+	for k := range fields {
+		switch k {
+		case "parameterset_id", "artifact_mode":
+		default:
+			return fmt.Errorf("%w: recipe_info unknown field %q", ErrBatchValidation, k)
+		}
+	}
+	psRaw, ok := fields["parameterset_id"]
+	if !ok {
+		return fmt.Errorf("%w: recipe_info missing parameterset_id", ErrBatchValidation)
+	}
+	var parametersetID int
+	if err := json.Unmarshal(psRaw, &parametersetID); err != nil {
+		return fmt.Errorf("%w: recipe_info.parameterset_id is not an integer: %v", ErrBatchValidation, err)
+	}
+	if parametersetID <= 0 {
+		return fmt.Errorf("%w: recipe_info.parameterset_id %d must be positive", ErrBatchValidation, parametersetID)
+	}
+	if modeRaw, ok := fields["artifact_mode"]; ok {
+		if _, err := resolveArtifactModeMode(modeRaw); err != nil {
+			return fmt.Errorf("%w: %v", ErrBatchValidation, err)
+		}
+	}
+	return nil
+}
+
+// RecipeInfoArtifactMode resolves the artifact output mode from a persisted
+// recipe_info value (the ready workflow reads the requested mode from the
+// row, never inferring it from the returned artifacts). A nil or empty
+// recipe_info is the legacy image default (pre-mode rows); a present value
+// must be a JSON object whose optional artifact_mode is in the three-value
+// domain.
+func RecipeInfoArtifactMode(recipeInfo json.RawMessage) (string, error) {
+	if len(recipeInfo) == 0 {
+		return ArtifactModeImage, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(recipeInfo, &fields); err != nil {
+		return "", fmt.Errorf("recipe_info is not a JSON object: %v", err)
+	}
+	for k := range fields {
+		switch k {
+		case "parameterset_id", "artifact_mode":
+		default:
+			return "", fmt.Errorf("recipe_info unknown field %q", k)
+		}
+	}
+	modeRaw, ok := fields["artifact_mode"]
+	if !ok {
+		return ArtifactModeImage, nil
+	}
+	mode, err := resolveArtifactModeMode(modeRaw)
+	if err != nil {
+		return "", err
+	}
+	return mode, nil
+}
+
 // EDSAvailabilityRequest is published by the EDS to announce pending scenarios
 // as a Core NATS request/reply on
 // cbse.<namespace>.<project>.eds.scenarios.available. The wire payload retains
@@ -142,12 +247,14 @@ type scenarioRecordWire struct {
 	ConfidenceMetric *float64        `json:"confidence_metric"`
 }
 
-// UnmarshalJSON decodes one scenario record and applies the strict
-// scenario_seed wire contract: the field must be present, an integer (not a
-// string, fraction, or null), and in 0..9223372036854775807. Any violation is
-// ErrBatchValidation (permanent poison: the caller ACKs the delivery and
-// inserts no rows). The other fields keep their landed leniency (absent maps
-// to the zero value / nil).
+// UnmarshalJSON decodes one scenario record and applies the strict wire
+// contracts: scenario_seed must be present, an integer (not a string,
+// fraction, or null), and in 0..9223372036854775807; recipe_info must be the
+// strict reference recipe locator (a positive integer parameterset_id and an
+// optional valid artifact_mode — an absent artifact_mode is the legacy image
+// default). Any violation is ErrBatchValidation (permanent poison: the
+// caller ACKs the delivery and inserts no rows). The other fields keep their
+// landed leniency (absent maps to the zero value / nil).
 func (r *ScenarioRecord) UnmarshalJSON(data []byte) error {
 	var w scenarioRecordWire
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -158,6 +265,9 @@ func (r *ScenarioRecord) UnmarshalJSON(data []byte) error {
 	}
 	if *w.ScenarioSeed < 0 {
 		return fmt.Errorf("%w: scenario_seed %d must be in 0..9223372036854775807", ErrBatchValidation, *w.ScenarioSeed)
+	}
+	if err := validateRecipeInfo(w.RecipeInfo); err != nil {
+		return err
 	}
 	r.Priority = w.Priority
 	r.NumberOfReps = w.NumberOfReps
@@ -206,13 +316,16 @@ type ScenarioForTranslation struct {
 // TranslatorReadyMessage is the transport-neutral representation of a
 // Translator ready message after the adapter has validated subject shape and
 // JSON payload shape. It carries the explicit (ProjectNamespace, ProjectName)
-// identity parsed from the ready subject.
+// identity parsed from the ready subject. ConfigMap is the accepted
+// translator file data (UTF-8 filename to text); it is nil when the ready
+// carried no configmap (the image-only and legacy ready shapes).
 type TranslatorReadyMessage struct {
 	ProjectNamespace   string
 	ProjectName        string
 	ScenarioID         int
 	TranslationAttempt int
 	ContainerImage     string
+	ConfigMap          map[string]string
 }
 
 // TranslatorReadyHandlingStatus expresses the semantic outcome of ready

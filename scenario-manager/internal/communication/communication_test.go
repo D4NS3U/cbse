@@ -27,14 +27,14 @@ func TestScenarioBatchDecodeRequiresScenarioSeed(t *testing.T) {
 	// The renamed wire contract: scenario_seed is a required integer field.
 	// A pre-rename fixture without it is permanent poison (ErrBatchValidation),
 	// not a decode with a zero seed.
-	legacy := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"k":"v"}}]}`
+	legacy := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5}}]}`
 	var legacyBatch ScenarioBatch
 	if err := json.Unmarshal([]byte(legacy), &legacyBatch); !errors.Is(err, ErrBatchValidation) {
 		t.Fatalf("a batch without scenario_seed must be poison, err = %v", err)
 	}
 
 	// The renamed fixture decodes and carries the seed.
-	raw := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"k":"v"},"scenario_seed":7001}]}`
+	raw := `{"batch_id":"b1","project":"smoke","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5},"scenario_seed":7001}]}`
 	var batch ScenarioBatch
 	if err := json.Unmarshal([]byte(raw), &batch); err != nil {
 		t.Fatalf("decode: %v", err)
@@ -45,6 +45,92 @@ func TestScenarioBatchDecodeRequiresScenarioSeed(t *testing.T) {
 	// Non-JSON identity fields are zero after decode.
 	if batch.ProjectNamespace != "" || batch.ProjectName != "" {
 		t.Fatalf("non-JSON identity fields populated from JSON: %+v", batch)
+	}
+}
+
+// TestScenarioRecordRecipeInfoWireForms proves the strict reference-recipe
+// intake contract on the SM side: recipe_info must be a JSON object with a
+// positive integer parameterset_id and, when present, a valid artifact_mode
+// (absent means image; explicit null, non-string, and unknown values are
+// poison). SM validates the locator shape without interpreting the model
+// parameters.
+func TestScenarioRecordRecipeInfoWireForms(t *testing.T) {
+	decode := func(recipeInfoJSON string) (*ScenarioRecord, error) {
+		rec := `{"priority":1,"number_of_reps":10,` + recipeInfoJSON + `,"scenario_seed":7001}`
+		var r ScenarioRecord
+		err := json.Unmarshal([]byte(rec), &r)
+		return &r, err
+	}
+
+	for name, form := range map[string]string{
+		"missing":         `"recipe_info":null`,
+		"null-object":     `"recipe_info":null`,
+		"not-an-object":   `"recipe_info":[1]`,
+		"missing-psid":    `"recipe_info":{"artifact_mode":"image"}`,
+		"null-psid":       `"recipe_info":{"parameterset_id":null}`,
+		"string-psid":     `"recipe_info":{"parameterset_id":"5"}`,
+		"fractional-psid": `"recipe_info":{"parameterset_id":5.5}`,
+		"zero-psid":       `"recipe_info":{"parameterset_id":0}`,
+		"unknown-field":   `"recipe_info":{"parameterset_id":5,"bogus":1}`,
+		"null-mode":       `"recipe_info":{"parameterset_id":5,"artifact_mode":null}`,
+		"number-mode":     `"recipe_info":{"parameterset_id":5,"artifact_mode":1}`,
+		"unknown-mode":    `"recipe_info":{"parameterset_id":5,"artifact_mode":"banana"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decode(form)
+			if !errors.Is(err, ErrBatchValidation) {
+				t.Fatalf("%s recipe_info must be poison, err = %v", name, err)
+			}
+		})
+	}
+
+	// The three positive forms: legacy (mode absent), explicit image, and each
+	// of the three modes.
+	for _, form := range []string{
+		`"recipe_info":{"parameterset_id":5}`,
+		`"recipe_info":{"parameterset_id":5,"artifact_mode":"image"}`,
+		`"recipe_info":{"parameterset_id":5,"artifact_mode":"configmap"}`,
+		`"recipe_info":{"parameterset_id":5,"artifact_mode":"both"}`,
+	} {
+		if _, err := decode(form); err != nil {
+			t.Fatalf("valid recipe_info %s must decode, err = %v", form, err)
+		}
+	}
+}
+
+// TestRecipeInfoArtifactModeResolution pins the ready-workflow mode read from
+// a persisted recipe_info value: nil/empty is the legacy image default, an
+// absent field is image, each explicit mode resolves, and an invalid value
+// is an error.
+func TestRecipeInfoArtifactModeResolution(t *testing.T) {
+	got, err := RecipeInfoArtifactMode(nil)
+	if err != nil || got != ArtifactModeImage {
+		t.Fatalf("nil recipe_info = %q err=%v; want image", got, err)
+	}
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`{"parameterset_id":5}`, ArtifactModeImage},
+		{`{"parameterset_id":5,"artifact_mode":"image"}`, ArtifactModeImage},
+		{`{"parameterset_id":5,"artifact_mode":"configmap"}`, ArtifactModeConfigMap},
+		{`{"parameterset_id":5,"artifact_mode":"both"}`, ArtifactModeBoth},
+	}
+	for _, c := range cases {
+		got, err := RecipeInfoArtifactMode(json.RawMessage(c.raw))
+		if err != nil || got != c.want {
+			t.Fatalf("mode(%s) = %q err=%v; want %q", c.raw, got, err, c.want)
+		}
+	}
+	for _, bad := range []string{
+		`{"parameterset_id":5,"artifact_mode":null}`,
+		`{"parameterset_id":5,"artifact_mode":"banana"}`,
+		`{"parameterset_id":5,"bogus":1}`,
+		`[5]`,
+	} {
+		if _, err := RecipeInfoArtifactMode(json.RawMessage(bad)); err == nil {
+			t.Fatalf("invalid persisted recipe_info %s must be an error", bad)
+		}
 	}
 }
 
@@ -93,7 +179,7 @@ func TestValidateBatchReps(t *testing.T) {
 // MaxInt64 are valid.
 func TestScenarioRecordScenarioSeedWireForms(t *testing.T) {
 	decode := func(scenarioSeedJSON string) (*ScenarioRecord, error) {
-		rec := "{\"priority\":1,\"number_of_reps\":10"
+		rec := `{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5}`
 		if scenarioSeedJSON != "" {
 			rec += "," + scenarioSeedJSON
 		}

@@ -38,6 +38,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/D4NS3U/cbse/component-templates/experimental-design-service/internal/wire"
 )
 
 // The four varyable parameters of the reference simulation, by their literal
@@ -78,7 +80,8 @@ const (
 		"    arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),\n" +
 		"    service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),\n" +
 		"    run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),\n" +
-		"    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id)\n" +
+		"    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id),\n" +
+		"    artifact_mode TEXT NOT NULL DEFAULT 'image' CHECK (artifact_mode IN ('image', 'configmap', 'both'))\n" +
 		");"
 	ddlView = "CREATE OR REPLACE VIEW public.simulation_parameters AS\n" +
 		"    SELECT r.parameterset_id,\n" +
@@ -114,13 +117,17 @@ type Entry struct {
 
 // Recipe is one recipe locator row: one FK per parameter locating the entry
 // rows the scenario resolves against. ScenarioSeedID is int64: the
-// scenario_seed entry table's id column is BIGINT.
+// scenario_seed entry table's id column is BIGINT. ArtifactMode is the
+// recipe's artifact output mode (image, configmap, or both; the EDS API
+// resolves an omitted value to image at creation, and the store refuses
+// anything outside the three-value domain).
 type Recipe struct {
 	ParametersetID int
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
 	ScenarioSeedID int64
+	ArtifactMode   string
 }
 
 // ViewRow is one row of the simulation_parameters view projection:
@@ -226,10 +233,18 @@ func writableID(id int) error {
 	return nil
 }
 
-// EnsureSchema executes the canonical six-object DDL at startup. Against a
-// pre-created matching schema every statement is a no-op (both delivery
-// branches — the seeded reference image and a user-pre-created host schema —
-// work); the Result DB is never touched.
+// EnsureSchema executes the canonical six-object DDL at startup and then
+// verifies the recipes table against the canonical column contract (the
+// parity check). Against a pre-created matching schema every statement is a
+// no-op (both delivery branches — the seeded reference image and a
+// user-pre-created host schema — work); the Result DB is never touched.
+//
+// Fresh development installs only: the recipes table is born with the
+// artifact_mode column from this DDL. There is deliberately no ALTER
+// migration or destructive reset: a pre-existing recipes table that lacks
+// the column (or otherwise deviates from the canonical contract) fails
+// startup with an actionable diagnostic. The operator reinstalls the Detail
+// DB with fresh storage; this store never mutates incompatible storage.
 func (s *Store) EnsureSchema(ctx context.Context) error {
 	conn, err := s.open(ctx)
 	if err != nil {
@@ -240,6 +255,89 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 		if err := conn.Exec(ctx, ddl); err != nil {
 			return fmt.Errorf("recipestore: self-provision %q: %w", ddl, err)
 		}
+	}
+	return s.validateRecipesTable(ctx, conn)
+}
+
+// canonicalRecipesColumns is the exact recipes column contract the parity
+// check enforces: the five locator columns plus the artifact output mode,
+// in the canonical order.
+var canonicalRecipesColumns = []struct {
+	name    string
+	typ     string
+	notNull bool
+}{
+	{"parameterset_id", "int4", true},
+	{"arrival_rate_id", "int4", true},
+	{"service_rate_id", "int4", true},
+	{"run_duration_id", "int4", true},
+	{"scenario_seed_id", "int8", true},
+	{"artifact_mode", "text", true},
+}
+
+// recipesColumnsSQL is the catalog read the parity check uses: the live
+// column names, PostgreSQL types, and nullability of the recipes table.
+const recipesColumnsSQL = "SELECT a.attname, t.typname, a.attnotnull FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+
+// validateRecipesTable verifies the live recipes table against the canonical
+// column contract. A missing table after self-provision, a missing or
+// mis-typed column (a pre-artifact_mode schema is the canonical incompatible
+// case), a nullability mismatch, or any unexpected extra column fails startup
+// with an actionable diagnostic. No data or schema is mutated.
+func (s *Store) validateRecipesTable(ctx context.Context, conn Conn) error {
+	rows, err := conn.Query(ctx, recipesColumnsSQL, "public.recipes")
+	if err != nil {
+		return fmt.Errorf("recipestore: inspect recipes table: %w", err)
+	}
+	defer rows.Close()
+	got := map[string]struct {
+		typ     string
+		notNull bool
+	}{}
+	for rows.Next() {
+		var name, typ string
+		var notNull bool
+		if err := rows.Scan(&name, &typ, &notNull); err != nil {
+			return fmt.Errorf("recipestore: inspect recipes table: %w", err)
+		}
+		got[name] = struct {
+			typ     string
+			notNull bool
+		}{typ: typ, notNull: notNull}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("recipestore: inspect recipes table: %w", err)
+	}
+	if len(got) == 0 {
+		return fmt.Errorf("recipestore: recipes table is missing after self-provision; incompatible Detail DB storage — reinstall with a fresh database (no in-place migration is performed)")
+	}
+	for _, c := range canonicalRecipesColumns {
+		g, ok := got[c.name]
+		if !ok {
+			return fmt.Errorf("recipestore: recipes table is incompatible (column %s missing, e.g. a pre-artifact_mode schema); no in-place migration is performed — reinstall the Detail DB with fresh storage", c.name)
+		}
+		if g.typ != c.typ {
+			return fmt.Errorf("recipestore: recipes table is incompatible (column %s has PostgreSQL type %s, expected %s); reinstall the Detail DB with fresh storage", c.name, g.typ, c.typ)
+		}
+		if g.notNull != c.notNull {
+			return fmt.Errorf("recipestore: recipes table is incompatible (column %s nullability mismatch); reinstall the Detail DB with fresh storage", c.name)
+		}
+	}
+	if len(got) != len(canonicalRecipesColumns) {
+		extras := make([]string, 0, len(got))
+		for name := range got {
+			canonical := false
+			for _, c := range canonicalRecipesColumns {
+				if c.name == name {
+					canonical = true
+					break
+				}
+			}
+			if !canonical {
+				extras = append(extras, name)
+			}
+		}
+		return fmt.Errorf("recipestore: recipes table is incompatible (unexpected extra columns %v); reinstall the Detail DB with fresh storage", extras)
 	}
 	return nil
 }
@@ -335,10 +433,15 @@ func (s *Store) Save(ctx context.Context, entries []Entry, recipes []Recipe) (in
 			return 0, 0, err
 		}
 	}
-	for _, r := range recipes {
-		if err := writableID(r.ParametersetID); err != nil {
+	for i := range recipes {
+		if err := writableID(recipes[i].ParametersetID); err != nil {
 			return 0, 0, err
 		}
+		mode, err := wire.NormalizeArtifactMode(recipes[i].ArtifactMode)
+		if err != nil {
+			return 0, 0, fmt.Errorf("recipe %d: %w", recipes[i].ParametersetID, err)
+		}
+		recipes[i].ArtifactMode = mode
 	}
 
 	conn, err := s.open(ctx)
@@ -430,15 +533,15 @@ func upsertRecipe(ctx context.Context, tx Tx, r Recipe) error {
 	}
 	if exists {
 		if err := tx.Exec(ctx,
-			"UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5 WHERE parameterset_id = $1",
-			r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID); err != nil {
+			"UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5, artifact_mode = $6 WHERE parameterset_id = $1",
+			r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID, r.ArtifactMode); err != nil {
 			return fmt.Errorf("update recipe: %w", err)
 		}
 		return nil
 	}
 	if err := tx.Exec(ctx,
-		"INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id) VALUES ($1, $2, $3, $4, $5)",
-		r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID); err != nil {
+		"INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id, artifact_mode) VALUES ($1, $2, $3, $4, $5, $6)",
+		r.ParametersetID, r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID, r.ArtifactMode); err != nil {
 		return fmt.Errorf("insert recipe: %w", err)
 	}
 	return nil

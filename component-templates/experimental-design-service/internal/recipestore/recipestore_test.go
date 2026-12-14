@@ -22,24 +22,30 @@ import (
 	"testing"
 )
 
-// recipeFKs is the fake's recipes locator row: one FK per parameter. The
-// scenario_seed FK is int64: the scenario_seed entry table's id column is
-// BIGINT.
+// recipeFKs is the fake's recipes locator row: one FK per parameter plus the
+// artifact output mode. The scenario_seed FK is int64: the scenario_seed
+// entry table's id column is BIGINT.
 type recipeFKs struct {
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
 	ScenarioSeedID int64
+	ArtifactMode   string
 }
 
 // fakeModel is the in-memory relation model the fake DB maintains: the four
 // per-parameter entry tables (id -> value) and the recipes locator table
-// (parameterset_id -> per-parameter FK ids). Values are int64 so the
-// scenario_seed domain (0..9223372036854775807) is representable.
+// (parameterset_id -> per-parameter FK ids + artifact mode). Values are
+// int64 so the scenario_seed domain (0..9223372036854775807) is
+// representable. recipesHasArtifactMode tracks the live recipes schema
+// generation: the canonical DDL (and the updated seeded reference image)
+// carry the artifact_mode column; the legacy pre-created schema does not.
 type fakeModel struct {
-	objects map[string]bool
-	entries map[string]map[int]int64
-	recipes map[int]recipeFKs
+	objects                map[string]bool
+	entries                map[string]map[int]int64
+	recipes                map[int]recipeFKs
+	recipesHasArtifactMode bool
+	recipesExtraColumn     string
 }
 
 func newFakeModel() *fakeModel {
@@ -53,14 +59,16 @@ func newFakeModel() *fakeModel {
 	}
 }
 
-// precreatedSchema models the seeded reference image branch (or a
-// user-pre-created host schema): all six objects exist and, when seed is
-// true, the baseline rows 1-4 are present in all five tables.
+// precreatedSchema models the updated seeded reference image branch (or a
+// user-pre-created host schema): all six objects exist, the recipes table
+// carries the artifact_mode column, and — when seed is true — the baseline
+// rows 1-4 are present in all five tables (image mode, the legacy default).
 func precreatedSchema(seed bool) *fakeModel {
 	m := newFakeModel()
 	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
 		m.objects[obj] = true
 	}
+	m.recipesHasArtifactMode = true
 	if !seed {
 		return m
 	}
@@ -69,8 +77,17 @@ func precreatedSchema(seed bool) *fakeModel {
 	m.entries[ParamRunDuration] = map[int]int64{1: 100, 2: 120, 3: 150, 4: 180}
 	m.entries[ParamScenarioSeed] = map[int]int64{1: 1001, 2: 1002, 3: 1003, 4: 1004}
 	m.recipes = map[int]recipeFKs{
-		1: {1, 1, 1, 1}, 2: {2, 2, 2, 2}, 3: {3, 3, 3, 3}, 4: {4, 4, 4, 4},
+		1: {1, 1, 1, 1, "image"}, 2: {2, 2, 2, 2, "image"}, 3: {3, 3, 3, 3, "image"}, 4: {4, 4, 4, 4, "image"},
 	}
+	return m
+}
+
+// legacyPrecreatedSchema models the pre-artifact-mode seeded reference image:
+// all six objects exist, but the recipes table lacks the artifact_mode
+// column — the canonical incompatible storage the parity check refuses.
+func legacyPrecreatedSchema() *fakeModel {
+	m := precreatedSchema(true)
+	m.recipesHasArtifactMode = false
 	return m
 }
 
@@ -79,6 +96,8 @@ func (m *fakeModel) clone() *fakeModel {
 	for k, v := range m.objects {
 		c.objects[k] = v
 	}
+	c.recipesHasArtifactMode = m.recipesHasArtifactMode
+	c.recipesExtraColumn = m.recipesExtraColumn
 	for table, rows := range m.entries {
 		cp := map[int]int64{}
 		for id, val := range rows {
@@ -190,7 +209,13 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		return nil, nil
 	case sql == ddlRecipes:
 		f.record(sql)
-		m.objects["recipes"] = true
+		// CREATE TABLE IF NOT EXISTS: a pre-existing table keeps its schema
+		// generation (the legacy table stays legacy); a freshly created one
+		// carries the artifact_mode column.
+		if !m.objects["recipes"] {
+			m.objects["recipes"] = true
+			m.recipesHasArtifactMode = true
+		}
 		return nil, nil
 	case sql == ddlView:
 		f.record(sql)
@@ -219,6 +244,30 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 			}
 		}
 		return [][]any{{next}}, nil
+	}
+
+	// Parity catalog read: the live recipes columns (name, type, notnull).
+	// A missing table returns no rows (to_regclass NULL); a pre-artifact_mode
+	// table returns the five legacy columns only.
+	if sql == recipesColumnsSQL {
+		f.record(sql)
+		if !m.objects["recipes"] {
+			return nil, nil
+		}
+		cols := [][]any{
+			{"parameterset_id", "int4", true},
+			{"arrival_rate_id", "int4", true},
+			{"service_rate_id", "int4", true},
+			{"run_duration_id", "int4", true},
+			{"scenario_seed_id", "int8", true},
+		}
+		if m.recipesHasArtifactMode {
+			cols = append(cols, []any{"artifact_mode", "text", true})
+		}
+		if m.recipesExtraColumn != "" {
+			cols = append(cols, []any{m.recipesExtraColumn, "text", false})
+		}
+		return cols, nil
 	}
 
 	// Entry existence check.
@@ -270,13 +319,16 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		return nil, nil
 	}
 
-	// Recipe insert (PRIMARY KEY, FOREIGN KEYs).
-	if sql == "INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id) VALUES ($1, $2, $3, $4, $5)" {
+	// Recipe insert (PRIMARY KEY, FOREIGN KEYs, artifact_mode CHECK).
+	if sql == "INSERT INTO public.recipes (parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id, artifact_mode) VALUES ($1, $2, $3, $4, $5, $6)" {
 		id := toInt(args[0])
-		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4])}
+		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4]), toString(args[5])}
 		f.record(sql)
 		if id <= 0 {
 			return nil, fmt.Errorf("fake: check constraint failed (parameterset_id > 0)")
+		}
+		if err := modeErr(fks.ArtifactMode); err != nil {
+			return nil, err
 		}
 		if _, dup := m.recipes[id]; dup {
 			return nil, fmt.Errorf("fake: duplicate key value violates unique constraint (parameterset_id)")
@@ -287,13 +339,16 @@ func (f *fakeDB) exec(sql string, args []any) ([][]any, error) {
 		m.recipes[id] = fks
 		return nil, nil
 	}
-	// Recipe update (FOREIGN KEYs on the new FK values).
-	if sql == "UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5 WHERE parameterset_id = $1" {
+	// Recipe update (FOREIGN KEYs, artifact_mode CHECK).
+	if sql == "UPDATE public.recipes SET arrival_rate_id = $2, service_rate_id = $3, run_duration_id = $4, scenario_seed_id = $5, artifact_mode = $6 WHERE parameterset_id = $1" {
 		id := toInt(args[0])
-		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4])}
+		fks := recipeFKs{toInt(args[1]), toInt(args[2]), toInt(args[3]), toInt64(args[4]), toString(args[5])}
 		f.record(sql)
 		if _, ok := m.recipes[id]; !ok {
 			return nil, nil
+		}
+		if err := modeErr(fks.ArtifactMode); err != nil {
+			return nil, err
 		}
 		if err := fksOK(m, fks); err != nil {
 			return nil, err
@@ -381,6 +436,24 @@ func toInt64(v any) int64 {
 		return n
 	}
 	panic(fmt.Sprintf("fake: unexpected arg type %T", v))
+}
+
+func toString(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		panic(fmt.Sprintf("fake: unexpected arg type %T", v))
+	}
+	return s
+}
+
+// modeErr mirrors the recipes artifact_mode CHECK (PG enforces it on INSERT
+// and UPDATE): only the three-value domain is admitted.
+func modeErr(mode string) error {
+	switch mode {
+	case "image", "configmap", "both":
+		return nil
+	}
+	return fmt.Errorf("fake: new row for column \"artifact_mode\" violates check constraint (artifact_mode IN ('image', 'configmap', 'both')): %q", mode)
 }
 
 func toIntSlice(v any) []int {
@@ -495,6 +568,14 @@ func (r *fakeRows) Scan(dest ...any) error {
 			*p = toInt(row[i])
 		case *int64:
 			*p = toInt64(row[i])
+		case *string:
+			*p = toString(row[i])
+		case *bool:
+			b, ok := row[i].(bool)
+			if !ok {
+				return fmt.Errorf("fake: unsupported bool source %T", row[i])
+			}
+			*p = b
 		default:
 			return fmt.Errorf("fake: unsupported scan target %T", d)
 		}
@@ -517,13 +598,17 @@ func TestEnsureSchemaNoOpOnPreCreatedSchema(t *testing.T) {
 		t.Fatalf("ensure schema: %v", err)
 	}
 	got := db.executed()
-	if len(got) != 6 {
-		t.Fatalf("self-provision must issue exactly the six canonical DDL statements, got %d: %v", len(got), got)
+	// Six canonical DDL statements plus the recipes parity catalog read.
+	if len(got) != 7 {
+		t.Fatalf("self-provision must issue the six canonical DDL statements plus the parity read, got %d: %v", len(got), got)
 	}
 	for i, want := range canonicalDDL {
 		if got[i] != strings.TrimSpace(want) {
 			t.Fatalf("statement %d mismatch:\n got  %s\n want %s", i, got[i], want)
 		}
+	}
+	if got[6] != recipesColumnsSQL {
+		t.Fatalf("statement 6 = %q; want the recipes parity read", got[6])
 	}
 	// The baseline rows are untouched (the no-op): the view still projects
 	// exactly the seeded ids 1-4 with the seeded values.
@@ -721,7 +806,7 @@ func TestSaveSingleTransactionUpserts(t *testing.T) {
 	if n != 4 || m != 1 {
 		t.Fatalf("first save counts = %d/%d, want 4/1", n, m)
 	}
-	if db.model.entries[ParamArrivalRate][5] != 2 || db.model.recipes[5] != (recipeFKs{5, 5, 5, 5}) {
+	if db.model.entries[ParamArrivalRate][5] != 2 || db.model.recipes[5] != (recipeFKs{5, 5, 5, 5, "image"}) {
 		t.Fatalf("first save did not land: %+v", db.model)
 	}
 
@@ -825,5 +910,152 @@ func TestResolvePreflight(t *testing.T) {
 	}
 	if missing, err := store.Resolve(ctx, nil); err != nil || missing != nil {
 		t.Fatalf("empty resolve: %v %v", missing, err)
+	}
+}
+
+// TestEnsureSchemaLegacyRecipesFailsClosed is the parity fail-closed test: a
+// pre-existing recipes table created before the artifact_mode column exists
+// is incompatible. EnsureSchema refuses with an actionable diagnostic, issues
+// no ALTER or destructive statement, and leaves the pre-existing data
+// intact.
+func TestEnsureSchemaLegacyRecipesFailsClosed(t *testing.T) {
+	db := newFakeDB(legacyPrecreatedSchema())
+	store := New("h", 5432, "u", "p", "d", db)
+	err := store.EnsureSchema(context.Background())
+	if err == nil {
+		t.Fatalf("legacy recipes table must fail startup")
+	}
+	if !strings.Contains(err.Error(), "artifact_mode") {
+		t.Fatalf("diagnostic must name the missing column: %v", err)
+	}
+	if !strings.Contains(err.Error(), "reinstall") {
+		t.Fatalf("diagnostic must be actionable (reinstall): %v", err)
+	}
+	// No mutation: the DDL ran as no-ops (the table pre-existed) and the
+	// baseline rows are untouched.
+	if db.model.recipesHasArtifactMode {
+		t.Fatalf("the legacy table must not be migrated by the parity check")
+	}
+	if len(db.model.recipes) != 4 {
+		t.Fatalf("pre-existing recipe rows must be untouched: %v", db.model.recipes)
+	}
+	for _, stmt := range db.executed() {
+		upper := strings.ToUpper(strings.TrimSpace(stmt))
+		if strings.HasPrefix(upper, "ALTER") || strings.HasPrefix(upper, "DROP") || strings.HasPrefix(upper, "TRUNCATE") {
+			t.Fatalf("parity check must not issue a destructive or migration statement: %s", stmt)
+		}
+	}
+}
+
+// TestEnsureSchemaExtraColumnFailsClosed covers the extra-column parity
+// refusal: a recipes table carrying an unexpected column is incompatible and
+// fails startup without mutation.
+func TestEnsureSchemaExtraColumnFailsClosed(t *testing.T) {
+	db := newFakeDB(precreatedSchema(true))
+	db.model.recipesExtraColumn = "legacy_note"
+	store := New("h", 5432, "u", "p", "d", db)
+	err := store.EnsureSchema(context.Background())
+	if err == nil {
+		t.Fatalf("extra-column recipes table must fail startup")
+	}
+	if !strings.Contains(err.Error(), "legacy_note") {
+		t.Fatalf("diagnostic must name the extra column: %v", err)
+	}
+	if db.model.recipesExtraColumn == "" || len(db.model.recipes) != 4 {
+		t.Fatalf("the pre-existing table must not be mutated: extra=%q rows=%d", db.model.recipesExtraColumn, len(db.model.recipes))
+	}
+}
+
+// TestSaveArtifactModeRoundTrip covers the artifact_mode persistence: each of
+// the three modes is stored verbatim, an omitted (empty) mode resolves to the
+// image default before the write, and an invalid mode is refused before any
+// database write.
+func TestSaveArtifactModeRoundTrip(t *testing.T) {
+	db := fresh()
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
+		db.model.objects[obj] = true
+	}
+	db.model.recipesHasArtifactMode = true
+	store := New("h", 5432, "u", "p", "d", db)
+	ctx := context.Background()
+
+	// The locator FK targets: one entry per parameter at id 5.
+	if _, _, err := store.Save(ctx,
+		[]Entry{
+			{Parameter: ParamArrivalRate, ID: 5, Value: 2},
+			{Parameter: ParamServiceRate, ID: 5, Value: 4},
+			{Parameter: ParamRunDuration, ID: 5, Value: 100},
+			{Parameter: ParamScenarioSeed, ID: 5, Value: 1001},
+		}, nil); err != nil {
+		t.Fatalf("seed entries: %v", err)
+	}
+
+	for i, mode := range []string{"image", "configmap", "both"} {
+		id := 6 + i
+		n, m, err := store.Save(ctx, nil,
+			[]Recipe{{ParametersetID: id, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5, ArtifactMode: mode}})
+		if err != nil {
+			t.Fatalf("save mode %q: %v", mode, err)
+		}
+		if n != 0 || m != 1 {
+			t.Fatalf("save mode %q counts = %d/%d, want 0/1", mode, n, m)
+		}
+		if got := db.model.recipes[id].ArtifactMode; got != mode {
+			t.Fatalf("mode %q stored as %q", mode, got)
+		}
+	}
+
+	// An omitted mode resolves to the image default.
+	n, m, err := store.Save(ctx, nil,
+		[]Recipe{{ParametersetID: 9, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5}})
+	if err != nil {
+		t.Fatalf("save omitted mode: %v", err)
+	}
+	if n != 0 || m != 1 {
+		t.Fatalf("omitted mode counts = %d/%d, want 0/1", n, m)
+	}
+	if got := db.model.recipes[9].ArtifactMode; got != "image" {
+		t.Fatalf("omitted mode stored as %q, want image", got)
+	}
+
+	// An invalid explicit mode is refused before any write.
+	before := len(db.executed())
+	_, _, err = store.Save(ctx, nil,
+		[]Recipe{{ParametersetID: 10, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5, ArtifactMode: "banana"}})
+	if err == nil {
+		t.Fatalf("invalid artifact_mode must be refused")
+	}
+	if len(db.executed()) != before {
+		t.Fatalf("refused mode must not reach the database")
+	}
+}
+
+// TestSaveArtifactModeUpdate covers the live-locators ruling for the mode: an
+// owned recipe's artifact_mode is UPDATEd on a later save.
+func TestSaveArtifactModeUpdate(t *testing.T) {
+	db := fresh()
+	for _, obj := range []string{ParamArrivalRate, ParamServiceRate, ParamRunDuration, ParamScenarioSeed, "recipes", "simulation_parameters"} {
+		db.model.objects[obj] = true
+	}
+	db.model.recipesHasArtifactMode = true
+	store := New("h", 5432, "u", "p", "d", db)
+	ctx := context.Background()
+
+	if _, _, err := store.Save(ctx,
+		[]Entry{
+			{Parameter: ParamArrivalRate, ID: 5, Value: 2},
+			{Parameter: ParamServiceRate, ID: 5, Value: 4},
+			{Parameter: ParamRunDuration, ID: 5, Value: 100},
+			{Parameter: ParamScenarioSeed, ID: 5, Value: 1001},
+		},
+		[]Recipe{{ParametersetID: 6, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5, ArtifactMode: "image"}}); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	if _, _, err := store.Save(ctx, nil,
+		[]Recipe{{ParametersetID: 6, ArrivalRateID: 5, ServiceRateID: 5, RunDurationID: 5, ScenarioSeedID: 5, ArtifactMode: "configmap"}}); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if got := db.model.recipes[6].ArtifactMode; got != "configmap" {
+		t.Fatalf("mode not updated on re-save: %q", got)
 	}
 }

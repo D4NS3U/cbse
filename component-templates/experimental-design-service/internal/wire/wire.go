@@ -104,9 +104,64 @@ type AvailabilityReply struct {
 }
 
 // RecipeInfo is the per-scenario recipe locator: the parameterset_id whose
-// rows resolve in the Detail DB's simulation_parameters view.
+// rows resolve in the Detail DB's simulation_parameters view. New EDS
+// recipes emit artifact_mode explicitly (image, configmap, or both); an
+// absent field means image for legacy recipes (explicit null, unknown
+// strings, and other invalid values are rejected by the Scenario Manager's
+// strict intake decode and by the EDS API before publication).
 type RecipeInfo struct {
-	ParametersetID int `json:"parameterset_id"`
+	ParametersetID int    `json:"parameterset_id"`
+	ArtifactMode   string `json:"artifact_mode,omitempty"`
+}
+
+// Artifact output mode values carried by recipe_info.artifact_mode.
+const (
+	ArtifactModeImage     = "image"
+	ArtifactModeConfigMap = "configmap"
+	ArtifactModeBoth      = "both"
+)
+
+// ValidArtifactMode reports whether mode is one of the three artifact output
+// modes.
+func ValidArtifactMode(mode string) bool {
+	switch mode {
+	case ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth:
+		return true
+	}
+	return false
+}
+
+// DecodeRecipeArtifactMode resolves the recipe's artifact output mode from
+// the raw JSON form of the artifact_mode field: an absent field (nil raw
+// value) is the legacy image default; a present field must be one of the
+// three mode strings. An explicit null, a non-string value, and an unknown
+// string are rejected — an invalid value is never a default.
+func DecodeRecipeArtifactMode(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return ArtifactModeImage, nil
+	}
+	if string(raw) == "null" {
+		return "", fmt.Errorf("artifact_mode must be one of %q, %q, %q (an explicit null is not an omission)", ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth)
+	}
+	var mode string
+	if err := json.Unmarshal(raw, &mode); err != nil {
+		return "", fmt.Errorf("artifact_mode must be a JSON string: %v", err)
+	}
+	return NormalizeArtifactMode(mode)
+}
+
+// NormalizeArtifactMode resolves the recipe's artifact output mode: an absent
+// (empty) value is the legacy image-only default; an explicit value must be
+// one of image, configmap, or both. Any other value (including an explicit
+// null that failed JSON decode) is rejected, never defaulted.
+func NormalizeArtifactMode(mode string) (string, error) {
+	if mode == "" {
+		return ArtifactModeImage, nil
+	}
+	if !ValidArtifactMode(mode) {
+		return "", fmt.Errorf("artifact_mode %q must be one of %q, %q, %q", mode, ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth)
+	}
+	return mode, nil
 }
 
 // ScenarioRecord is the per-scenario subset the EDS provides; the Scenario
@@ -305,6 +360,9 @@ func (s *ScenarioRecord) Validate() error {
 	}
 	if s.RecipeInfo.ParametersetID <= 0 {
 		return fmt.Errorf("recipe_info.parameterset_id %d must be > 0", s.RecipeInfo.ParametersetID)
+	}
+	if s.RecipeInfo.ArtifactMode != "" && !ValidArtifactMode(s.RecipeInfo.ArtifactMode) {
+		return fmt.Errorf("recipe_info.artifact_mode %q must be one of %q, %q, %q", s.RecipeInfo.ArtifactMode, ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth)
 	}
 	if s.ScenarioSeed < 0 {
 		return fmt.Errorf("scenario_seed %d must be in 0..9223372036854775807", s.ScenarioSeed)

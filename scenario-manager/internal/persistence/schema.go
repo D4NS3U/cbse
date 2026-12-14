@@ -36,12 +36,20 @@ import (
 // scenario_status table requires the translation_publish_started_at TIMESTAMPTZ
 // NULL column alongside the core scenario columns, the scenario_seed column
 // (BIGINT NOT NULL, the per-scenario seed the EDS published and the Scenario
-// Manager persisted; one value per scenario), and a single-column FK
+// Manager persisted; one value per scenario), the nullable configmap JSONB
+// column (the accepted Translator file data for the scenario's translation;
+// SQL NULL means no mount), and a single-column FK
 // project_id -> project.id ON DELETE CASCADE. The round bookkeeping columns
 // (runner_round, round_reps, round_computed_reps) and the evaluation
 // publication guards (evaluation_attempts, evaluation_publish_started_at,
 // evaluation_request_published_at) are additive and required: a table missing
 // or mis-typing any of them is incompatible and fails startup.
+//
+// Fresh development installs only: the configmap column is born with the
+// table from this DDL. There is deliberately no ALTER migration for a
+// pre-existing scenario_status table missing it (such a table fails the
+// validation below with ErrSchemaIncompatible); the operator reinstalls the
+// Core DB with fresh storage.
 func EnsureSchema(ctx context.Context, db DB) error {
 	if ctx == nil {
 		return fmt.Errorf("context must not be nil")
@@ -110,6 +118,7 @@ func EnsureSchema(ctx context.Context, db DB) error {
 			translation_request_published_at TIMESTAMPTZ,
 			recipe_info JSONB,
 			container_image TEXT,
+			configmap JSONB,
 			confidence_metric DOUBLE PRECISION,
 			runner_round INTEGER NOT NULL DEFAULT 1,
 			round_reps INTEGER NOT NULL,
@@ -191,7 +200,10 @@ func validateProjectTable(ctx context.Context, db DB, table string) error {
 // and a single-column FK project_id -> project.id ON DELETE CASCADE, the
 // scenario_seed BIGINT NOT NULL column (the per-scenario seed persisted from
 // the EDS wire; a table missing or mis-typing it is a pre-seed-contract
-// table and fails startup), plus the additive round bookkeeping columns
+// table and fails startup), the nullable configmap JSONB column (the
+// accepted Translator file data; a table missing or mis-typing it is a
+// pre-artifact-contract table and fails startup — there is no ALTER
+// migration), plus the additive round bookkeeping columns
 // (runner_round, round_reps, round_computed_reps) and the evaluation
 // publication guards (evaluation_attempts, evaluation_publish_started_at,
 // evaluation_request_published_at). A table missing or mis-typing any of them
@@ -219,6 +231,7 @@ func validateScenarioStatusTable(ctx context.Context, db DB, table, projectTable
 		{"translation_request_published_at", "timestamptz", false},
 		{"recipe_info", "jsonb", false},
 		{"container_image", "text", false},
+		{"configmap", "jsonb", false},
 		{"confidence_metric", "float8", false},
 		{"runner_round", "int4", true},
 		{"round_reps", "int4", true},

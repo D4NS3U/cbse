@@ -42,12 +42,14 @@ type viewRow struct {
 }
 
 // serverRecipeFKs is the fake's in-memory recipe locator row; the
-// scenario_seed FK is int64 (the entry table's id column is BIGINT).
+// scenario_seed FK is int64 (the entry table's id column is BIGINT) and the
+// row carries the recipe's resolved artifact output mode.
 type serverRecipeFKs struct {
 	ArrivalRateID  int
 	ServiceRateID  int
 	RunDurationID  int
 	ScenarioSeedID int64
+	ArtifactMode   string
 }
 
 // fakeStore is the in-memory Store the server tests drive: it models the
@@ -114,7 +116,14 @@ func (f *fakeStore) Save(_ context.Context, entries []recipestore.Entry, recipes
 		if r.ParametersetID < 5 {
 			return 0, 0, fmt.Errorf("%w: id %d", recipestore.ErrReservedID, r.ParametersetID)
 		}
-		f.recipes[r.ParametersetID] = serverRecipeFKs{r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID}
+		mode := r.ArtifactMode
+		if mode == "" {
+			mode = wire.ArtifactModeImage
+		}
+		if !wire.ValidArtifactMode(mode) {
+			return 0, 0, fmt.Errorf("invalid artifact_mode %q", mode)
+		}
+		f.recipes[r.ParametersetID] = serverRecipeFKs{r.ArrivalRateID, r.ServiceRateID, r.RunDurationID, r.ScenarioSeedID, mode}
 		if f.nextRecipe <= r.ParametersetID {
 			f.nextRecipe = r.ParametersetID + 1
 		}
@@ -356,6 +365,116 @@ func TestRecipeCreate(t *testing.T) {
 	// A FK that references no entry in this process is refused.
 	if w := do(t, app, http.MethodPost, "/api/recipes", `{"arrival_rate_id":99,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("unassigned FK = %d (want 400)", w.Code)
+	}
+}
+
+// TestRecipeCreateArtifactMode covers the recipe's artifact output mode at
+// the API: the omitted field resolves to image (the legacy default) and the
+// state surfaces it; each explicit mode is admitted; an unknown string and
+// an explicit null are refused with a 400 (an invalid value is never a
+// default).
+func TestRecipeCreateArtifactMode(t *testing.T) {
+	app, _ := newApp(t, newFakeStore(), readyReply)
+	for param, value := range map[string]int{
+		"arrival_rate": 2, "service_rate": 4, "run_duration": 100, "scenario_seed": 1001,
+	} {
+		w := do(t, app, http.MethodPost, "/api/entries", fmt.Sprintf(`{"parameter":%q,"value":%d}`, param, value))
+		if w.Code != http.StatusOK {
+			t.Fatalf("add entry %s: %d %s", param, w.Code, w.Body.String())
+		}
+	}
+	fk := `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5`
+
+	// Omitted mode: the legacy image default.
+	w := do(t, app, http.MethodPost, "/api/recipes", fk+"}")
+	if w.Code != http.StatusOK {
+		t.Fatalf("recipe without mode = %d %s", w.Code, w.Body.String())
+	}
+	// Explicit modes are admitted.
+	for _, mode := range []string{"image", "configmap", "both"} {
+		w = do(t, app, http.MethodPost, "/api/recipes", fmt.Sprintf("%s,\"artifact_mode\":%q}", fk, mode))
+		if w.Code != http.StatusOK {
+			t.Fatalf("recipe with mode %q = %d %s", mode, w.Code, w.Body.String())
+		}
+	}
+	// An unknown string is never a default.
+	if w := do(t, app, http.MethodPost, "/api/recipes", fk+`,"artifact_mode":"banana"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown mode = %d (want 400)", w.Code)
+	}
+	// An explicit null is not an omission.
+	if w := do(t, app, http.MethodPost, "/api/recipes", fk+`,"artifact_mode":null}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("null mode = %d (want 400)", w.Code)
+	}
+
+	// The state surfaces the resolved mode of every recipe.
+	st := getState(t, app)
+	if len(st.Design.Recipes) != 4 {
+		t.Fatalf("recipes = %+v, want 4", st.Design.Recipes)
+	}
+	want := []string{"image", "image", "configmap", "both"}
+	for i, r := range st.Design.Recipes {
+		if r.ArtifactMode != want[i] {
+			t.Fatalf("recipe %d mode = %q, want %q", i, r.ArtifactMode, want[i])
+		}
+	}
+}
+
+// TestStartPublishesArtifactModeRoundTrip is the recipe create/read ->
+// scenario batch round trip: the mode chosen at recipe creation rides the
+// published batch's recipe_info (explicitly, including the image default)
+// while the parameter locator and the saved-view scenario seed are
+// preserved.
+func TestStartPublishesArtifactModeRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		mode      string
+		published string
+	}{
+		{"", "image"}, // omitted -> the explicit image default
+		{"configmap", "configmap"},
+		{"both", "both"},
+	} {
+		app, nc := newApp(t, newFakeStore(), readyReply)
+		for param, value := range map[string]int{
+			"arrival_rate": 2, "service_rate": 4, "run_duration": 100, "scenario_seed": 1001,
+		} {
+			w := do(t, app, http.MethodPost, "/api/entries", fmt.Sprintf(`{"parameter":%q,"value":%d}`, param, value))
+			if w.Code != http.StatusOK {
+				t.Fatalf("add entry %s: %d %s", param, w.Code, w.Body.String())
+			}
+		}
+		body := `{"arrival_rate_id":5,"service_rate_id":5,"run_duration_id":5,"scenario_seed_id":5`
+		if tc.mode != "" {
+			body += fmt.Sprintf(",\"artifact_mode\":%q", tc.mode)
+		}
+		body += "}"
+		w := do(t, app, http.MethodPost, "/api/recipes", body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("recipe (mode %q) = %d %s", tc.mode, w.Code, w.Body.String())
+		}
+		w = do(t, app, http.MethodPost, "/api/scenarios", `{"priority":1,"number_of_reps":20,"confidence_metric":0.91,"parameterset_id":5}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("scenario = %d %s", w.Code, w.Body.String())
+		}
+		do(t, app, http.MethodPost, "/api/save", "")
+		w = do(t, app, http.MethodPost, "/api/start", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("start (mode %q) = %d %s", tc.mode, w.Code, w.Body.String())
+		}
+		_, data := nc.lastPublish()
+		batch, err := wire.DecodeScenarioBatch([]byte(data))
+		if err != nil {
+			t.Fatalf("published payload: %v", err)
+		}
+		if len(batch.Scenarios) != 1 {
+			t.Fatalf("batch = %+v", batch)
+		}
+		r := batch.Scenarios[0]
+		if r.RecipeInfo.ParametersetID != 5 || r.ScenarioSeed != 1001 || r.ConfidenceMetric != 0.91 {
+			t.Fatalf("the locator and seed must survive the round trip: %+v", r)
+		}
+		if r.RecipeInfo.ArtifactMode != tc.published {
+			t.Fatalf("published artifact_mode = %q, want %q (payload %s)", r.RecipeInfo.ArtifactMode, tc.published, data)
+		}
 	}
 }
 

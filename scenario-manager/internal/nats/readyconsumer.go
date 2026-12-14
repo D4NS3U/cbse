@@ -28,23 +28,67 @@ import (
 	natsgo "github.com/nats-io/nats.go"
 )
 
-// TranslatorReadyConsumer implements communication.TranslatorReadyConsumer. It
-// consumes translator-ready messages from the JetStream durable consumer
+// TranslatorReadyConsumer implements communication.TranslatorReadyConsumer.
+// It consumes translator-ready messages from the JetStream durable consumer
 // scenario-manager-translator-ready (queue group
-// scenario-manager-translator-ready, filter cbse.*.*.trans.*.ready). It parses
-// and validates the subject and payload, applies the lifecycle gate, and
-// delegates to the ready workflow's TranslatorReadyHandler. An invalid subject
-// shape, invalid identity, non-positive scenario id or translation attempt, or
-// a terminal experiment is permanent poison (ACK, no mutation); an unavailable
-// experiment or a transient dependency failure is NAK; the handler's
-// TranslatorReadyHandled maps to ACK and TranslatorReadyRetry maps to NAK.
+// scenario-manager-translator-ready, filter cbse.*.*.trans.*.ready). It
+// parses and validates the subject and payload, applies the serialized-ready
+// envelope limit, applies the lifecycle gate, and delegates to the ready
+// workflow's TranslatorReadyHandler. An invalid subject shape, an oversized
+// payload, invalid identity, non-positive scenario id or translation attempt,
+// or a terminal experiment is permanent poison (ACK, no mutation); an
+// unavailable experiment or a transient dependency failure is NAK; the
+// handler's TranslatorReadyHandled maps to ACK and TranslatorReadyRetry maps
+// to NAK.
 type TranslatorReadyConsumer struct {
 	a *Adapters
+	// envelopeLimit is the inclusive ceiling on the serialized ready payload
+	// (bytes, including JSON escaping). It is the canonical limit by default
+	// and the lower broker/stream limit when the reconciled stream configures
+	// one (MaxMsgSize > 0); a lower broker limit wins, and the SM never
+	// raises infrastructure limits.
+	envelopeLimit int
 }
 
-// NewTranslatorReadyConsumer returns a consumer bound to the adapter set.
+// NewTranslatorReadyConsumer returns a consumer bound to the adapter set with
+// the canonical envelope limit (StartTranslatorReadyConsumer refines it from
+// the reconciled stream configuration).
 func NewTranslatorReadyConsumer(a *Adapters) *TranslatorReadyConsumer {
-	return &TranslatorReadyConsumer{a: a}
+	return &TranslatorReadyConsumer{a: a, envelopeLimit: ReadyEnvelopeLimitCanonical}
+}
+
+// ReadyEnvelopeLimitCanonical is the inclusive application-level ceiling on
+// the complete Translator ready message as serialized on the wire (1 MiB,
+// including JSON escaping). The broker/stream limit, when lower, wins.
+const ReadyEnvelopeLimitCanonical = 1 << 20 // 1,048,576 bytes
+
+// EffectiveReadyEnvelopeLimit resolves the ready envelope limit against the
+// broker/stream limit: the canonical 1 MiB, or the broker limit when it is
+// configured (positive) and lower. A lower broker or stream limit wins; the
+// Scenario Manager never raises infrastructure limits.
+func EffectiveReadyEnvelopeLimit(brokerLimit int32) int {
+	if brokerLimit > 0 && int(brokerLimit) < ReadyEnvelopeLimitCanonical {
+		return int(brokerLimit)
+	}
+	return ReadyEnvelopeLimitCanonical
+}
+
+// resolveEnvelopeLimit refines the consumer's envelope limit from the
+// reconciled translator stream configuration. A stream without a configured
+// maximum message size (MaxMsgSize <= 0) keeps the canonical limit.
+func (c *TranslatorReadyConsumer) resolveEnvelopeLimit() error {
+	if c.a == nil || c.a.js == nil {
+		return fmt.Errorf("JetStream context is not initialized")
+	}
+	info, err := c.a.js.StreamInfo(TranslatorStreamName)
+	if err != nil {
+		return fmt.Errorf("read %s stream configuration: %w", TranslatorStreamName, err)
+	}
+	if info == nil {
+		return fmt.Errorf("read %s stream configuration: nil stream info", TranslatorStreamName)
+	}
+	c.envelopeLimit = EffectiveReadyEnvelopeLimit(info.Config.MaxMsgSize)
+	return nil
 }
 
 // StartTranslatorReadyConsumer attaches to the reconciled SM-owned
@@ -56,6 +100,12 @@ func (c *TranslatorReadyConsumer) StartTranslatorReadyConsumer(ctx context.Conte
 	}
 	if handler == nil {
 		return fmt.Errorf("translator ready handler must not be nil")
+	}
+	// Resolve the serialized-ready envelope limit before any delivery is
+	// handled: the canonical limit, or the lower broker/stream limit when the
+	// reconciled stream configures one.
+	if err := c.resolveEnvelopeLimit(); err != nil {
+		return err
 	}
 	cfg := TranslatorReadyConsumerConfig()
 	if _, err := c.a.js.QueueSubscribe(subject.TranslatorReadyStreamSubject, cfg.DeliverGroup, func(msg *natsgo.Msg) {
@@ -94,6 +144,13 @@ func (c *TranslatorReadyConsumer) handleTranslatorReady(ctx context.Context, sub
 	}
 	identity := subject.Identity{Namespace: parsed.Namespace, Project: parsed.Project}
 
+	// Serialized-ready envelope limit: an oversized message is rejected
+	// before any decode or persistence. The diagnostic reports the sizes
+	// only, never the payload.
+	if len(data) > c.envelopeLimit {
+		return decisionACK, fmt.Errorf("ready payload %d bytes exceeds the %d-byte serialized-ready envelope limit", len(data), c.envelopeLimit)
+	}
+
 	var payload translatorReadyPayload
 	if err := decodeStrict(data, &payload); err != nil {
 		return decisionACK, fmt.Errorf("decode ready payload: %w", err)
@@ -121,6 +178,7 @@ func (c *TranslatorReadyConsumer) handleTranslatorReady(ctx context.Context, sub
 		ScenarioID:         id,
 		TranslationAttempt: payload.TranslationAttempt,
 		ContainerImage:     payload.ContainerImage,
+		ConfigMap:          payload.ConfigMap,
 	}
 	result := handler(ctx, ready)
 	switch result.Status {
