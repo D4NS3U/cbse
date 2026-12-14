@@ -86,48 +86,97 @@ func NewExampleGenerator() *ExampleGenerator {
 }
 
 // RecipeError is a permanent generator-input failure: recipe_info is missing,
-// null, malformed, a non-object, lacks a positive integer parameterset_id, or
-// carries an unknown field. The framework treats it as a generator failure and
-// follows the confirmed empty-image workflow.
+// null, malformed, a non-object, lacks a positive integer parameterset_id,
+// carries an unknown field, carries an explicit invalid artifact_mode, or the
+// resolved artifact mode is not supported by this generator. The framework
+// treats it as a generator failure and follows the confirmed empty-image
+// workflow.
 type RecipeError struct{ msg string }
 
 func (e *RecipeError) Error() string { return "recipe_info: " + e.msg }
 
-// ValidateRecipe validates that recipe_info is exactly one JSON object
-// containing one positive integer lookup key parameterset_id and no other
-// fields. It returns the validated parameterset_id.
-func (g *ExampleGenerator) ValidateRecipe(recipeInfo json.RawMessage) (int, error) {
+// Artifact output mode values carried by recipe_info.artifact_mode (the
+// reference recipe locator the EDS publishes). The three-value domain matches
+// the EDS wire contract; an omitted field is the legacy image default.
+const (
+	// ArtifactModeImage requests only the Translator-generated runner image.
+	ArtifactModeImage = "image"
+	// ArtifactModeConfigMap requests only the accepted ConfigMap file data
+	// (the effective runner image is the experiment base digest; no image
+	// generation). The generation path lands with the A3 generator update.
+	ArtifactModeConfigMap = "configmap"
+	// ArtifactModeBoth requests the accepted runner image and the ConfigMap
+	// file data. The generation path lands with the A3 generator update.
+	ArtifactModeBoth = "both"
+)
+
+// ValidateRecipe validates the strict reference-recipe locator contract:
+// exactly one JSON object with a positive integer parameterset_id and, when
+// present, an artifact_mode that is one of image, configmap, or both. An
+// omitted artifact_mode is the legacy image default; an explicit null,
+// a non-string value, and an unknown string are rejected (an invalid value
+// is never a default), and any other unknown field is rejected. It returns
+// the validated parameterset_id and the resolved artifact mode.
+func (g *ExampleGenerator) ValidateRecipe(recipeInfo json.RawMessage) (int, string, error) {
 	if len(recipeInfo) == 0 || string(recipeInfo) == "null" {
-		return 0, &RecipeError{msg: "missing or null"}
+		return 0, "", &RecipeError{msg: "missing or null"}
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(recipeInfo, &obj); err != nil {
-		return 0, &RecipeError{msg: "malformed JSON"}
+		return 0, "", &RecipeError{msg: "malformed JSON"}
 	}
-	if len(obj) != 1 {
-		return 0, &RecipeError{msg: "must contain exactly one field"}
+	for key := range obj {
+		switch key {
+		case "parameterset_id", "artifact_mode":
+		default:
+			return 0, "", &RecipeError{msg: "unknown field " + key + " (allowed: parameterset_id, artifact_mode)"}
+		}
 	}
 	raw, ok := obj["parameterset_id"]
 	if !ok {
-		return 0, &RecipeError{msg: "missing parameterset_id"}
+		return 0, "", &RecipeError{msg: "missing parameterset_id"}
 	}
 	if string(raw) == "null" {
-		return 0, &RecipeError{msg: "parameterset_id is null"}
+		return 0, "", &RecipeError{msg: "parameterset_id is null"}
 	}
 	var id int
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return 0, &RecipeError{msg: "parameterset_id is not an integer"}
+		return 0, "", &RecipeError{msg: "parameterset_id is not an integer"}
 	}
 	if id <= 0 {
-		return 0, &RecipeError{msg: "parameterset_id must be a positive integer"}
+		return 0, "", &RecipeError{msg: "parameterset_id must be a positive integer"}
 	}
-	return id, nil
+	mode := ArtifactModeImage
+	if modeRaw, ok := obj["artifact_mode"]; ok {
+		if string(modeRaw) == "null" {
+			return 0, "", &RecipeError{msg: "artifact_mode is null (an explicit null is not an omission)"}
+		}
+		var modeString string
+		if err := json.Unmarshal(modeRaw, &modeString); err != nil {
+			return 0, "", &RecipeError{msg: "artifact_mode is not a string"}
+		}
+		switch modeString {
+		case ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth:
+			mode = modeString
+		default:
+			return 0, "", &RecipeError{msg: "artifact_mode " + modeString + " must be one of image, configmap, both"}
+		}
+	}
+	return id, mode, nil
 }
 
-// Generate validates the recipe, performs the predefined Scenario Detail
-// Database parameter lookup, and writes the complete Docker build context into
-// in.Workspace. It bakes the Result DB connection and the resolved parameters
-// into the generated runner image and never bakes the Detail DB connection.
+// Generate validates the recipe, enforces this generator's artifact-mode
+// support, performs the predefined Scenario Detail Database parameter lookup,
+// and writes the complete Docker build context into in.Workspace. It bakes
+// the Result DB connection and the resolved parameters into the generated
+// runner image and never bakes the Detail DB connection.
+//
+// Artifact-mode support (A1): the reference generator produces the
+// Translator-generated runner image for the image recipe (omitted or
+// explicit image mode). A configmap or both recipe is a permanent
+// generator-input failure, not an image-only outcome: the ConfigMap file-data
+// and base-digest resolution paths land with the A3 generator update, so this
+// version refuses to treat a non-image request as a valid image-only result.
 func (g *ExampleGenerator) Generate(ctx context.Context, in GenerationInput) error {
 	if in.Workspace == "" {
 		return fmt.Errorf("generator: workspace is empty")
@@ -135,9 +184,12 @@ func (g *ExampleGenerator) Generate(ctx context.Context, in GenerationInput) err
 	if in.BaseImage == "" {
 		return fmt.Errorf("generator: base image is empty")
 	}
-	parametersetID, err := g.ValidateRecipe(in.RecipeInfo)
+	parametersetID, mode, err := g.ValidateRecipe(in.RecipeInfo)
 	if err != nil {
 		return err
+	}
+	if mode != ArtifactModeImage {
+		return &RecipeError{msg: "artifact mode " + mode + " is not supported by the reference generator (image generation only; the configmap and both generation paths land with the A3 generator update)"}
 	}
 
 	connector := g.Connector
