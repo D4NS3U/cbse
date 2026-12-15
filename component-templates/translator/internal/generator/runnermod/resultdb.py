@@ -50,7 +50,7 @@ the current Pod attempt. The runner performs no inner retry.
 
 import json
 
-from database_endpoint import dispatcher
+import database_endpoint
 
 # Exact required attempt-table column shape, in ordinal position:
 # (column_name, data_type, is_nullable, column_default predicate).
@@ -120,7 +120,7 @@ def _connect(db_config, deadline=None):
         "password": db_config["password"],
         "dbname": db_config["dbname"],
     }
-    result = dispatcher.dial(ep, connector=connector, deadline=deadline)
+    result = database_endpoint.dial(ep, connector=connector, deadline=deadline)
     return result["conn"]
 
 

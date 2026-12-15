@@ -91,6 +91,24 @@ func run() error {
 	}
 	defer nc.Close()
 
+	// JetStream context for the ready-envelope limit resolution (the
+	// reconciled translator stream's configured maximum message size; a
+	// lower broker limit wins against the canonical 1 MiB).
+	js, err := nc.JetStream()
+	if err != nil {
+		return fmt.Errorf("nats jetstream: %w", err)
+	}
+	streamMaxMsgSize := func(ctx context.Context) (int32, error) {
+		info, err := js.StreamInfo(cfg.Stream)
+		if err != nil {
+			return 0, err
+		}
+		if info == nil {
+			return 0, errors.New("translator stream info is nil")
+		}
+		return info.Config.MaxMsgSize, nil
+	}
+
 	// Per-experiment request consumer / ready publisher / consumer manager.
 	msgClient, err := messaging.NewClient(nc, cfg.Stream, cfg.ExperimentUID, cfg.Namespace, cfg.Project, cfg.RequestSubject)
 	if err != nil {
@@ -98,15 +116,16 @@ func run() error {
 	}
 
 	tr := translator.New(translator.Deps{
-		Config:      cfg,
-		Workspace:   ws,
-		Generator:   gen,
-		Registry:    regClient,
-		Solve:       buildkit.SolveFuncFor(bkc, authConfig),
-		ListWorkers: buildkit.ListWorkersFuncFor(bkc),
-		Consumer:    msgClient,
-		Publisher:   msgClient,
-		Manager:     msgClient,
+		Config:           cfg,
+		Workspace:        ws,
+		Generator:        gen,
+		Registry:         regClient,
+		Solve:            buildkit.SolveFuncFor(bkc, authConfig),
+		ListWorkers:      buildkit.ListWorkersFuncFor(bkc),
+		Consumer:         msgClient,
+		Publisher:        msgClient,
+		Manager:          msgClient,
+		StreamMaxMsgSize: streamMaxMsgSize,
 	})
 
 	log.Printf("translator: starting for experiment %s namespace=%s project=%s", cfg.ExperimentUID, cfg.Namespace, cfg.Project)
