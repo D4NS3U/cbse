@@ -77,12 +77,16 @@ func (c Check) String() string {
 // namespace: get/list/watch/patch on alpha4
 // simulationexperiments; patch on the simulationexperiments/status
 // subresource (the SM-owned scenarioManagerVerdict report, written only by
-// the aggregate pass); create/delete/get/list/watch on batch jobs; get on the
-// fixed registry Secret; and get on core serviceaccounts. SM receives no
-// deletecollection, Pod, ConfigMap, Job update/patch, experiment
-// status/update/delete (the status patch above is the single deliberate
-// exception - the narrow SM-owned report field), PriorityClass, RuntimeClass,
-// or RBAC-management permission, so those are deliberately absent.
+// the aggregate pass); create/delete/get/list/watch on batch jobs;
+// create/get/list/delete on core configmaps (the experiment-owned runner
+// artifact maps: create/get at runner start, list/delete at deletion
+// cleanup); get on the fixed registry Secret; and get on core
+// serviceaccounts. SM receives no configmap watch/update/patch (the maps are
+// immutable and never mutated by SM), no deletecollection, Pod, Job
+// update/patch, experiment status/update/delete (the status patch above is
+// the single deliberate exception - the narrow SM-owned report field),
+// PriorityClass, RuntimeClass, or RBAC-management permission, so those are
+// deliberately absent.
 func RequiredChecks(namespace string) []Check {
 	checks := []Check{
 		// Alpha4 SimulationExperiments: get, list, watch, patch (finalizer),
@@ -100,6 +104,13 @@ func RequiredChecks(namespace string) []Check {
 		{Group: "batch", Resource: "jobs", Verb: "get"},
 		{Group: "batch", Resource: "jobs", Verb: "list"},
 		{Group: "batch", Resource: "jobs", Verb: "watch"},
+		// Core ConfigMaps (runner artifact maps): create/get at runner start
+		// (creation and AlreadyExists verification), list/delete at deletion
+		// cleanup. No watch, update, or patch: the maps are immutable.
+		{Group: "", Resource: "configmaps", Verb: "create"},
+		{Group: "", Resource: "configmaps", Verb: "get"},
+		{Group: "", Resource: "configmaps", Verb: "list"},
+		{Group: "", Resource: "configmaps", Verb: "delete"},
 		// Core Secret (fixed name): get only.
 		{Group: "", Resource: "secrets", Verb: "get", Name: RegistrySecretName},
 		// Core ServiceAccounts: get only (no list/watch).

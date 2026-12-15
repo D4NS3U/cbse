@@ -49,26 +49,31 @@ type PPSCleaner interface {
 // nats package's canonical constants.
 //
 //  1. Delete and confirm absence of all ownership-verified runner Jobs.
-//  2. Retrieve and ownership-verify the per-experiment Translator consumer; a
+//  2. Delete and confirm absence of all ownership-verified runner artifact
+//     ConfigMaps, including maps created before a Job ever existed (a crash
+//     between map and Job creation still owns the map to the experiment).
+//  3. Retrieve and ownership-verify the per-experiment Translator consumer; a
 //     missing consumer is success, a collision fails the attempt.
-//  3. Purge cbse.<ns>.<proj>.eds.scenarios from edsStreamName.
-//  4. Purge cbse.<ns>.<proj>.trans.request from translatorStreamName.
-//  5. Purge cbse.<ns>.<proj>.trans.*.ready from translatorStreamName.
-//  6. Delete the (project_namespace, project_name) row; ON DELETE CASCADE
+//  4. Purge cbse.<ns>.<proj>.eds.scenarios from edsStreamName.
+//  5. Purge cbse.<ns>.<proj>.trans.request from translatorStreamName.
+//  6. Purge cbse.<ns>.<proj>.trans.*.ready from translatorStreamName.
+//  7. Delete the (project_namespace, project_name) row; ON DELETE CASCADE
 //     removes its scenarios.
-//  7. Final verified Job absence check.
-//  8. Remove the SM finalizer.
+//  8. Final verified workload absence check (runner Jobs and artifact
+//     ConfigMaps).
 //  9. Purge cbse.<ns>.<proj>.pps.request from ppsStreamName.
 //  10. Purge cbse.<ns>.<proj>.pps.*.evaluation from ppsStreamName.
 //  11. Retrieve and ownership-verify the per-experiment PPS consumer; a missing
 //     consumer is success, a collision fails the attempt.
+//  12. Remove the SM finalizer (always last).
 //
-// A missing stream, consumer, project row, verified Job, or finalizer is
-// success. Any failure returns an error so the caller retains the finalizer
-// and retries on the fixed cadence.
+// A missing stream, consumer, project row, verified Job, verified ConfigMap, or
+// finalizer is success. Any failure returns an error so the caller retains the
+// finalizer and retries on the fixed cadence.
 //
 // Steps 9-11 are the PPS deletion-cleanup extension, appended to the
-// translator-flow steps without renumbering them.
+// translator-flow steps; step 2 is the runner artifact ConfigMap extension
+// (A2), which owns the maps the experiment created before deletion.
 func RunDeletionCleanup(ctx context.Context, k8s client.Client, store ProjectStore, msg MessagingCleaner, pps PPSCleaner, edsStreamName, translatorStreamName, ppsStreamName string, exp *experimentalpha4.SimulationExperiment) error {
 	if exp == nil {
 		return fmt.Errorf("deletion cleanup: experiment must not be nil")
@@ -91,20 +96,31 @@ func RunDeletionCleanup(ctx context.Context, k8s client.Client, store ProjectSto
 		return fmt.Errorf("deletion cleanup step 1 (confirm jobs absent): %w", err)
 	}
 
-	// 2. Retrieve and ownership-verify the Translator consumer, then delete.
-	if err := msg.DeleteTranslatorConsumer(ctx, string(exp.UID), exp.Namespace, exp.Name); err != nil {
-		return fmt.Errorf("deletion cleanup step 2 (translator consumer): %w", err)
+	// 2. Delete and confirm absence of verified runner artifact ConfigMaps.
+	// The experiment owns the map lifetime across all waves and replacement
+	// Pods, including maps created before a Job existed.
+	deletedMaps, err := DeleteVerifiedRunnerConfigMaps(ctx, k8s, exp)
+	if err != nil {
+		return fmt.Errorf("deletion cleanup step 2 (delete configmaps): %w", err)
+	}
+	if err := ConfirmRunnerConfigMapsAbsent(ctx, k8s, exp.Namespace, deletedMaps); err != nil {
+		return fmt.Errorf("deletion cleanup step 2 (confirm configmaps absent): %w", err)
 	}
 
-	// 3-5. Subject-filtered purges on the two shared streams.
+	// 3. Retrieve and ownership-verify the Translator consumer, then delete.
+	if err := msg.DeleteTranslatorConsumer(ctx, string(exp.UID), exp.Namespace, exp.Name); err != nil {
+		return fmt.Errorf("deletion cleanup step 3 (translator consumer): %w", err)
+	}
+
+	// 4-6. Subject-filtered purges on the two shared streams.
 	purges := []struct {
 		stream  string
 		subject string
 		step    int
 	}{
-		{edsStreamName, subject.EDSBatchSubject(nsIdent, projIdent), 3},
-		{translatorStreamName, subject.TranslatorRequestSubject(nsIdent, projIdent), 4},
-		{translatorStreamName, subject.TranslatorReadyWildcardSubject(nsIdent, projIdent), 5},
+		{edsStreamName, subject.EDSBatchSubject(nsIdent, projIdent), 4},
+		{translatorStreamName, subject.TranslatorRequestSubject(nsIdent, projIdent), 5},
+		{translatorStreamName, subject.TranslatorReadyWildcardSubject(nsIdent, projIdent), 6},
 	}
 	for _, p := range purges {
 		if err := msg.PurgeSubject(ctx, p.stream, p.subject); err != nil {
@@ -112,25 +128,28 @@ func RunDeletionCleanup(ctx context.Context, k8s client.Client, store ProjectSto
 		}
 	}
 
-	// 6. Delete the project row; cascade removes its scenarios. A missing row is
+	// 7. Delete the project row; cascade removes its scenarios. A missing row is
 	// success.
 	if err := store.DeleteProjectByNamespaceAndName(ctx, exp.Namespace, exp.Name); err != nil {
-		return fmt.Errorf("deletion cleanup step 6 (delete project): %w", err)
+		return fmt.Errorf("deletion cleanup step 7 (delete project): %w", err)
 	}
 
-	// 7. Final verified Job absence check.
+	// 8. Final verified workload absence check (Jobs and ConfigMaps).
 	if err := ConfirmAllRunnerJobsAbsent(ctx, k8s, exp); err != nil {
-		return fmt.Errorf("deletion cleanup step 7 (final job absence): %w", err)
+		return fmt.Errorf("deletion cleanup step 8 (final job absence): %w", err)
+	}
+	if err := ConfirmAllRunnerConfigMapsAbsent(ctx, k8s, exp); err != nil {
+		return fmt.Errorf("deletion cleanup step 8 (final configmap absence): %w", err)
 	}
 
-	// 8-9. PPS subject-filtered purges on the PPS stream.
+	// 9-10. PPS subject-filtered purges on the PPS stream.
 	ppsPurges := []struct {
 		stream  string
 		subject string
 		step    int
 	}{
-		{ppsStreamName, subject.PPSRequestSubject(nsIdent, projIdent), 8},
-		{ppsStreamName, subject.PPSEvaluationWildcardSubject(nsIdent, projIdent), 9},
+		{ppsStreamName, subject.PPSRequestSubject(nsIdent, projIdent), 9},
+		{ppsStreamName, subject.PPSEvaluationWildcardSubject(nsIdent, projIdent), 10},
 	}
 	for _, p := range ppsPurges {
 		if err := msg.PurgeSubject(ctx, p.stream, p.subject); err != nil {
@@ -138,12 +157,12 @@ func RunDeletionCleanup(ctx context.Context, k8s client.Client, store ProjectSto
 		}
 	}
 
-	// 10. Retrieve and ownership-verify the PPS consumer, then delete.
+	// 11. Retrieve and ownership-verify the PPS consumer, then delete.
 	if err := pps.DeletePPSConsumer(ctx, string(exp.UID), exp.Namespace, exp.Name); err != nil {
-		return fmt.Errorf("deletion cleanup step 10 (pps consumer): %w", err)
+		return fmt.Errorf("deletion cleanup step 11 (pps consumer): %w", err)
 	}
 
-	// 11. Remove the SM finalizer — the completion signal and the LAST step.
+	// 12. Remove the SM finalizer — the completion signal and the LAST step.
 	// The finalizer gates the entire cleanup: while it is present, a failed
 	// attempt retries the idempotent sequence on the still-existing object;
 	// once it is removed the API server deletes the object immediately, so no

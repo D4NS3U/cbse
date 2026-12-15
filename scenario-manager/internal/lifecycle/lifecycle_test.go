@@ -22,6 +22,7 @@ import (
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,8 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-// testScheme registers the alpha4 SimulationExperiment and batch/v1 Job types
-// for the fake client.
+// testScheme registers the alpha4 SimulationExperiment, batch/v1 Job, and
+// core/v1 ConfigMap types for the fake client.
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -40,6 +41,9 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	}
 	if err := batchv1.AddToScheme(s); err != nil {
 		t.Fatalf("add batch/v1 to scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core/v1 to scheme: %v", err)
 	}
 	return s
 }

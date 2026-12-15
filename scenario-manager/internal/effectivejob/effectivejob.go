@@ -24,13 +24,18 @@
 // the required registry image-pull Secret, and the four framework runtime
 // coordinate variables injected into the single regular runner container
 // (persisted root/scenario seeds, the round's replication offset, and the
-// Downward API completion-index projection).
+// Downward API completion-index projection). For either file-bearing outcome
+// the builder also adds the reserved artifact ConfigMap volume/mount
+// (read-only, /opt/cbse/config) and the restricted Result DB connection
+// Secret mount (read-only, /resultdb-connection); map-only mode additionally
+// invokes the base image entrypoint on the mounted entrypoint.
 package effectivejob
 
 import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
@@ -51,6 +56,32 @@ const globalBackoffLimit int32 = 4
 // runnerContainerName is the single regular container the Operator requires in
 // a custom runner template and that the default template supplies.
 const runnerContainerName = "runner"
+
+// Reserved runner artifact ConfigMap identity and the agreed restricted Result
+// DB connection mount. The volume names and mount paths are owned by the CBSE
+// executable contract for every file-bearing runner Pod: the artifact ConfigMap
+// is mounted read-only into the regular runner container at
+// runnerConfigMountPath, and the experiment's Result DB connection Secret
+// (<experiment-name>-resultdb-sct, generated and owner-referenced by the
+// Operator) is mounted read-only at resultdbMountPath. The Operator's
+// runner-template policy rejects these exact volume names and mount paths in
+// every container, so a validated template never carries them; the builder
+// checks anyway and fails closed rather than silently overriding.
+// The Secret name derivation mirrors the Operator's <experiment-name>-resultdb-sct
+// convention without a cross-module import.
+const (
+	runnerConfigVolumeName = "cbse-runner-config"
+	runnerConfigMountPath  = "/opt/cbse/config"
+	resultdbVolumeName     = "resultdb-connection"
+	resultdbMountPath      = "/resultdb-connection"
+	resultdbSecretSuffix   = "-resultdb-sct"
+)
+
+// mapOnlyEntrypoint is the ConfigMap-only runner invocation per the settled
+// runner file contract: the base image's Python interpreter executes the
+// mounted entrypoint script. The Operator forbids runner command/args in
+// validated templates, so the builder injects them only for map-only outcomes.
+var mapOnlyEntrypoint = []string{"python3", "/opt/cbse/config/main.py"}
 
 // frameworkCoordEnv are the exact framework-owned runtime coordinate variables
 // the Builder injects into the single regular runner container, in this stable
@@ -86,6 +117,15 @@ var completionIndexFieldRef = corev1.ObjectFieldSelector{
 // before this round (explicit 0 in round 1). They are validated non-negative
 // and injected into the effective Job template; they are never re-sourced from
 // the live CR and never derived from the round or the Job name.
+//
+// ArtifactMode is the accepted recipe artifact output mode ("image",
+// "configmap", "both"; mirroring the A1 wire domain) and ConfigMap is the
+// accepted A1 artifact file map. An empty ConfigMap is the image-only outcome:
+// no artifact ConfigMap is materialized and the Job keeps its existing command
+// and mounts. For either file-bearing mode the builder adds the reserved
+// artifact ConfigMap volume/mount and the restricted Result DB Secret
+// mount; map-only mode additionally invokes the base image entrypoint on the
+// mounted entrypoint, while both mode keeps the generated image entrypoint.
 type BuildRequest struct {
 	Experiment         *experimentalpha4.SimulationExperiment
 	ScenarioID         int
@@ -96,7 +136,18 @@ type BuildRequest struct {
 	RootSeed           int64
 	ScenarioSeed       int64
 	ReplicationOffset  int
+	ConfigMap          map[string]string
+	ArtifactMode       string
 }
+
+// Accepted artifact output modes (mirrors the A1 wire domain
+// communication.ArtifactMode*: the builder validates the mode without
+// importing the communication package).
+const (
+	ModeImage     = "image"
+	ModeConfigMap = "configmap"
+	ModeBoth      = "both"
+)
 
 // Build returns the effective batch/v1 Job for the request. It merges the
 // Operator-validated runner template (or the default template) with the
@@ -133,6 +184,9 @@ func Build(req BuildRequest) (*batchv1.Job, error) {
 	if err := registry.ValidateDigestImage(req.ContainerImage); err != nil {
 		return nil, fmt.Errorf("runner image: %w", err)
 	}
+	if err := validateArtifactMode(req.ArtifactMode, req.ConfigMap); err != nil {
+		return nil, err
+	}
 
 	exp := req.Experiment
 	uid := exp.UID
@@ -143,6 +197,9 @@ func Build(req BuildRequest) (*batchv1.Job, error) {
 		return nil, err
 	}
 	if err := appendFrameworkCoordinates(podTemplate, req); err != nil {
+		return nil, err
+	}
+	if err := applyArtifactConfig(podTemplate, req); err != nil {
 		return nil, err
 	}
 
@@ -293,19 +350,11 @@ func mergeImagePullSecrets(existing []corev1.LocalObjectReference, required stri
 // named runner; a missing or duplicate runner is a defensive construction
 // failure, not a template-policy re-validation.
 func setRunnerImage(pod *corev1.PodTemplateSpec, image string) error {
-	idx := -1
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == runnerContainerName {
-			if idx >= 0 {
-				return fmt.Errorf("template has more than one runner container")
-			}
-			idx = i
-		}
+	runner, err := runnerContainer(pod)
+	if err != nil {
+		return err
 	}
-	if idx < 0 {
-		return fmt.Errorf("template has no runner container")
-	}
-	pod.Spec.Containers[idx].Image = image
+	runner.Image = image
 	return nil
 }
 
@@ -322,28 +371,138 @@ func setRunnerImage(pod *corev1.PodTemplateSpec, image string) error {
 // function fails closed on a missing or duplicate runner and on any container
 // claiming an exact reserved coordinate name.
 func appendFrameworkCoordinates(pod *corev1.PodTemplateSpec, req BuildRequest) error {
-	idx := -1
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == runnerContainerName {
-			if idx >= 0 {
-				return fmt.Errorf("template has more than one runner container")
-			}
-			idx = i
-		}
-	}
-	if idx < 0 {
-		return fmt.Errorf("template has no runner container")
+	runner, err := runnerContainer(pod)
+	if err != nil {
+		return err
 	}
 	if conflicts := reservedCoordEnvConflicts(pod); len(conflicts) != 0 {
 		return fmt.Errorf("template environment variable %s is reserved by the CBSE random-stream coordinate", conflicts[0])
 	}
-	pod.Spec.Containers[idx].Env = append(pod.Spec.Containers[idx].Env,
+	runner.Env = append(runner.Env,
 		corev1.EnvVar{Name: envRootSeed, Value: strconv.FormatInt(req.RootSeed, 10)},
 		corev1.EnvVar{Name: envScenarioSeed, Value: strconv.FormatInt(req.ScenarioSeed, 10)},
 		corev1.EnvVar{Name: envReplicationOffset, Value: strconv.Itoa(req.ReplicationOffset)},
 		corev1.EnvVar{Name: envCompletionIndex, ValueFrom: &corev1.EnvVarSource{FieldRef: &completionIndexFieldRef}},
 	)
 	return nil
+}
+
+// validateArtifactMode checks the accepted outcome's mode/data consistency:
+// the mode must be in the three-value domain (an empty mode is the legacy
+// image default, mirroring the A1 wire rule "an absent field means image")
+// and must agree with the accepted configmap data (image pairs with no data;
+// configmap and both pair with nonempty data). A mismatch means the
+// persisted accepted outcome is inconsistent; the builder fails closed
+// without inferring the mode.
+func validateArtifactMode(mode string, configMap map[string]string) error {
+	switch mode {
+	case "", ModeImage:
+		if len(configMap) != 0 {
+			return fmt.Errorf("artifact mode %q must not carry configmap data", mode)
+		}
+	case ModeConfigMap, ModeBoth:
+		if len(configMap) == 0 {
+			return fmt.Errorf("artifact mode %q requires the accepted configmap data", mode)
+		}
+	default:
+		return fmt.Errorf("artifact mode %q must be one of %q, %q, %q", mode, ModeImage, ModeConfigMap, ModeBoth)
+	}
+	return nil
+}
+
+// applyArtifactConfig applies the file-bearing outcome contract to the
+// effective Pod template: the reserved artifact ConfigMap volume (sourced
+// from the deterministic, experiment-owned map) and the restricted Result DB
+// connection Secret volume are added to the Pod spec, and both are mounted
+// read-only into the single regular runner container — never into init or
+// sidecar containers. Map-only mode additionally injects the settled
+// entrypoint command (python3 /opt/cbse/config/main.py); both mode keeps the
+// generated image entrypoint. It rejects conflicting reserved volume names,
+// overlapping mount/device paths, and map-only template commands/args rather
+// than silently overriding them (the Operator already rejects all of these
+// in validated templates, so a hit is a defensive construction failure).
+func applyArtifactConfig(pod *corev1.PodTemplateSpec, req BuildRequest) error {
+	if len(req.ConfigMap) == 0 {
+		// Image-only outcome: no artifact ConfigMap, no added volumes or mounts;
+		// the Job keeps its existing command and mounts.
+		return nil
+	}
+	runner, err := runnerContainer(pod)
+	if err != nil {
+		return err
+	}
+	for _, volume := range pod.Spec.Volumes {
+		switch volume.Name {
+		case runnerConfigVolumeName:
+			return fmt.Errorf("template volume %q is reserved by the CBSE runner artifact ConfigMap", volume.Name)
+		case resultdbVolumeName:
+			return fmt.Errorf("template volume %q is reserved by the CBSE Result DB connection Secret mount", volume.Name)
+		}
+	}
+	for _, mount := range runner.VolumeMounts {
+		switch mount.MountPath {
+		case runnerConfigMountPath:
+			return fmt.Errorf("template runner mount %q overlaps the reserved CBSE runner config path", mount.MountPath)
+		case resultdbMountPath:
+			return fmt.Errorf("template runner mount %q overlaps the reserved CBSE Result DB connection path", mount.MountPath)
+		}
+	}
+	for _, device := range runner.VolumeDevices {
+		switch device.DevicePath {
+		case runnerConfigMountPath:
+			return fmt.Errorf("template runner device path %q overlaps the reserved CBSE runner config path", device.DevicePath)
+		case resultdbMountPath:
+			return fmt.Errorf("template runner device path %q overlaps the reserved CBSE Result DB connection path", device.DevicePath)
+		}
+	}
+	if req.ArtifactMode == ModeConfigMap {
+		if len(runner.Command) != 0 || len(runner.Args) != 0 {
+			return fmt.Errorf("template runner command/args conflict with the required map-only entrypoint %s", strings.Join(mapOnlyEntrypoint, " "))
+		}
+		runner.Command = []string{mapOnlyEntrypoint[0]}
+		runner.Args = []string{mapOnlyEntrypoint[1]}
+	}
+	pod.Spec.Volumes = append(pod.Spec.Volumes,
+		corev1.Volume{
+			Name: runnerConfigVolumeName,
+			VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{
+					Name: lifecycle.RunnerConfigMapName(req.Experiment.UID, req.ScenarioID, req.TranslationAttempt),
+				},
+			}},
+		},
+		corev1.Volume{
+			Name: resultdbVolumeName,
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: req.Experiment.Name + resultdbSecretSuffix,
+			}},
+		},
+	)
+	runner.VolumeMounts = append(runner.VolumeMounts,
+		corev1.VolumeMount{Name: runnerConfigVolumeName, MountPath: runnerConfigMountPath, ReadOnly: true},
+		corev1.VolumeMount{Name: resultdbVolumeName, MountPath: resultdbMountPath, ReadOnly: true},
+	)
+	return nil
+}
+
+// runnerContainer returns the single regular runner container of the Pod
+// template. The Operator requires exactly one container named runner in a
+// custom template, so a missing or duplicate runner is a defensive
+// construction failure.
+func runnerContainer(pod *corev1.PodTemplateSpec) (*corev1.Container, error) {
+	idx := -1
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == runnerContainerName {
+			if idx >= 0 {
+				return nil, fmt.Errorf("template has more than one runner container")
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("template has no runner container")
+	}
+	return &pod.Spec.Containers[idx], nil
 }
 
 // reservedCoordEnvConflicts reports the exact reserved coordinate names found
