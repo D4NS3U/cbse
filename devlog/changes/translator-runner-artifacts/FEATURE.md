@@ -51,4 +51,4 @@ Scope summary:
 
 ## Completion and handoff
 
-State: **incomplete — contracts settled; A1 is ready for implementation**. The four linked slices define ownership and acceptance. Use dedicated Orca child branches, Qwen implementation, independent exact-HEAD GLM high review, task/dispatch trailers and recorded test receipts before landing. Merge to `main` and pushing `origin/main` remain separate decisions.
+State: **in progress — A1 landed and independently approved; A2/A3 dispatchable in parallel**. The four linked slices define ownership and acceptance; per-slice receipts are in [IMPLEMENTATION_HANDOFF.md](IMPLEMENTATION_HANDOFF.md). Use dedicated Orca child branches, Qwen implementation, independent exact-HEAD GLM high review, task/dispatch trailers and recorded test receipts before landing. Merge to `main` and pushing `origin/main` remain separate decisions.
