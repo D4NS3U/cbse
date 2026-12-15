@@ -789,3 +789,335 @@ func TestBuildZeroAndMaxInt64SeedsSerialize(t *testing.T) {
 		t.Fatalf("boundary serialization = %q/%q/%q, want 0/9223372036854775807/0", env[0].Value, env[1].Value, env[2].Value)
 	}
 }
+
+// ---- A2: runner artifact ConfigMap and Result DB mount contract ----
+
+var (
+	validBaseDigest = "registry.example.com/cbse/runner-base@sha256:" + strings.Repeat("b", 64)
+	acceptedFiles   = map[string]string{"main.py": "print('sim')\n", "scenario.json": `{"reps": 4}`}
+)
+
+// artifactConfigShape asserts the file-bearing Pod additions: the two reserved
+// volumes, the two read-only runner mounts, and the exact volume sources
+// (deterministic ConfigMap name and <experiment-name>-resultdb-sct Secret).
+func artifactConfigShape(t *testing.T, job *batchv1.Job, exp *experimentalpha4.SimulationExperiment, scenarioID, attempt int) {
+	t.Helper()
+	pod := &job.Spec.Template.Spec
+
+	byName := map[string]corev1.Volume{}
+	for _, v := range pod.Volumes {
+		byName[v.Name] = v
+	}
+	if v, ok := byName["cbse-runner-config"]; !ok || v.ConfigMap == nil {
+		t.Fatalf("artifact configmap volume missing or wrong source: %+v", pod.Volumes)
+	} else if want := "simcfg-" + nats.UIDPrefix(string(exp.UID)) + "-s" + strconv.Itoa(scenarioID) + "-a" + strconv.Itoa(attempt); v.ConfigMap.Name != want {
+		t.Fatalf("configmap volume source = %q, want %q", v.ConfigMap.Name, want)
+	}
+	if v, ok := byName["resultdb-connection"]; !ok || v.Secret == nil {
+		t.Fatalf("resultdb Secret volume missing or wrong source: %+v", pod.Volumes)
+	} else if v.Secret.SecretName != exp.Name+"-resultdb-sct" {
+		t.Fatalf("resultdb Secret volume source = %q, want %q", v.Secret.SecretName, exp.Name+"-resultdb-sct")
+	}
+
+	var runner *corev1.Container
+	for i := range pod.Containers {
+		if pod.Containers[i].Name == "runner" {
+			runner = &pod.Containers[i]
+		}
+	}
+	if runner == nil {
+		t.Fatal("runner container missing")
+	}
+	mounts := map[string]corev1.VolumeMount{}
+	for _, m := range runner.VolumeMounts {
+		mounts[m.MountPath] = m
+	}
+	for _, p := range []string{"/opt/cbse/config", "/resultdb-connection"} {
+		m, ok := mounts[p]
+		if !ok {
+			t.Fatalf("runner missing reserved mount %s: %+v", p, runner.VolumeMounts)
+		}
+		if !m.ReadOnly {
+			t.Fatalf("runner mount %s is not read-only", p)
+		}
+	}
+	if m := mounts["/opt/cbse/config"]; m.Name != "cbse-runner-config" {
+		t.Fatalf("runner config mount name = %q, want cbse-runner-config", m.Name)
+	}
+	if m := mounts["/resultdb-connection"]; m.Name != "resultdb-connection" {
+		t.Fatalf("runner resultdb mount name = %q, want resultdb-connection", m.Name)
+	}
+
+	// The mounts land only on the regular runner container, never on init or
+	// sidecar containers.
+	for i := range pod.InitContainers {
+		for _, m := range pod.InitContainers[i].VolumeMounts {
+			if m.MountPath == "/opt/cbse/config" || m.MountPath == "/resultdb-connection" {
+				t.Fatalf("init container %s carries a reserved mount", pod.InitContainers[i].Name)
+			}
+		}
+	}
+}
+
+// TestBuildConfigMapOnlyDefaultTemplate proves the map-only default-template
+// contract: base digest, the reserved config volume/mount, the restricted
+// Result DB Secret mount, and the settled entrypoint command
+// (python3 /opt/cbse/config/main.py).
+func TestBuildConfigMapOnlyDefaultTemplate(t *testing.T) {
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil)
+	job, err := Build(BuildRequest{
+		Experiment: exp, ScenarioID: 42, TranslationAttempt: 1, Round: 1, NumberOfReps: 7,
+		ContainerImage: validBaseDigest, ConfigMap: acceptedFiles, ArtifactMode: ModeConfigMap,
+	})
+	if err != nil {
+		t.Fatalf("Build configmap-only: %v", err)
+	}
+	artifactConfigShape(t, job, exp, 42, 1)
+	runner := job.Spec.Template.Spec.Containers[0]
+	if runner.Image != validBaseDigest {
+		t.Fatalf("runner image = %q, want the exact base digest", runner.Image)
+	}
+	if len(runner.Command) != 1 || runner.Command[0] != "python3" {
+		t.Fatalf("map-only command = %+v, want [python3]", runner.Command)
+	}
+	if len(runner.Args) != 1 || runner.Args[0] != "/opt/cbse/config/main.py" {
+		t.Fatalf("map-only args = %+v, want [/opt/cbse/config/main.py]", runner.Args)
+	}
+}
+
+// TestBuildBothModeKeepsEntrypoint proves the combined-outcome contract: the
+// generated image digest and entrypoint are preserved (no command injection),
+// and the input files are mounted externally.
+func TestBuildBothModeKeepsEntrypoint(t *testing.T) {
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil)
+	job, err := Build(BuildRequest{
+		Experiment: exp, ScenarioID: 42, TranslationAttempt: 2, Round: 3, NumberOfReps: 5,
+		ContainerImage: validDigest, ConfigMap: map[string]string{"scenario.json": `{"reps": 5}`}, ArtifactMode: ModeBoth,
+	})
+	if err != nil {
+		t.Fatalf("Build both mode: %v", err)
+	}
+	artifactConfigShape(t, job, exp, 42, 2)
+	runner := job.Spec.Template.Spec.Containers[0]
+	if runner.Image != validDigest {
+		t.Fatalf("runner image = %q, want the accepted generated digest", runner.Image)
+	}
+	if len(runner.Command) != 0 || len(runner.Args) != 0 {
+		t.Fatalf("both-mode command/args = %+v/%+v, want none (generated image entrypoint kept)", runner.Command, runner.Args)
+	}
+	// The Job identity is round-scoped while the ConfigMap identity is not.
+	if job.Name != "simrun-1234abcd5678-s42-a2-r3" {
+		t.Fatalf("Job name = %q, want simrun-1234abcd5678-s42-a2-r3", job.Name)
+	}
+}
+
+// TestBuildImageOnlyCreatesNoArtifactMount proves the image-only outcome: no
+// artifact ConfigMap volume, no Result DB Secret mount, no command — the
+// existing command and mounts are kept untouched.
+func TestBuildImageOnlyCreatesNoArtifactMount(t *testing.T) {
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil)
+	job, err := Build(BuildRequest{
+		Experiment: exp, ScenarioID: 42, TranslationAttempt: 1, Round: 1, NumberOfReps: 7,
+		ContainerImage: validDigest, ArtifactMode: ModeImage,
+	})
+	if err != nil {
+		t.Fatalf("Build image-only: %v", err)
+	}
+	pod := &job.Spec.Template.Spec
+	if len(pod.Volumes) != 0 {
+		t.Fatalf("image-only volumes = %+v, want none", pod.Volumes)
+	}
+	runner := pod.Containers[0]
+	if len(runner.VolumeMounts) != 0 || len(runner.Command) != 0 || len(runner.Args) != 0 {
+		t.Fatalf("image-only runner mounts/command = %+v/%+v/%+v, want none", runner.VolumeMounts, runner.Command, runner.Args)
+	}
+}
+
+// TestBuildConfigMapNameStableAcrossRounds proves the map identity derives
+// from experiment UID, scenario, and translation attempt only: rounds (waves)
+// of the same scenario/attempt reference the same deterministic ConfigMap
+// name while the Job names differ.
+func TestBuildConfigMapNameStableAcrossRounds(t *testing.T) {
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil)
+	var jobs []*batchv1.Job
+	for _, round := range []int{1, 2} {
+		job, err := Build(BuildRequest{
+			Experiment: exp, ScenarioID: 7, TranslationAttempt: 1, Round: round, NumberOfReps: 3,
+			ContainerImage: validBaseDigest, ConfigMap: acceptedFiles, ArtifactMode: ModeConfigMap,
+		})
+		if err != nil {
+			t.Fatalf("Build round %d: %v", round, err)
+		}
+		jobs = append(jobs, job)
+	}
+	first, second := jobs[0], jobs[1]
+	firstCM := first.Spec.Template.Spec.Volumes[0].ConfigMap
+	secondCM := second.Spec.Template.Spec.Volumes[0].ConfigMap
+	if firstCM == nil || secondCM == nil {
+		t.Fatalf("first volume is not the configmap volume: %+v / %+v", first.Spec.Template.Spec.Volumes[0], second.Spec.Template.Spec.Volumes[0])
+	}
+	if firstCM.Name != secondCM.Name {
+		t.Fatalf("round-1/round-2 ConfigMap names differ: %q vs %q", firstCM.Name, secondCM.Name)
+	}
+	if want := "simcfg-1234abcd5678-s7-a1"; firstCM.Name != want {
+		t.Fatalf("ConfigMap name = %q, want %q", firstCM.Name, want)
+	}
+	if first.Name == second.Name {
+		t.Fatalf("round-1 and round-2 Job names collide: %q", first.Name)
+	}
+}
+
+// TestBuildCustomTemplateFileBearingMerges proves a custom template keeps its
+// user volumes/mounts while the reserved artifact additions are appended.
+func TestBuildCustomTemplateFileBearingMerges(t *testing.T) {
+	tmpl := &batchv1.JobTemplateSpec{
+		Spec: batchv1.JobSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{
+						{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:         "runner",
+							VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+						},
+						{Name: "sidecar", Image: validDigest},
+					},
+					InitContainers: []corev1.Container{{Name: "init-setup", Image: validDigest}},
+				},
+			},
+		},
+	}
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
+	job, err := Build(BuildRequest{
+		Experiment: exp, ScenarioID: 9, TranslationAttempt: 2, Round: 1, NumberOfReps: 3,
+		ContainerImage: validBaseDigest, ConfigMap: acceptedFiles, ArtifactMode: ModeConfigMap,
+	})
+	if err != nil {
+		t.Fatalf("Build custom template file-bearing: %v", err)
+	}
+	artifactConfigShape(t, job, exp, 9, 2)
+	pod := &job.Spec.Template.Spec
+	names := map[string]bool{}
+	for _, v := range pod.Volumes {
+		names[v.Name] = true
+	}
+	if !names["data"] || !names["cbse-runner-config"] || !names["resultdb-connection"] {
+		t.Fatalf("volumes = %v, want data + the two reserved volumes", names)
+	}
+	runner := pod.Containers[0]
+	paths := map[string]bool{}
+	for _, m := range runner.VolumeMounts {
+		paths[m.MountPath] = true
+	}
+	if !paths["/data"] || !paths["/opt/cbse/config"] || !paths["/resultdb-connection"] {
+		t.Fatalf("runner mounts = %v, want /data + the two reserved paths", paths)
+	}
+}
+
+func TestBuildRejectsReservedVolumeAndMountCollisions(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(pod *corev1.PodSpec)
+		mode    string
+		wantSub string
+	}{
+		{
+			name: "reserved config volume name",
+			mutate: func(pod *corev1.PodSpec) {
+				pod.Volumes = []corev1.Volume{{Name: "cbse-runner-config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			},
+			wantSub: "reserved by the CBSE runner artifact ConfigMap",
+		},
+		{
+			name: "reserved resultdb volume name",
+			mutate: func(pod *corev1.PodSpec) {
+				pod.Volumes = []corev1.Volume{{Name: "resultdb-connection", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			},
+			wantSub: "reserved by the CBSE Result DB connection Secret mount",
+		},
+		{
+			name: "runner mount on the reserved config path",
+			mutate: func(pod *corev1.PodSpec) {
+				pod.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/opt/cbse/config"}}
+			},
+			wantSub: "overlaps the reserved CBSE runner config path",
+		},
+		{
+			name: "runner mount on the reserved resultdb path",
+			mutate: func(pod *corev1.PodSpec) {
+				pod.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/resultdb-connection"}}
+			},
+			wantSub: "overlaps the reserved CBSE Result DB connection path",
+		},
+		{
+			name: "runner device on the reserved config path",
+			mutate: func(pod *corev1.PodSpec) {
+				pod.Containers[0].VolumeDevices = []corev1.VolumeDevice{{Name: "data", DevicePath: "/opt/cbse/config"}}
+			},
+			wantSub: "overlaps the reserved CBSE runner config path",
+		},
+		{
+			name:    "map-only template command conflict",
+			mode:    ModeConfigMap,
+			mutate:  func(pod *corev1.PodSpec) { pod.Containers[0].Command = []string{"./run.sh"} },
+			wantSub: "conflict with the required map-only entrypoint",
+		},
+		{
+			name:    "map-only template args conflict",
+			mode:    ModeConfigMap,
+			mutate:  func(pod *corev1.PodSpec) { pod.Containers[0].Args = []string{"--custom"} },
+			wantSub: "conflict with the required map-only entrypoint",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			if mode == "" {
+				mode = ModeConfigMap
+			}
+			tmpl := &batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{
+								{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}},
+							},
+							Containers: []corev1.Container{{Name: "runner"}},
+						},
+					},
+				},
+			}
+			tc.mutate(&tmpl.Spec.Template.Spec)
+			exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", tmpl)
+			_, err := Build(BuildRequest{
+				Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1,
+				ContainerImage: validBaseDigest, ConfigMap: acceptedFiles, ArtifactMode: mode,
+			})
+			if err == nil {
+				t.Fatalf("expected collision rejection, got nil error")
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestBuildRejectsModeDataMismatch proves the builder fails closed on an
+// inconsistent (mode, configmap) pair instead of inferring the mode.
+func TestBuildRejectsModeDataMismatch(t *testing.T) {
+	exp := newExperiment("1234abcd-5678-4321-abcd-9999ccccdddd", nil)
+	cases := []BuildRequest{
+		{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest, ConfigMap: acceptedFiles, ArtifactMode: ModeImage},
+		{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validBaseDigest, ArtifactMode: ModeConfigMap},
+		{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest, ArtifactMode: ModeBoth},
+		{Experiment: exp, ScenarioID: 1, TranslationAttempt: 1, Round: 1, NumberOfReps: 1, ContainerImage: validDigest, ConfigMap: acceptedFiles, ArtifactMode: "map"},
+	}
+	for _, req := range cases {
+		if _, err := Build(req); err == nil {
+			t.Fatalf("mode=%q configmap-set=%v: expected error, got nil", req.ArtifactMode, len(req.ConfigMap) > 0)
+		}
+	}
+}

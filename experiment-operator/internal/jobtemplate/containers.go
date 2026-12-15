@@ -509,6 +509,19 @@ func validateHostPortConflicts(containers []corev1.Container, path *field.Path) 
 // existing volume, have a unique backstep-free mountPath, and use supported
 // propagation and recursive-read-only modes; block devices must reference a PVC
 // volume and cannot share a name or path with a mount.
+// reservedRunnerMountPaths are the exact mount paths the Scenario Manager
+// injects into the regular runner container for either file-bearing runner
+// outcome: the runner artifact ConfigMap mount (/opt/cbse/config) and the
+// restricted Result DB connection Secret mount (/resultdb-connection). A
+// template mount or device at either path in any container would overlap the
+// SM-injected mount, so the policy rejects it (mirrors the reservedEnvNames
+// rule). The paths mirror the Scenario Manager's effective-Job builder
+// constants without a cross-module import.
+var reservedRunnerMountPaths = map[string]struct{}{
+	"/opt/cbse/config":     {},
+	"/resultdb-connection": {},
+}
+
 func validateMountsAndDevices(container *corev1.Container, volumeTypes map[string]bool, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	mountPaths := map[string]struct{}{}
@@ -526,6 +539,9 @@ func validateMountsAndDevices(container *corev1.Container, volumeTypes map[strin
 			errs = append(errs, required(itemPath.Child("mountPath"), "mountPath is required"))
 		} else {
 			errs = append(errs, validateNoBacksteps(mount.MountPath, itemPath.Child("mountPath"))...)
+			if _, reserved := reservedRunnerMountPaths[mount.MountPath]; reserved {
+				errs = append(errs, forbidden(itemPath.Child("mountPath"), "mount path is reserved by the CBSE runner artifact ConfigMap or Result DB connection mount"))
+			}
 			if _, duplicate := mountPaths[mount.MountPath]; duplicate {
 				errs = append(errs, invalid(itemPath.Child("mountPath"), "mountPath must be unique"))
 			} else {
@@ -590,6 +606,9 @@ func validateMountsAndDevices(container *corev1.Container, volumeTypes map[strin
 			errs = append(errs, required(itemPath.Child("devicePath"), "devicePath is required"))
 		} else {
 			errs = append(errs, validateNoBacksteps(device.DevicePath, itemPath.Child("devicePath"))...)
+			if _, reserved := reservedRunnerMountPaths[device.DevicePath]; reserved {
+				errs = append(errs, forbidden(itemPath.Child("devicePath"), "device path is reserved by the CBSE runner artifact ConfigMap or Result DB connection mount"))
+			}
 			if _, duplicate := devicePaths[device.DevicePath]; duplicate {
 				errs = append(errs, invalid(itemPath.Child("devicePath"), "devicePath must be unique"))
 			} else {

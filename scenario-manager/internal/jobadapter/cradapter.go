@@ -66,6 +66,25 @@ func (k *crClient) GetServiceAccount(ctx context.Context, namespace, name string
 	return sa, nil
 }
 
+// CreateConfigMap creates the runner artifact ConfigMap and returns the server
+// response. controller-runtime mutates the passed object with the server
+// state; the adapter relies only on the call succeeding or failing with a
+// typed API error (AlreadyExists, Forbidden, ...).
+func (k *crClient) CreateConfigMap(ctx context.Context, configMap *corev1.ConfigMap) (*corev1.ConfigMap, error) {
+	if err := k.c.Create(ctx, configMap); err != nil {
+		return nil, err
+	}
+	return configMap, nil
+}
+
+func (k *crClient) GetConfigMap(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	configMap := &corev1.ConfigMap{}
+	if err := k.c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, configMap); err != nil {
+		return nil, err
+	}
+	return configMap, nil
+}
+
 // CreateJob creates the Job and returns the server response. controller-runtime
 // mutates the passed object with the server-assigned UID and any admission
 // defaults; the adapter retains only the UID and ignores every other returned

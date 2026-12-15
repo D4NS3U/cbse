@@ -39,6 +39,7 @@ type fakeStore struct {
 	projections map[int]*Projection
 
 	loadErr       error // forces LoadProjection to return this transport error
+	invalidProj   bool  // forces LoadProjection to return the ErrInvalidProjection sentinel wrap
 	listErr       error // forces ListStartingRunners to return this error
 	markInProcErr error
 	markFailedErr error
@@ -68,6 +69,7 @@ func newFakeStore(ids ...int) *fakeStore {
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
 			ProjectNamespace: "ns-x", ProjectName: "exp-x",
 			RootSeed: 123456789, ScenarioSeed: 1001,
+			ArtifactMode: "image",
 		}
 	}
 	return f
@@ -99,6 +101,9 @@ func (f *fakeStore) LoadProjection(ctx context.Context, scenarioID int) (*Projec
 	if f.loadErr != nil {
 		return nil, f.loadErr
 	}
+	if f.invalidProj {
+		return nil, fmt.Errorf("%w: scenario %d: recipe mode unresolvable", ErrInvalidProjection, scenarioID)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.starting[scenarioID]; !ok {
@@ -110,9 +115,12 @@ func (f *fakeStore) LoadProjection(ctx context.Context, scenarioID int) (*Projec
 			Round: 1, RoundReps: 4,
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
 			ProjectNamespace: "ns-x", ProjectName: "exp-x",
-			RootSeed: 123456789, ScenarioSeed: 1001}, nil
+			RootSeed: 123456789, ScenarioSeed: 1001, ArtifactMode: "image"}, nil
 	}
 	cp := *p
+	if cp.ArtifactMode == "" {
+		cp.ArtifactMode = "image"
+	}
 	return &cp, nil
 }
 
@@ -188,7 +196,8 @@ func (f *fakeStore) addStarting(id int) {
 			Round: 1, RoundReps: 4,
 			ContainerImage:   "reg.example.com/runner@sha256:" + repeat("a", 64),
 			ProjectNamespace: "ns-x", ProjectName: "exp-x",
-			RootSeed: 123456789, ScenarioSeed: 1001}
+			RootSeed: 123456789, ScenarioSeed: 1001,
+			ArtifactMode: "image"}
 	}
 }
 
@@ -1249,5 +1258,75 @@ func TestRunnerStartRoundTwoStartCarriesRoundAndRoundReps(t *testing.T) {
 	}
 	if got[0].JobName != "simrun-abcdef1234-s21-a1-r2" {
 		t.Fatalf("record JobName = %q; want the round-2 Job name", got[0].JobName)
+	}
+}
+
+// ---- A2: accepted artifact outcome plumbing ----
+
+// TestRunnerStartCarriesAcceptedConfigMapAndMode proves the worker passes the
+// accepted A1 outcome (the configmap file map and the recipe artifact mode)
+// to the adapter request, and that the image-only default carries no map.
+func TestRunnerStartCarriesAcceptedConfigMapAndMode(t *testing.T) {
+	files := map[string]string{"main.py": "print('sim')\n", "scenario.json": `{"reps": 4}`}
+	store := newFakeStore(31, 32)
+	// Scenario 31 carries the accepted map-only outcome.
+	store.mu.Lock()
+	store.projections[31].ConfigMap = files
+	store.projections[31].ArtifactMode = "configmap"
+	store.mu.Unlock()
+	adapter := newFakeAdapter()
+	s := startScheduler(t, store, adapter, 2)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return !store.isStarting(31) && !store.isStarting(32) }, "both scenarios start")
+	adapter.mu.Lock()
+	var mapOnly, imageOnly *scheduler.RunnerStartRequest
+	for i := range adapter.startCalls {
+		req := &adapter.startCalls[i].req
+		switch req.ScenarioID {
+		case 31:
+			mapOnly = req
+		case 32:
+			imageOnly = req
+		}
+	}
+	adapter.mu.Unlock()
+	if mapOnly == nil || imageOnly == nil {
+		t.Fatalf("missing recorded requests: mapOnly=%v imageOnly=%v", mapOnly != nil, imageOnly != nil)
+	}
+	if len(mapOnly.ConfigMap) != 2 || mapOnly.ConfigMap["main.py"] != files["main.py"] {
+		t.Fatalf("map-only request ConfigMap = %v, want the accepted file map", mapOnly.ConfigMap)
+	}
+	if mapOnly.ArtifactMode != "configmap" {
+		t.Fatalf("map-only request ArtifactMode = %q, want configmap", mapOnly.ArtifactMode)
+	}
+	if len(imageOnly.ConfigMap) != 0 {
+		t.Fatalf("image-only request ConfigMap = %v, want none", imageOnly.ConfigMap)
+	}
+	if imageOnly.ArtifactMode != "image" {
+		t.Fatalf("image-only request ArtifactMode = %q, want image", imageOnly.ArtifactMode)
+	}
+}
+
+// TestRunnerStartInvalidProjectionFailsScenario proves a corrupted projection
+// (the persisted recipe mode does not resolve) is a permanent failure: the
+// guarded StartingRunners -> Failed transition applies, no adapter Start is
+// made, and the ID is removed.
+func TestRunnerStartInvalidProjectionFailsScenario(t *testing.T) {
+	store := newFakeStore(41)
+	store.invalidProj = true
+	adapter := newFakeAdapter()
+	s := startScheduler(t, store, adapter, 2)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return !store.isStarting(41) }, "scenario 41 failed out of StartingRunners")
+	store.mu.Lock()
+	calls := len(store.markFailedCalls)
+	store.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("MarkFailed calls = %d, want 1", calls)
+	}
+	if adapter.startCount() != 0 {
+		t.Fatalf("adapter Start calls = %d, want none for a corrupted projection", adapter.startCount())
 	}
 }

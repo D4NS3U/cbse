@@ -1017,3 +1017,144 @@ func quantityPointer(value string) *resource.Quantity {
 func int32Pointer(value int32) *int32 { return &value }
 func int64Pointer(value int64) *int64 { return &value }
 func pointer[T any](value T) *T       { return &value }
+
+// ---- A2: reserved runner artifact ConfigMap volume/mount identity ----
+
+// TestReservedRunnerArtifactVolumeNamesRejected proves each exact reserved
+// volume name (the runner artifact ConfigMap volume and the restricted Result
+// DB connection Secret volume) is rejected with a field-specific forbidden
+// error, so a validated template can never collide with the SM-injected
+// volumes of a file-bearing outcome.
+func TestReservedRunnerArtifactVolumeNamesRejected(t *testing.T) {
+	for _, name := range []string{"cbse-runner-config", "resultdb-connection"} {
+		t.Run(name, func(t *testing.T) {
+			template := completeTemplate()
+			volumes := &template.Spec.Template.Spec.Volumes
+			*volumes = append(*volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+			idx := len(*volumes) - 1
+			_, errs := ValidateAndNormalizeJobTemplate(template)
+			if len(errs) == 0 {
+				t.Fatalf("reserved volume name %s was accepted", name)
+			}
+			wantPath := fmt.Sprintf("spec.runner.jobTemplate.spec.template.spec.volumes[%d].name", idx)
+			found := false
+			for _, e := range errs {
+				if e.Type == field.ErrorTypeForbidden && e.Field == wantPath {
+					found = true
+					if !strings.Contains(e.Detail, "reserved by the CBSE runner artifact ConfigMap or Result DB connection mount") {
+						t.Fatalf("forbidden detail = %q; want the CBSE reservation explanation", e.Detail)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("no forbidden error at %q:\n%s", wantPath, errs.ToAggregate())
+			}
+		})
+	}
+}
+
+// TestReservedRunnerArtifactMountPathsRejectedInEveryContainer proves each
+// exact reserved mount path (the runner artifact ConfigMap mount and the
+// restricted Result DB connection mount) is rejected in every regular and init
+// container, so a validated template can never overlap the SM-injected mounts.
+func TestReservedRunnerArtifactMountPathsRejectedInEveryContainer(t *testing.T) {
+	cases := []struct {
+		containerName string
+		init          bool
+		volumeName    string
+		list          string
+	}{
+		{containerName: "runner", volumeName: "work", list: "containers"},
+		{containerName: "sidecar", volumeName: "auth", list: "containers"},
+		{containerName: "setup", init: true, volumeName: "metadata", list: "initContainers"},
+	}
+	for _, mountPath := range []string{"/opt/cbse/config", "/resultdb-connection"} {
+		for _, c := range cases {
+			t.Run(c.containerName+"/"+mountPath, func(t *testing.T) {
+				template := completeTemplate()
+				idx := appendContainerMount(t, template, c.containerName, c.init, corev1.VolumeMount{Name: c.volumeName, MountPath: mountPath, ReadOnly: true})
+				_, errs := ValidateAndNormalizeJobTemplate(template)
+				if len(errs) == 0 {
+					t.Fatalf("reserved mount path %s in %s was accepted", mountPath, c.containerName)
+				}
+				ci := containerIndex(t, template, c.containerName, c.init)
+				wantPath := fmt.Sprintf("spec.runner.jobTemplate.spec.template.spec.%s[%d].volumeMounts[%d].mountPath", c.list, ci, idx)
+				found := false
+				for _, e := range errs {
+					if e.Type == field.ErrorTypeForbidden && e.Field == wantPath {
+						found = true
+						if !strings.Contains(e.Detail, "reserved by the CBSE runner artifact ConfigMap or Result DB connection mount") {
+							t.Fatalf("forbidden detail = %q; want the CBSE reservation explanation", e.Detail)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("no forbidden error at %q:\n%s", wantPath, errs.ToAggregate())
+				}
+			})
+		}
+	}
+}
+
+// TestReservedRunnerArtifactDevicePathRejected proves a volume device at a
+// reserved path is rejected in the runner container.
+func TestReservedRunnerArtifactDevicePathRejected(t *testing.T) {
+	template := completeTemplate()
+	devices := &template.Spec.Template.Spec.Containers[0].VolumeDevices
+	*devices = append(*devices, corev1.VolumeDevice{Name: "data", DevicePath: "/opt/cbse/config"})
+	idx := len(*devices) - 1
+	_, errs := ValidateAndNormalizeJobTemplate(template)
+	wantPath := fmt.Sprintf("spec.runner.jobTemplate.spec.template.spec.containers[0].volumeDevices[%d].devicePath", idx)
+	found := false
+	for _, e := range errs {
+		if e.Type == field.ErrorTypeForbidden && e.Field == wantPath {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no forbidden error at %q:\n%s", wantPath, errs.ToAggregate())
+	}
+}
+
+// TestUnreservedRunnerArtifactNamesAccepted proves near-miss names are not
+// reserved: the policy rejects only the exact CBSE-owned volume names and
+// mount paths.
+func TestUnreservedRunnerArtifactNamesAccepted(t *testing.T) {
+	template := completeTemplate()
+	template.Spec.Template.Spec.Volumes = append(template.Spec.Template.Spec.Volumes,
+		corev1.Volume{Name: "runner-config-artifact", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		corev1.Volume{Name: "resultdb-connection-extra", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+	)
+	appendContainerMount(t, template, "runner", false, corev1.VolumeMount{Name: "work", MountPath: "/opt/cbse/config-extra", ReadOnly: true})
+	appendContainerMount(t, template, "runner", false, corev1.VolumeMount{Name: "work", MountPath: "/resultdb-connection-extra", ReadOnly: true})
+	if _, errs := ValidateAndNormalizeJobTemplate(template); len(errs) != 0 {
+		t.Fatalf("near-miss names rejected:\n%s", errs.ToAggregate())
+	}
+}
+
+// appendContainerMount adds one mount to the named container in either the
+// regular or init container list and returns the index the appended mount
+// occupies.
+func appendContainerMount(t *testing.T, template *batchv1.JobTemplateSpec, containerName string, init bool, mount corev1.VolumeMount) int {
+	t.Helper()
+	if init {
+		for i := range template.Spec.Template.Spec.InitContainers {
+			if template.Spec.Template.Spec.InitContainers[i].Name == containerName {
+				list := &template.Spec.Template.Spec.InitContainers[i].VolumeMounts
+				*list = append(*list, mount)
+				return len(*list) - 1
+			}
+		}
+		t.Fatalf("init container %q not found", containerName)
+		return -1
+	}
+	for i := range template.Spec.Template.Spec.Containers {
+		if template.Spec.Template.Spec.Containers[i].Name == containerName {
+			list := &template.Spec.Template.Spec.Containers[i].VolumeMounts
+			*list = append(*list, mount)
+			return len(*list) - 1
+		}
+	}
+	t.Fatalf("container %q not found", containerName)
+	return -1
+}

@@ -16,6 +16,7 @@ package runnerstart
 
 import (
 	"context"
+	"errors"
 
 	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
@@ -102,6 +103,14 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 
 	proj, err := s.store.LoadProjection(ctx, d.scenarioID)
 	if err != nil {
+		// Corrupted accepted outcome (the persisted recipe mode does not
+		// resolve, or the accepted configmap data does not decode): permanent.
+		// The mode is never inferred, so apply the guarded
+		// StartingRunners -> Failed transition exactly like the adapter's
+		// permanent outcomes. A transport error stays transient.
+		if errors.Is(err, ErrInvalidProjection) {
+			return s.permanentProjectionFailure(ctx, d, err)
+		}
 		// Core DB transport failure: transient, no state change.
 		return workerResult{scenarioID: d.scenarioID, action: actDelayStart}
 	}
@@ -123,6 +132,8 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 		RootSeed:           proj.RootSeed,
 		ScenarioSeed:       proj.ScenarioSeed,
 		ReplicationOffset:  proj.NumberOfComputedReps,
+		ConfigMap:          proj.ConfigMap,
+		ArtifactMode:       proj.ArtifactMode,
 	})
 
 	switch res.Outcome {
@@ -228,6 +239,26 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 		// without changing scenario state. No observability record.
 		return workerResult{scenarioID: d.scenarioID, action: actDelayStart}
 	}
+}
+
+// permanentProjectionFailure applies the guarded StartingRunners -> Failed
+// transition for a corrupted projection (ErrInvalidProjection) and emits the
+// terminal fail record when this replica wins the transition. The projection
+// never loaded, so the record carries only the scenario id and the reason.
+func (s *Scheduler) permanentProjectionFailure(ctx context.Context, d dispatch, cause error) workerResult {
+	ok, err := s.store.MarkFailed(ctx, d.scenarioID)
+	if err != nil {
+		return workerResult{scenarioID: d.scenarioID, action: actDelayStart}
+	}
+	if ok {
+		s.log.Log(eventlog.Record{
+			Event:      eventlog.EventFail,
+			ScenarioID: d.scenarioID,
+			Outcome:    "projection-invalid",
+			Reason:     cause.Error(),
+		})
+	}
+	return workerResult{scenarioID: d.scenarioID, action: actRemove}
 }
 
 // terminalReason returns a short, credential-free reason for a terminal

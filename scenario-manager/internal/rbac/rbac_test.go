@@ -71,6 +71,10 @@ func TestRequiredChecksCoversExactContract(t *testing.T) {
 		{Group: "batch", Resource: "jobs", Verb: "get"},
 		{Group: "batch", Resource: "jobs", Verb: "list"},
 		{Group: "batch", Resource: "jobs", Verb: "watch"},
+		{Group: "", Resource: "configmaps", Verb: "create"},
+		{Group: "", Resource: "configmaps", Verb: "get"},
+		{Group: "", Resource: "configmaps", Verb: "list"},
+		{Group: "", Resource: "configmaps", Verb: "delete"},
 		{Group: "", Resource: "secrets", Verb: "get", Name: RegistrySecretName},
 		{Group: "", Resource: "serviceaccounts", Verb: "get"},
 	}
@@ -143,6 +147,29 @@ func TestVerifyDeniedExperimentPatchIsFatal(t *testing.T) {
 	})
 	if _, err := Verify(context.Background(), cs, "cbse-system"); err == nil {
 		t.Fatal("expected fatal error when experiment patch is denied")
+	}
+}
+
+func TestVerifyDeniedConfigMapVerbIsFatal(t *testing.T) {
+	cs := policyClient(func(c Check) (bool, string) {
+		if c.Resource == "configmaps" && c.Verb == "delete" {
+			return false, "RBAC: missing configmaps/delete"
+		}
+		return true, "ok"
+	})
+	_, err := Verify(context.Background(), cs, "cbse-system")
+	if err == nil {
+		t.Fatal("expected fatal error when configmaps/delete is denied")
+	}
+	var sae *StartupAuthorizationError
+	if !errors.As(err, &sae) {
+		t.Fatalf("error type %T, want *StartupAuthorizationError", err)
+	}
+	if len(sae.Failures) != 1 {
+		t.Fatalf("failures = %d, want 1", len(sae.Failures))
+	}
+	if sae.Failures[0].Check.Resource != "configmaps" || sae.Failures[0].Check.Verb != "delete" {
+		t.Fatalf("failed check = %+v, want configmaps/delete", sae.Failures[0].Check)
 	}
 }
 

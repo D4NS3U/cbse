@@ -27,9 +27,12 @@ package runnerstart
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/D4NS3U/cbse/scenario-manager/internal/communication"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/persistence"
 )
 
@@ -39,6 +42,12 @@ import (
 // RootSeed and ScenarioSeed are the persisted seed coordinates (D1);
 // NumberOfComputedReps is the cumulative completed count persisted before the
 // current round and becomes the request's ReplicationOffset (D2).
+// ConfigMap is the accepted A1 artifact file data (the persisted
+// scenario_status.configmap JSONB decoded to a flat map); nil means the row
+// stored SQL NULL and no artifact ConfigMap is materialized. ArtifactMode is
+// the accepted recipe artifact output mode resolved from the persisted
+// recipe_info ("image", "configmap", "both"); it is never inferred from the
+// digests or from the presence of ConfigMap.
 type Projection struct {
 	ID                   int
 	TranslationAttempt   int
@@ -51,7 +60,17 @@ type Projection struct {
 	ProjectName          string
 	RootSeed             int64
 	ScenarioSeed         int64
+	ConfigMap            map[string]string
+	ArtifactMode         string
 }
+
+// ErrInvalidProjection is the permanent projection-integrity failure: the
+// persisted recipe_info does not resolve to a valid artifact output mode, or
+// the accepted configmap JSONB is not decodable into a flat string map. The
+// worker moves the scenario StartingRunners -> Failed (the mode is never
+// inferred) and makes no Kubernetes call. It is distinct from a transport
+// error, which is transient.
+var ErrInvalidProjection = errors.New("runner-start projection violates the accepted-outcome invariant")
 
 // Store is the Core DB surface the runner-start scheduler needs. The guarded
 // MarkInProcessing and MarkFailed transitions are single-row UPDATEs that return
@@ -79,8 +98,11 @@ func (s *PersistenceStore) ListStartingRunners(ctx context.Context) ([]int, erro
 }
 
 // LoadProjection loads the runner-start projection for one StartingRunners
-// scenario. A nil result with nil error means the row is absent or no longer
-// StartingRunners (stale).
+// scenario, including the accepted artifact outcome: the decoded configmap
+// file data and the recipe artifact mode. A nil result with nil error means
+// the row is absent or no longer StartingRunners (stale): the scheduler
+// removes the ID without a state transition. An error wrapped with
+// ErrInvalidProjection is a permanent projection-integrity failure.
 func (s *PersistenceStore) LoadProjection(ctx context.Context, scenarioID int) (*Projection, error) {
 	p, err := persistence.LoadRunnerStartProjection(ctx, s.DB, scenarioID)
 	if err != nil {
@@ -89,6 +111,31 @@ func (s *PersistenceStore) LoadProjection(ctx context.Context, scenarioID int) (
 	if p == nil {
 		return nil, nil
 	}
+
+	// The requested artifact mode is read from the scenario's persisted
+	// recipe (the A1 read contract); a nil recipe is the legacy image
+	// default. A row gone between the two reads is stale (nil projection).
+	recipeInfo, found, err := persistence.LoadScenarioRecipeInfo(ctx, s.DB, scenarioID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
+	}
+	mode, err := communication.RecipeInfoArtifactMode(recipeInfo)
+	if err != nil {
+		return nil, fmt.Errorf("%w: scenario %d: %v", ErrInvalidProjection, scenarioID, err)
+	}
+
+	// The accepted configmap data is the JSONB stored by the attempt-guarded
+	// accept transition; SQL NULL means no artifact ConfigMap.
+	var configMap map[string]string
+	if len(p.ConfigMap) != 0 {
+		if err := json.Unmarshal(p.ConfigMap, &configMap); err != nil {
+			return nil, fmt.Errorf("%w: scenario %d: %v", ErrInvalidProjection, scenarioID, err)
+		}
+	}
+
 	return &Projection{
 		ID:                   p.ID,
 		TranslationAttempt:   p.TranslationAttempt,
@@ -101,6 +148,8 @@ func (s *PersistenceStore) LoadProjection(ctx context.Context, scenarioID int) (
 		ProjectName:          p.ProjectName,
 		RootSeed:             p.RootSeed,
 		ScenarioSeed:         p.ScenarioSeed,
+		ConfigMap:            configMap,
+		ArtifactMode:         mode,
 	}, nil
 }
 
