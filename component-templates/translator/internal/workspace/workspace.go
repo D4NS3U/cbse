@@ -23,12 +23,20 @@
 // until ready publication and server-confirmed request acknowledgement both
 // succeed, then removes the attempt workspace.
 //
-// ready-outcome.json contains outcome (success|empty_failure), scenario ID,
-// translation attempt, ready subject, and full experiment UID. A success
-// additionally contains the deterministic tag and digest; an empty failure
-// contains an empty image and a short non-sensitive failure class. The complete
-// file is written to a temporary file in the same directory and renamed over
-// the marker before publishing ready, so a crash never leaves a partial marker.
+// The whole translation attempt is the replay unit. ready-outcome.json
+// contains outcome (success|empty_failure), scenario ID, translation attempt,
+// ready subject, full experiment UID, and the artifact output mode
+// (image, configmap, both; empty for a legacy image-only marker or an
+// empty-failure marker written when the recipe mode was unresolvable). A
+// success additionally contains the deterministic tag and digest for the
+// image-bearing modes and the exact accepted ConfigMap file bytes for the
+// map-bearing modes; an empty failure contains an empty image and a short
+// non-sensitive failure class. The complete file is written to a temporary
+// file in the same directory and renamed over the marker before publishing
+// ready, so a crash never leaves a partial marker. Redelivery of an attempt
+// with a valid retained marker republishes the identical ready message — the
+// same image reference and the same file data — without regeneration or
+// rebuild.
 package workspace
 
 import (
@@ -37,12 +45,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/D4NS3U/cbse/component-templates/translator/internal/wire"
 )
 
 const (
 	markerName     = "ready-outcome.json"
 	markerTmpName  = ".ready-outcome.json.tmp"
 	buildDirName   = "runner"
+	mapDirName     = "configmap"
 	dockerfileName = "Dockerfile"
 )
 
@@ -52,16 +63,28 @@ const (
 	OutcomeEmptyFailure = "empty_failure"
 )
 
-// Marker is the single credential-free durable outcome format.
+// Marker is the single credential-free durable outcome format. The map data
+// carries only the accepted non-secret file bytes (UTF-8 filename to text);
+// it never carries result database configuration, connection details,
+// registry material, or any credential.
 type Marker struct {
 	Outcome       string `json:"outcome"`
 	ScenarioID    int    `json:"scenario_id"`
 	Attempt       int    `json:"translation_attempt"`
 	ReadySubject  string `json:"ready_subject"`
 	ExperimentUID string `json:"experiment_uid"`
+	// Mode is the artifact output mode of the accepted outcome (image,
+	// configmap, both). It is empty for a legacy image-only marker written
+	// before the mode existed and for an empty-failure marker written when
+	// the recipe mode was unresolvable.
+	Mode string `json:"mode,omitempty"`
 	// Success-only fields.
 	Tag    string `json:"tag,omitempty"`
 	Digest string `json:"digest,omitempty"`
+	// ConfigMap carries the exact accepted file bytes for the map-bearing
+	// success outcomes (configmap and both); it is empty for image-only
+	// outcomes and every empty failure.
+	ConfigMap map[string]string `json:"configmap,omitempty"`
 	// Empty-failure-only fields.
 	EmptyImage   bool   `json:"empty_image,omitempty"`
 	FailureClass string `json:"failure_class,omitempty"`
@@ -157,9 +180,13 @@ func MarkerExists(dir string) bool {
 
 // ValidateMarker reports whether m is a well-formed marker that belongs to the
 // given experiment UID, scenario ID, attempt, and ready subject, with
-// outcome-specific fields consistent with its outcome. A valid marker is
-// authoritative for that attempt.
-func ValidateMarker(m *Marker, uid string, scenarioID, attempt int, readySubject string) error {
+// outcome-specific fields consistent with its outcome and artifact mode. A
+// valid marker is authoritative for that attempt: it republishes the exact
+// accepted ready message. requestedMode is the artifact mode resolved from
+// the redelivered request recipe ("" when the recipe does not resolve); a
+// marker whose recorded mode conflicts with a resolvable requested mode is
+// invalid rather than reusable.
+func ValidateMarker(m *Marker, uid string, scenarioID, attempt int, readySubject, requestedMode string) error {
 	if m == nil {
 		return errors.New("nil marker")
 	}
@@ -178,25 +205,75 @@ func ValidateMarker(m *Marker, uid string, scenarioID, attempt int, readySubject
 	if m.ReadySubject != readySubject {
 		return fmt.Errorf("marker ready subject %q != %q", m.ReadySubject, readySubject)
 	}
+	// Cross-check the recorded mode against the redelivered request. A marker
+	// with an empty mode is a legacy image-only marker (success) or an
+	// empty-failure marker written when the mode was unresolvable; it can
+	// only satisfy an image request (or no resolvable request at all).
+	if requestedMode != "" {
+		switch {
+		case m.Mode == "":
+			if m.Outcome == OutcomeSuccess && requestedMode != "image" {
+				return fmt.Errorf("marker mode %q does not satisfy request mode %q", m.Mode, requestedMode)
+			}
+		case m.Mode != requestedMode:
+			return fmt.Errorf("marker mode %q != request mode %q", m.Mode, requestedMode)
+		}
+	}
 	return nil
 }
 
-// validateMarkerFields validates the outcome value and outcome-specific fields
-// without comparing against a request identity.
+// validateMarkerFields validates the outcome value, the artifact mode, and the
+// outcome-specific fields without comparing against a request identity.
 func validateMarkerFields(m Marker) error {
 	switch m.Outcome {
 	case OutcomeSuccess:
-		if m.Tag == "" {
-			return errors.New("success marker missing tag")
-		}
-		if m.Digest == "" {
-			return errors.New("success marker missing digest")
-		}
 		if m.EmptyImage {
 			return errors.New("success marker must not set empty_image")
 		}
 		if m.FailureClass != "" {
 			return errors.New("success marker must not set failure_class")
+		}
+		switch m.Mode {
+		case "":
+			// Legacy image-only marker: image artifacts, no file data.
+			if m.Tag == "" {
+				return errors.New("success marker missing tag")
+			}
+			if m.Digest == "" {
+				return errors.New("success marker missing digest")
+			}
+			if len(m.ConfigMap) != 0 {
+				return errors.New("legacy image-only success marker must not carry configmap data")
+			}
+		case "image":
+			if m.Tag == "" {
+				return errors.New("image success marker missing tag")
+			}
+			if m.Digest == "" {
+				return errors.New("image success marker missing digest")
+			}
+			if len(m.ConfigMap) != 0 {
+				return errors.New("image-only success marker must not carry configmap data")
+			}
+		case "configmap":
+			if m.Tag != "" || m.Digest != "" {
+				return errors.New("configmap-only success marker must not set tag or digest")
+			}
+			if err := validMapData(m.ConfigMap); err != nil {
+				return err
+			}
+		case "both":
+			if m.Tag == "" {
+				return errors.New("both-mode success marker missing tag")
+			}
+			if m.Digest == "" {
+				return errors.New("both-mode success marker missing digest")
+			}
+			if err := validMapData(m.ConfigMap); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unknown marker mode %q", m.Mode)
 		}
 	case OutcomeEmptyFailure:
 		if !m.EmptyImage {
@@ -207,6 +284,16 @@ func validateMarkerFields(m Marker) error {
 		}
 		if m.Tag != "" || m.Digest != "" {
 			return errors.New("empty_failure marker must not set tag or digest")
+		}
+		if len(m.ConfigMap) != 0 {
+			return errors.New("empty_failure marker must not carry configmap data")
+		}
+		if m.Mode != "" {
+			switch m.Mode {
+			case "image", "configmap", "both":
+			default:
+				return fmt.Errorf("unknown marker mode %q", m.Mode)
+			}
 		}
 	default:
 		return fmt.Errorf("unknown outcome %q", m.Outcome)
@@ -226,8 +313,54 @@ func validateMarkerFields(m Marker) error {
 	return nil
 }
 
-// BuildInputExists reports whether a generated build context (runner/ dir or
-// Dockerfile) exists in dir.
+// validMapData validates the accepted file bytes of a map-bearing success
+// marker: a nonempty flat map of safe UTF-8 filenames to text within the
+// decoded-size ceiling (no partial success is ever durable).
+func validMapData(m map[string]string) error {
+	if len(m) == 0 {
+		return errors.New("map-bearing success marker missing configmap data")
+	}
+	if err := wire.ValidateConfigMap(m); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MapDir returns the generated map-data directory path within an attempt
+// workspace (the exact file bytes the generator emits for the map-bearing
+// modes).
+func MapDir(dir string) string {
+	return filepath.Join(dir, mapDirName)
+}
+
+// ReadMap reads the generated map-data directory in dir into a flat map of
+// filename to file bytes. A missing directory is (nil, nil). A directory
+// that contains subdirectories or non-UTF-8 content is an error (a partial
+// or corrupted generation is never reusable).
+func ReadMap(dir string) (map[string]string, error) {
+	entries, err := os.ReadDir(MapDir(dir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read configmap dir: %w", err)
+	}
+	out := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			return nil, fmt.Errorf("configmap dir contains subdirectory %q (flat files only)", e.Name())
+		}
+		data, err := os.ReadFile(filepath.Join(MapDir(dir), e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read configmap file %s: %w", e.Name(), err)
+		}
+		out[e.Name()] = string(data)
+	}
+	return out, nil
+}
+
+// BuildInputExists reports whether any generated input (runner/ dir,
+// Dockerfile, or generated configmap/ map data) exists in dir.
 func BuildInputExists(dir string) bool {
 	if _, err := os.Stat(filepath.Join(dir, buildDirName)); err == nil {
 		return true
@@ -235,14 +368,18 @@ func BuildInputExists(dir string) bool {
 	if _, err := os.Stat(filepath.Join(dir, dockerfileName)); err == nil {
 		return true
 	}
+	if _, err := os.Stat(MapDir(dir)); err == nil {
+		return true
+	}
 	return false
 }
 
-// RemoveBuildInput removes the generated build context (runner/ dir and
-// Dockerfile) from dir so a fresh generation can write a complete context. A
-// missing build context is success.
+// RemoveBuildInput removes all generated input (runner/ dir, Dockerfile, and
+// generated configmap/ map data) from dir so a fresh generation writes a
+// complete context and stale map bytes can never be paired with a new
+// outcome. A missing input is success.
 func RemoveBuildInput(dir string) error {
-	for _, name := range []string{buildDirName, dockerfileName} {
+	for _, name := range []string{buildDirName, dockerfileName, mapDirName} {
 		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 			return fmt.Errorf("remove build input %s: %w", name, err)
 		}

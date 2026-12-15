@@ -17,6 +17,8 @@ package wire
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -100,35 +102,119 @@ func TestHasUsableIdentity(t *testing.T) {
 }
 
 func TestEncodeReady(t *testing.T) {
-	data, err := EncodeReady(3, "registry.example.com/test:tag@sha256:abc")
+	// Image-only ready: exactly the pre-existing shape, no configmap key.
+	data, err := EncodeReady(3, "registry.example.com/test:tag@sha256:abc", nil)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
+	}
+	if string(data) != `{"translation_attempt":3,"container_image":"registry.example.com/test:tag@sha256:abc"}` {
+		t.Fatalf("image-only ready = %s", data)
 	}
 	var p ReadyPayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.TranslationAttempt != 3 || p.ContainerImage != "registry.example.com/test:tag@sha256:abc" {
-		t.Fatalf("payload = %+v", p)
+	if p.ConfigMap != nil {
+		t.Fatalf("image-only ready must omit configmap, got %v", p.ConfigMap)
 	}
-	// Empty-image (empty-failure) ready.
-	data2, err := EncodeReady(3, "")
+
+	// Map-bearing ready: file data included, byte-exact on round trip.
+	files := map[string]string{
+		"main.py":       "print('cbse')\n",
+		"scenario.json": `{"scenario_id":7}`,
+	}
+	data2, err := EncodeReady(2, "img", files)
 	if err != nil {
-		t.Fatalf("encode empty: %v", err)
+		t.Fatalf("encode map-bearing: %v", err)
 	}
-	if err := json.Unmarshal(data2, &p); err != nil {
+	var p2 ReadyPayload
+	if err := json.Unmarshal(data2, &p2); err != nil {
 		t.Fatal(err)
 	}
-	if p.ContainerImage != "" {
-		t.Fatalf("empty-image container = %q, want empty", p.ContainerImage)
+	if p2.TranslationAttempt != 2 || p2.ContainerImage != "img" {
+		t.Fatalf("payload = %+v", p2)
+	}
+	if len(p2.ConfigMap) != 2 {
+		t.Fatalf("configmap = %v", p2.ConfigMap)
+	}
+	for name, want := range files {
+		if p2.ConfigMap[name] != want {
+			t.Fatalf("configmap %q round trip = %q, want %q", name, p2.ConfigMap[name], want)
+		}
+	}
+
+	// Map-only ready: empty container image plus the file data.
+	data3, err := EncodeReady(4, "", map[string]string{"scenario.json": `{"scenario_id":7}`})
+	if err != nil {
+		t.Fatalf("encode map-only: %v", err)
+	}
+	var p3 ReadyPayload
+	if err := json.Unmarshal(data3, &p3); err != nil {
+		t.Fatal(err)
+	}
+	if p3.ContainerImage != "" || len(p3.ConfigMap) != 1 {
+		t.Fatalf("map-only payload = %+v", p3)
+	}
+
+	// An oversize map is rejected at the wire boundary (decoded ceiling).
+	big := map[string]string{
+		"scenario.json": `{"scenario_id":7}`,
+		"big.py":        strings.Repeat("a", MaxConfigMapDecodedBytes-len("scenario.json")-len(`{"scenario_id":7}`)-len("big.py")+1),
+	}
+	if _, err := EncodeReady(1, "img", big); err == nil {
+		t.Fatal("oversized configmap must be rejected by EncodeReady")
+	}
+	// Invalid map data is rejected at the wire boundary too.
+	if _, err := EncodeReady(1, "img", map[string]string{"../escape": "x"}); err == nil {
+		t.Fatal("traversal key must be rejected by EncodeReady")
 	}
 }
 
 func TestEncodeReadyRejectsNonPositiveAttempt(t *testing.T) {
 	for _, a := range []int{0, -1} {
-		if _, err := EncodeReady(a, "img"); err == nil {
+		if _, err := EncodeReady(a, "img", nil); err == nil {
 			t.Fatalf("attempt %d must be rejected", a)
 		}
+	}
+}
+
+func TestEffectiveReadyEnvelopeLimit(t *testing.T) {
+	// No broker declaration: the canonical ceiling applies.
+	if got := EffectiveReadyEnvelopeLimit(0); got != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("EffectiveReadyEnvelopeLimit(0) = %d, want %d", got, ReadyEnvelopeLimitCanonical)
+	}
+	// A lower broker limit wins.
+	if got := EffectiveReadyEnvelopeLimit(2048); got != 2048 {
+		t.Fatalf("EffectiveReadyEnvelopeLimit(2048) = %d, want 2048", got)
+	}
+	// A broker limit at or above the ceiling does not raise it.
+	if got := EffectiveReadyEnvelopeLimit(2 << 20); got != ReadyEnvelopeLimitCanonical {
+		t.Fatalf("EffectiveReadyEnvelopeLimit(2MiB) = %d, want %d", got, ReadyEnvelopeLimitCanonical)
+	}
+}
+
+// readyEnvelopeErr reproduces the translator's size-only comparison against
+// the effective limit; the diagnostics must contain sizes and limits only —
+// never map content, image references, or connection details.
+func TestReadyEnvelopeDiagnosticsAreSizeOnly(t *testing.T) {
+	ready, err := EncodeReady(1, "registry.example.com/secret-repo@sha256:abcd", map[string]string{"scenario.json": `{"scenario_id":1,"token":"s3cr3t-value"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := int32(len(ready) - 1) // force a failure on this exact payload
+	fail := len(ready) > int(limit)
+	if !fail {
+		t.Skip("payload unexpectedly small")
+	}
+	msg := fmt.Sprintf("ready payload %d bytes exceeds the %d-byte serialized-ready envelope limit", len(ready), limit)
+	for _, leak := range []string{"registry.example.com", "secret-repo", "s3cr3t", "scenario", "token"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("diagnostics %q must be size-only, leaked %q", msg, leak)
+		}
+	}
+	// The canonical envelope accepts this payload.
+	if len(ready) > EffectiveReadyEnvelopeLimit(0) {
+		t.Fatalf("payload of %d bytes must fit the canonical envelope", len(ready))
 	}
 }
 

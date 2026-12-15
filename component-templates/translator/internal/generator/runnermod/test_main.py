@@ -12,9 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the generated runner entrypoint (the D4.1/D4.2 contract).
+"""Unit tests for the generated runner entrypoints (the D4.1/D4.2 contract).
 
-These prove that the entrypoint derives the replication stream exclusively
+Covers all three entrypoint variants the reference generator emits:
+
+- ``main_baked`` (image-only mode): scenario parameters and Result DB
+  connection from the baked image files under /runner.
+- ``main_mounted`` (both mode): scenario parameters from the mounted
+  /opt/cbse/config/scenario.json (no competing baked copy), Result DB
+  connection from the baked /runner/resultdb.json.
+- ``main_map`` (ConfigMap-only mode): scenario parameters from the mounted
+  /opt/cbse/config/scenario.json, Result DB connection from the mounted
+  experiment Secret files under /resultdb-connection (never from any
+  resultdb.json).
+
+These prove that each entrypoint derives the replication stream exclusively
 through the base-image ``cbse_random`` facade (imported from the D3
 runner-base source via PYTHONPATH, never from a private copy or duplicate
 fixture), passes the exact effective seed to ``random.Random``, consults
@@ -35,7 +47,7 @@ import unittest
 # SimPy is optional for the entrypoint tests: model.run is stubbed below, but
 # the model module imports simpy at module level. When simpy is not
 # installed, a bare stub module is installed only for the duration of the
-# entrypoint import and removed again so the SimPy suite (test_model) still
+# entrypoint imports and removed again so the SimPy suite (test_model) still
 # skips cleanly.
 try:
     import simpy  # noqa: F401
@@ -44,12 +56,16 @@ except ImportError:
     _SIMPY_AVAILABLE = False
 
 if _SIMPY_AVAILABLE:
-    import main
+    import main_baked
+    import main_map
+    import main_mounted
 else:
     _simpy_stub = types.ModuleType("simpy")
     sys.modules["simpy"] = _simpy_stub
     try:
-        import main
+        import main_baked
+        import main_map
+        import main_mounted
     finally:
         del sys.modules["simpy"]
 
@@ -72,8 +88,39 @@ FAKE_DB_CONFIG = {
     "password": "runner",
 }
 
+# The exact (module, scenario-path, db-source-path) triples per entrypoint
+# variant; the path constants are the production mount points the generator
+# templates carry.
+ENTRYPOINTS = (
+    (main_baked, "/runner/scenario.json", "/runner/resultdb.json", "baked"),
+    (main_mounted, "/opt/cbse/config/scenario.json", "/runner/resultdb.json", "mounted"),
+    (main_map, "/opt/cbse/config/scenario.json", "/resultdb-connection", "map"),
+)
+
+
+def _import_main(module):
+    """Return the entrypoint module for the production main.py file name.
+
+    The generated runner ships the selected template under the fixed file
+    name main.py; the unit suites import the templates by their template
+    names. This helper keeps the tests bound to the template constants the
+    generator writes.
+    """
+    return module
+
 
 class MainRunnerTestBase(unittest.TestCase):
+    """Shared entrypoint test base; subclasses bind one entrypoint variant."""
+
+    entrypoint = None  # set by subclasses
+
+    @classmethod
+    def _baked_paths(cls):
+        for mod, scen, db, _name in ENTRYPOINTS:
+            if mod is cls.entrypoint:
+                return scen, db
+        raise AssertionError("unbound entrypoint")
+
     def _write_baked_files(self, dirpath, scenario=None):
         if scenario is None:
             scenario = {
@@ -88,25 +135,41 @@ class MainRunnerTestBase(unittest.TestCase):
         with open(os.path.join(dirpath, "resultdb.json"), "w", encoding="utf-8") as fh:
             json.dump(FAKE_DB_CONFIG, fh)
 
-    def _run_main(self, environ, scenario=None, model_output=(7, 0.5)):
-        """Run main.main() with the baked files in a temp dir and the
-        supplied coordinates; stub resultdb.insert and model.run. Returns a
-        dict with the recorded random.Random seed, the model rng, the
-        inserted record, and the scenario id passed to the insert.
-        """
-        captured = {"seed": None, "model_rng": None, "record": None, "scenario_id": None}
-        with tempfile.TemporaryDirectory() as dirpath:
-            self._write_baked_files(dirpath, scenario)
+    def _write_secret_files(self, dirpath):
+        for key, value in FAKE_DB_CONFIG.items():
+            with open(os.path.join(dirpath, key), "w", encoding="utf-8") as fh:
+                fh.write("{}\n".format(value))
 
-            real_paths = (main.SCENARIO_PATH, main.RESULTDB_PATH)
+    def _run_main(self, environ, scenario=None, model_output=(7, 0.5)):
+        """Run the entrypoint's main() with the scenario files in a temp dir
+        and the supplied coordinates; stub resultdb.insert and model.run.
+        Returns a dict with the recorded random.Random seed, the model rng,
+        the inserted record, and the scenario id passed to the insert.
+        """
+        captured = {"seed": None, "model_rng": None, "record": None, "scenario_id": None, "db_config": None}
+        main = self.entrypoint
+        with tempfile.TemporaryDirectory() as dirpath:
+            if main is main_map:
+                # ConfigMap-only mode: scenario parameters in the mounted
+                # config dir, Result DB connection from the mounted Secret
+                # files — no resultdb.json anywhere.
+                self._write_baked_files(dirpath, scenario)
+                os.remove(os.path.join(dirpath, "resultdb.json"))
+                self._write_secret_files(dirpath)
+                real_scen, real_secret = main.SCENARIO_PATH, main.RESULTDB_SECRET_DIR
+                main.SCENARIO_PATH = os.path.join(dirpath, "scenario.json")
+                main.RESULTDB_SECRET_DIR = dirpath
+            else:
+                self._write_baked_files(dirpath, scenario)
+                real_scen, real_db = main.SCENARIO_PATH, main.RESULTDB_PATH
+                main.SCENARIO_PATH = os.path.join(dirpath, "scenario.json")
+                main.RESULTDB_PATH = os.path.join(dirpath, "resultdb.json")
+
             real_random = main.random.Random
             real_model_run = main.model.run
             real_insert = main.resultdb.insert
             real_env = {name: os.environ.get(name) for name in COORDINATE_NAMES}
             try:
-                main.SCENARIO_PATH = os.path.join(dirpath, "scenario.json")
-                main.RESULTDB_PATH = os.path.join(dirpath, "resultdb.json")
-
                 def fake_random(seed):
                     captured["seed"] = seed
                     return real_random(seed)
@@ -118,7 +181,17 @@ class MainRunnerTestBase(unittest.TestCase):
                 def fake_insert(scenario_id, record, db_config):
                     captured["scenario_id"] = scenario_id
                     captured["record"] = record
-                    self.assertEqual(db_config, FAKE_DB_CONFIG)
+                    captured["db_config"] = db_config
+                    if main is main_map:
+                        self.assertEqual(
+                            db_config,
+                            {"host": FAKE_DB_CONFIG["host"], "port": FAKE_DB_CONFIG["port"],
+                             "dbname": FAKE_DB_CONFIG["dbname"], "user": FAKE_DB_CONFIG["user"],
+                             "password": FAKE_DB_CONFIG["password"]},
+                            "map entrypoint must read the Result DB connection from the mounted Secret files",
+                        )
+                    else:
+                        self.assertEqual(db_config, FAKE_DB_CONFIG)
 
                 main.random.Random = fake_random
                 main.model.run = fake_model_run
@@ -129,7 +202,11 @@ class MainRunnerTestBase(unittest.TestCase):
 
                 main.main()
             finally:
-                main.SCENARIO_PATH, main.RESULTDB_PATH = real_paths
+                main.SCENARIO_PATH = real_scen
+                if main is main_map:
+                    main.RESULTDB_SECRET_DIR = real_secret
+                else:
+                    main.RESULTDB_PATH = real_db
                 main.random.Random = real_random
                 main.model.run = real_model_run
                 main.resultdb.insert = real_insert
@@ -141,7 +218,17 @@ class MainRunnerTestBase(unittest.TestCase):
         return captured
 
 
-class TestEntrypointDerivation(MainRunnerTestBase):
+class EntrypointTestBase(MainRunnerTestBase):
+    entrypoint = None
+
+    @classmethod
+    def setUpClass(cls):
+        # The base class is not a runnable entrypoint variant; only the
+        # concrete per-variant subclasses are instantiated.
+        super().setUpClass()
+        if cls.entrypoint is None:
+            raise unittest.SkipTest("abstract entrypoint test base")
+
     def test_exact_effective_seed_reaches_random(self):
         # The literal golden vector (root 123456789, scenario 1001,
         # replication index 37) from FEATURE.md section 7.5: offset 0,
@@ -202,7 +289,7 @@ class TestEntrypointDerivation(MainRunnerTestBase):
             socket.gethostname = real_gethostname
         # And the source carries no hostname, local hash, or retired
         # derivation reference at all.
-        with open(main.__file__, "r", encoding="utf-8") as fh:
+        with open(self.entrypoint.__file__, "r", encoding="utf-8") as fh:
             source = fh.read()
         for forbidden in ("gethostname", "socket", "hashlib", "derive_seed", "seed_policy"):
             self.assertNotIn(forbidden, source)
@@ -278,8 +365,6 @@ class TestEntrypointDerivation(MainRunnerTestBase):
                 scenario=scenario,
             )
 
-
-class TestEntrypointProvenance(MainRunnerTestBase):
     def test_record_carries_exact_runtime_descriptor_provenance(self):
         environ = {
             "CBSE_ROOT_SEED": "123456789",
@@ -291,7 +376,7 @@ class TestEntrypointProvenance(MainRunnerTestBase):
         stream = derive_stream(environ)
         rec = captured["record"]
         self.assertEqual(captured["scenario_id"], 7)
-        # The baked scenario values stay the model fields...
+        # The scenario values stay the model fields...
         self.assertEqual(rec["parameterset_id"], 5)
         self.assertEqual(rec["arrival_rate"], 10)
         self.assertEqual(rec["service_rate"], 12)
@@ -308,8 +393,8 @@ class TestEntrypointProvenance(MainRunnerTestBase):
             self.assertNotIsInstance(rec[field], bool)
         self.assertIsInstance(rec["seed_derivation"], str)
 
-    def test_seeds_never_come_from_the_baked_scenario_data(self):
-        # The baked scenario.json carries no seed field at all; the record's
+    def test_seeds_never_come_from_the_scenario_data(self):
+        # The scenario.json carries no seed field at all; the record's
         # seed provenance must equal the environment-derived values even
         # though the scenario values differ from every coordinate.
         scenario = {
@@ -336,6 +421,88 @@ class TestEntrypointProvenance(MainRunnerTestBase):
         self.assertNotIn("scenario_id", rec)
         seed_like = sorted(k for k in rec if k.endswith("_seed"))
         self.assertEqual(seed_like, ["effective_seed", "root_seed", "scenario_seed"])
+
+
+class TestBakedEntrypoint(EntrypointTestBase):
+    entrypoint = main_baked
+    def test_baked_paths_are_the_image_files(self):
+        self.assertEqual(main_baked.SCENARIO_PATH, "/runner/scenario.json")
+        self.assertEqual(main_baked.RESULTDB_PATH, "/runner/resultdb.json")
+        with open(main_baked.__file__, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertNotIn("/opt/cbse/config", source)
+        self.assertNotIn("/resultdb-connection", source)
+
+
+class TestMountedEntrypoint(EntrypointTestBase):
+    entrypoint = main_mounted
+
+    def test_mounted_paths_use_the_mounted_scenario_and_baked_resultdb(self):
+        self.assertEqual(main_mounted.SCENARIO_PATH, "/opt/cbse/config/scenario.json")
+        self.assertEqual(main_mounted.RESULTDB_PATH, "/runner/resultdb.json")
+        with open(main_mounted.__file__, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        # The both-mode entrypoint reads the mounted scenario parameters and
+        # keeps the Result DB connection on its baked protected path; it
+        # must not reference the map-only Secret mount.
+        self.assertNotIn("/resultdb-connection", source)
+
+
+class TestMapEntrypoint(EntrypointTestBase):
+    entrypoint = main_map
+
+    def test_map_paths_use_mounted_scenario_and_secret_mount(self):
+        self.assertEqual(main_map.SCENARIO_PATH, "/opt/cbse/config/scenario.json")
+        self.assertEqual(main_map.RESULTDB_SECRET_DIR, "/resultdb-connection")
+        with open(main_map.__file__, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        # The map-only entrypoint carries no baked resultdb.json path and no
+        # RESULTDB_PATH constant: the connection arrives exclusively through
+        # the mounted Secret directory.
+        self.assertNotIn("RESULTDB_PATH", source)
+        self.assertNotIn("/runner/resultdb", source)
+
+    def test_map_missing_secret_file_fails(self):
+        main = main_map
+        with tempfile.TemporaryDirectory() as dirpath:
+            with open(os.path.join(dirpath, "scenario.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "scenario_id": 7,
+                        "parameterset_id": 5,
+                        "arrival_rate": 10,
+                        "service_rate": 12,
+                        "run_duration": 100,
+                    },
+                    fh,
+                )
+            self._write_secret_files(dirpath)
+            os.remove(os.path.join(dirpath, "password"))
+            real_scen, real_secret = main.SCENARIO_PATH, main.RESULTDB_SECRET_DIR
+            try:
+                main.SCENARIO_PATH = os.path.join(dirpath, "scenario.json")
+                main.RESULTDB_SECRET_DIR = dirpath
+                with self.assertRaises(ValueError):
+                    main.main()
+            finally:
+                main.SCENARIO_PATH, main.RESULTDB_SECRET_DIR = real_scen, real_secret
+
+    def test_map_empty_secret_value_fails(self):
+        main = main_map
+        with tempfile.TemporaryDirectory() as dirpath:
+            self._write_baked_files(dirpath)
+            os.remove(os.path.join(dirpath, "resultdb.json"))
+            self._write_secret_files(dirpath)
+            with open(os.path.join(dirpath, "host"), "w", encoding="utf-8") as fh:
+                fh.write("   \n")
+            real_scen, real_secret = main.SCENARIO_PATH, main.RESULTDB_SECRET_DIR
+            try:
+                main.SCENARIO_PATH = os.path.join(dirpath, "scenario.json")
+                main.RESULTDB_SECRET_DIR = dirpath
+                with self.assertRaises(ValueError):
+                    main.load_secret_connection(dirpath)
+            finally:
+                main.SCENARIO_PATH, main.RESULTDB_SECRET_DIR = real_scen, real_secret
 
 
 def random_reference_rng():
