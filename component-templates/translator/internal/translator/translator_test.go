@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -206,6 +207,7 @@ type env struct {
 	list       buildkit.ListWorkersFunc
 	solveCalls int
 	limit      int32 // 0 = stream sets no limit (canonical envelope limit)
+	limitErr   error // transient StreamMaxMsgSize lookup failure (when set)
 }
 
 func newEnv(t *testing.T) *env {
@@ -234,6 +236,9 @@ func newEnv(t *testing.T) *env {
 // rewire rebuilds the translator with the env's current seams.
 func (e *env) rewire() {
 	streamMaxMsgSize := func(ctx context.Context) (int32, error) {
+		if e.limitErr != nil {
+			return 0, e.limitErr
+		}
 		return e.limit, nil
 	}
 	e.tr = translator.New(translator.Deps{
@@ -1451,4 +1456,308 @@ func TestRetainedMapMarkerReusesExactBytes(t *testing.T) {
 			t.Fatalf("retained marker republish changed file %q", name)
 		}
 	}
+}
+
+// --- tests: GLM review findings (transient limit lookup + envelope boundary) ---
+
+// TestStreamLimitLookupErrorLeavesUnackedNoMarker pins Finding 1 on the fresh
+// path: a transient StreamMaxMsgSize lookup failure during first publication
+// must leave the request unacknowledged for redelivery with no marker written
+// and no terminal outcome — and the subsequent successful retry must
+// republish the exact outcome (byte-for-byte identical ready).
+func TestStreamLimitLookupErrorLeavesUnackedNoMarker(t *testing.T) {
+	// Baseline: the first outcome for this attempt with a working lookup.
+	base := mapOnlyEnv(t, 21)
+	runOne(t, base, &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))})
+	first := base.pub.records()[0].data
+
+	// Failure env: the stream-limit lookup fails transiently at publication.
+	e := mapOnlyEnv(t, 21)
+	e.limitErr = errors.New("jetstream stream info unavailable")
+	msg1 := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg1)
+	if msg1.acks != 0 {
+		t.Fatalf("first delivery acks = %d, want 0 (transient lookup failure must stay unacked)", msg1.acks)
+	}
+	if _, ok, _ := workspace.ReadMarker(attemptDir(e.root, 21, 1)); ok {
+		t.Fatal("no durable outcome may be written on a transient limit-lookup failure")
+	}
+	if e.pub.count() != 0 {
+		t.Fatalf("no ready may be published on a transient limit-lookup failure (pubs=%d)", e.pub.count())
+	}
+	if e.solveCalls != 0 || e.reg.calls != 0 {
+		t.Fatalf("no build or registry work on the map-only lookup failure: solve=%d reg=%d", e.solveCalls, e.reg.calls)
+	}
+
+	// The lookup recovers: the successful retry preserves the exact outcome.
+	e.limitErr = nil
+	msg2 := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg2)
+	if msg2.acks != 1 {
+		t.Fatalf("retry acks = %d, want 1", msg2.acks)
+	}
+	if e.pub.count() != 1 {
+		t.Fatalf("retry pubs = %d, want 1", e.pub.count())
+	}
+	replayed := e.pub.records()[0].data
+	if string(replayed) != string(first) {
+		t.Fatalf("successful retry must preserve the exact outcome:\nfirst=%s\nretry=%s", first, replayed)
+	}
+	if dirExists(e.root, 21, 1) {
+		t.Fatal("attempt dir must be removed after the terminal retry ack")
+	}
+}
+
+// TestStreamLimitLookupErrorRetainedMarkerIntact pins Finding 1 on the reuse
+// path: a transient StreamMaxMsgSize lookup failure while republishing a
+// retained success marker must leave the marker intact (not replaced by an
+// empty-failure marker) and the request unacknowledged; the recovered
+// redelivery republishes the exact retained ready.
+func TestStreamLimitLookupErrorRetainedMarkerIntact(t *testing.T) {
+	seed := func(e *env) {
+		dir := attemptDir(e.root, 21, 1)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files := mapFilesFor(21)
+		marker := workspace.Marker{
+			Outcome: workspace.OutcomeSuccess, ScenarioID: 21, Attempt: 1,
+			ReadySubject: readySubject(21), ExperimentUID: testUID,
+			Mode: generator.ArtifactModeConfigMap, ConfigMap: files,
+		}
+		if err := workspace.WriteMarker(dir, marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Baseline republish of the retained marker.
+	base := newEnv(t)
+	base.gen.mode = generator.ArtifactModeConfigMap
+	seed(base)
+	runOne(t, base, &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))})
+	first := base.pub.records()[0].data
+
+	// Failure env: lookup fails while reusing the retained marker.
+	e := newEnv(t)
+	e.gen.mode = generator.ArtifactModeConfigMap
+	seed(e)
+	e.limitErr = errors.New("jetstream stream info unavailable")
+	msg1 := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg1)
+	if msg1.acks != 0 {
+		t.Fatalf("first delivery acks = %d, want 0 (transient lookup failure must stay unacked)", msg1.acks)
+	}
+	if e.pub.count() != 0 {
+		t.Fatalf("no ready may be published on a transient limit-lookup failure (pubs=%d)", e.pub.count())
+	}
+	// The retained success marker must be intact: not replaced, bytes exact.
+	m, ok, _ := workspace.ReadMarker(attemptDir(e.root, 21, 1))
+	if !ok {
+		t.Fatal("retained marker must survive a transient limit-lookup failure")
+	}
+	if m.Outcome != workspace.OutcomeSuccess || m.Mode != generator.ArtifactModeConfigMap || len(m.ConfigMap) != 2 {
+		t.Fatalf("retained marker altered by transient lookup failure: %+v", m)
+	}
+	for name, data := range mapFilesFor(21) {
+		if m.ConfigMap[name] != data {
+			t.Fatalf("retained marker file %q changed", name)
+		}
+	}
+	if !dirExists(e.root, 21, 1) {
+		t.Fatal("attempt workspace must survive a transient limit-lookup failure")
+	}
+
+	// The lookup recovers: republish the exact retained ready.
+	e.limitErr = nil
+	msg2 := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg2)
+	if msg2.acks != 1 {
+		t.Fatalf("redelivery acks = %d, want 1", msg2.acks)
+	}
+	if e.pub.count() != 1 {
+		t.Fatalf("redelivery pubs = %d, want 1", e.pub.count())
+	}
+	replayed := e.pub.records()[0].data
+	if string(replayed) != string(first) {
+		t.Fatalf("redelivery must republish the exact retained ready:\nfirst=%s\nreplay=%s", first, replayed)
+	}
+	if e.gen.calls != 0 || e.solveCalls != 0 || e.reg.calls != 0 {
+		t.Fatalf("reuse must not regenerate, build, or resolve: gen=%d solve=%d reg=%d", e.gen.calls, e.solveCalls, e.reg.calls)
+	}
+	if dirExists(e.root, 21, 1) {
+		t.Fatal("attempt dir must be removed after the terminal redelivery ack")
+	}
+}
+
+// sizedMapEnv returns a map-only env whose fake generator writes scenario.json
+// (for the scenario) plus pad.py of exactly plain plain-text bytes ('a') and
+// quotes JSON-quote bytes (each serialized as a two-byte \" escape), so the
+// serialized ready size is controlled byte-for-byte while the decoded map
+// stays within the independent 512 KiB decoded ceiling.
+func sizedMapEnv(t *testing.T, scenarioID, plain, quotes int) *env {
+	t.Helper()
+	e := newEnv(t)
+	e.gen.mode = generator.ArtifactModeConfigMap
+	scenario := fmt.Sprintf(`{"scenario_id":%d}`, scenarioID)
+	pad := strings.Repeat("a", plain) + strings.Repeat(`"`, quotes)
+	e.gen.genFn = func(ctx context.Context, in generator.GenerationInput) (string, error) {
+		dir := filepath.Join(in.Workspace, "configmap")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "scenario.json"), []byte(scenario), 0o644); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pad.py"), []byte(pad), 0o644); err != nil {
+			return "", err
+		}
+		return generator.ArtifactModeConfigMap, nil
+	}
+	return e
+}
+
+// envelopeScaffolding returns the serialized-ready size for the fixed map
+// (pad.py empty, scenario.json carrying the scenario content for scenarioID):
+// the JSON scaffolding plus the escaped scenario content. Every pad byte adds
+// exactly one serialized byte (plain) or two (a JSON quote), so the serialized
+// ready size is scaffold + plain + 2*quotes.
+func envelopeScaffolding(t *testing.T, scenarioID int) int {
+	t.Helper()
+	scenario := fmt.Sprintf(`{"scenario_id":%d}`, scenarioID)
+	data, err := wire.EncodeReady(1, "", map[string]string{"pad.py": "", "scenario.json": scenario})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(data)
+}
+
+// TestReadyEnvelopeExactLimitAccepted pins the inclusive boundary of the
+// canonical serialized-ready envelope ceiling (Finding 2): a ready of exactly
+// 1,048,576 bytes is durably accepted and published.
+func TestReadyEnvelopeExactLimitAccepted(t *testing.T) {
+	// The decoded ceiling (524,288) bounds the raw map, so reaching the
+	// serialized envelope ceiling (1,048,576) needs JSON-escaped content
+	// (each quote serializes as two bytes). Fill the decoded ceiling with
+	// pad content and tune the quote count so the serialized ready is
+	// exactly the canonical limit.
+	limit := wire.ReadyEnvelopeLimitCanonical
+	scaffold := envelopeScaffolding(t, 21)
+	// raw pad content fills the decoded ceiling (inclusive) minus the fixed
+	// names and the scenario content.
+	scenarioLen := len(`{"scenario_id":21}`)
+	raw := wire.MaxConfigMapDecodedBytes - len("pad.py") - len("scenario.json") - scenarioLen
+	quotes := limit - scaffold - raw
+	if quotes < 0 || quotes > raw {
+		t.Fatalf("internal: computed quote count %d outside [0, %d]", quotes, raw)
+	}
+	e := sizedMapEnv(t, 21, raw-quotes, quotes)
+	msg := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg)
+	if msg.acks != 1 {
+		t.Fatalf("acks = %d, want 1 (ready exactly at the limit must be accepted)", msg.acks)
+	}
+	if e.pub.count() != 1 {
+		t.Fatalf("pubs = %d, want 1", e.pub.count())
+	}
+	ready := e.pub.records()[0].data
+	if len(ready) != limit {
+		t.Fatalf("published ready is %d bytes, want exactly %d (the inclusive ceiling)", len(ready), limit)
+	}
+	_, image, cm := decodeReadyFull(t, ready)
+	if image != "" || len(cm) != 2 {
+		t.Fatalf("boundary ready = image %q map %v; want empty image and the two map files", image, cm)
+	}
+	if dirExists(e.root, 21, 1) {
+		t.Fatal("attempt dir must be removed after the terminal ack")
+	}
+}
+
+// TestReadyEnvelopeOneByteOverLimitRejected pins the other side of the
+// inclusive boundary (Finding 2): one byte over the canonical ceiling is
+// rejected before the durable marker with the empty-failure outcome,
+// size-only diagnostics, no artifacts, and no automatic mode switch.
+func TestReadyEnvelopeOneByteOverLimitRejected(t *testing.T) {
+	// One more quote than the exactly-at-limit case: the serialized ready
+	// is one byte over the canonical ceiling (the decoded map is unchanged
+	// and still within its own inclusive ceiling).
+	limit := wire.ReadyEnvelopeLimitCanonical
+	scaffold := envelopeScaffolding(t, 21)
+	scenarioLen := len(`{"scenario_id":21}`)
+	raw := wire.MaxConfigMapDecodedBytes - len("pad.py") - len("scenario.json") - scenarioLen
+	quotes := limit - scaffold - raw + 1
+	if quotes < 0 || quotes > raw {
+		t.Fatalf("internal: computed quote count %d outside [0, %d]", quotes, raw)
+	}
+	e := sizedMapEnv(t, 21, raw-quotes, quotes)
+	msg := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+	runOne(t, e, msg)
+	if msg.acks != 1 {
+		t.Fatalf("acks = %d, want 1 (terminal empty outcome)", msg.acks)
+	}
+	if e.pub.count() != 1 {
+		t.Fatalf("pubs = %d, want 1 (empty ready)", e.pub.count())
+	}
+	ready := e.pub.records()[0].data
+	if len(ready) > limit {
+		t.Fatalf("empty ready is %d bytes, must fit under the limit", len(ready))
+	}
+	_, image, cm := decodeReadyFull(t, ready)
+	if image != "" || len(cm) != 0 {
+		t.Fatalf("one byte over must publish no artifacts: image=%q map=%v", image, cm)
+	}
+	// No automatic mode switch: no image generation, build, or lookup.
+	if e.gen.calls != 1 || e.solveCalls != 0 || e.reg.calls != 0 {
+		t.Fatalf("no mode switch on oversize rejection: gen=%d solve=%d reg=%d", e.gen.calls, e.solveCalls, e.reg.calls)
+	}
+	if dirExists(e.root, 21, 1) {
+		t.Fatal("attempt dir must be removed after the terminal empty outcome")
+	}
+}
+
+// TestReadyEnvelopeBrokerLimitBoundary pins the inclusive boundary against a
+// lower broker limit (Finding 2, lower-limit leg): exactly the broker limit is
+// accepted; one byte over is rejected before the durable marker.
+func TestReadyEnvelopeBrokerLimitBoundary(t *testing.T) {
+	broker := int32(4096) // a lower broker limit wins against the canonical ceiling
+	scaffold := envelopeScaffolding(t, 21)
+	// All plain content (no escaping): serialized == scaffold + plain.
+	plainAt := int(broker) - scaffold
+	if plainAt <= 0 {
+		t.Fatalf("internal: computed plain length %d must be positive", plainAt)
+	}
+
+	t.Run("exactly_broker_limit_accepted", func(t *testing.T) {
+		e := sizedMapEnv(t, 21, plainAt, 0)
+		e.limit = broker
+		msg := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+		runOne(t, e, msg)
+		if msg.acks != 1 {
+			t.Fatalf("acks = %d, want 1 (ready exactly at the broker limit must be accepted)", msg.acks)
+		}
+		if e.pub.count() != 1 {
+			t.Fatalf("pubs = %d, want 1", e.pub.count())
+		}
+		ready := e.pub.records()[0].data
+		if len(ready) != int(broker) {
+			t.Fatalf("published ready is %d bytes, want exactly %d (the lower broker limit)", len(ready), broker)
+		}
+	})
+
+	t.Run("one_byte_over_broker_limit_rejected", func(t *testing.T) {
+		e := sizedMapEnv(t, 21, plainAt+1, 0)
+		e.limit = broker
+		msg := &fakeMessage{data: encodeReq(t, 21, 1, json.RawMessage(`{"parameterset_id": 5, "artifact_mode": "configmap"}`))}
+		runOne(t, e, msg)
+		if msg.acks != 1 {
+			t.Fatalf("acks = %d, want 1 (terminal empty outcome)", msg.acks)
+		}
+		ready := e.pub.records()[0].data
+		_, image, cm := decodeReadyFull(t, ready)
+		if image != "" || len(cm) != 0 {
+			t.Fatalf("one byte over the broker limit must publish no artifacts: image=%q map=%v", image, cm)
+		}
+		if len(ready) > int(broker) {
+			t.Fatalf("empty ready is %d bytes, must fit under the broker limit", len(ready))
+		}
+	})
 }

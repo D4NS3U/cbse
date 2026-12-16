@@ -404,14 +404,26 @@ func (t *Translator) readAttemptMap(dir string, scenarioID int) (map[string]stri
 	return mapData, nil
 }
 
+// errReadyLimitLookup marks a transient failure to read the effective
+// serialized-ready envelope limit (the reconciled stream's configured maximum
+// message size). It is not an outcome rejection: the request stays
+// unacknowledged for redelivery, and no marker is written or replaced.
+var errReadyLimitLookup = errors.New("read ready envelope limit")
+
 // reuseMarker republishes the exact ready message from a valid retained
 // marker, confirms publication, acknowledges the request, and removes the
 // attempt workspace. If the retained outcome no longer fits under the
 // effective serialized-ready envelope limit (for example a lowered broker
 // limit), the success is rejected: it is replaced by the empty-failure
-// outcome without a partial success and without regeneration.
+// outcome without a partial success and without regeneration. A transient
+// limit-lookup failure leaves the retained marker intact and the request
+// unacknowledged for redelivery.
 func (t *Translator) reuseMarker(ctx context.Context, dir string, m *workspace.Marker, repo string, msg messaging.Message) error {
 	if err := t.checkReadySize(ctx, m, repo); err != nil {
+		if errors.Is(err, errReadyLimitLookup) {
+			t.log.Printf("translator: ready envelope limit lookup failed; leaving retained marker for redelivery scenario=%d attempt=%d: %v", m.ScenarioID, m.Attempt, err)
+			return err // transient: no marker replacement, request stays unacked
+		}
 		t.log.Printf("translator: retained marker no longer fits the ready envelope scenario=%d attempt=%d: %v", m.ScenarioID, m.Attempt, err)
 		return t.emptyFailure(ctx, dir, m.ScenarioID, m.Attempt, m.ReadySubject, m.ExperimentUID, m.Mode, "ready_envelope", msg)
 	}
@@ -429,9 +441,15 @@ func (t *Translator) reuseMarker(ctx context.Context, dir string, m *workspace.M
 // success marker, publishes the ready message, confirms publication,
 // acknowledges the request, and removes the attempt workspace. An outcome
 // that cannot fit under the effective limit is rejected before the durable
-// marker is written (no partial success, no mode switch).
+// marker is written (no partial success, no mode switch). A transient
+// limit-lookup failure leaves no marker and leaves the request
+// unacknowledged for redelivery.
 func (t *Translator) finishSuccess(ctx context.Context, dir string, m workspace.Marker, repo string, msg messaging.Message) error {
 	if err := t.checkReadySize(ctx, &m, repo); err != nil {
+		if errors.Is(err, errReadyLimitLookup) {
+			t.log.Printf("translator: ready envelope limit lookup failed; leaving request unacknowledged scenario=%d attempt=%d: %v", m.ScenarioID, m.Attempt, err)
+			return err // transient: no marker, request stays unacked
+		}
 		t.log.Printf("translator: ready outcome rejected before durable marker scenario=%d attempt=%d: %v", m.ScenarioID, m.Attempt, err)
 		return t.emptyFailure(ctx, dir, m.ScenarioID, m.Attempt, m.ReadySubject, m.ExperimentUID, m.Mode, "ready_envelope", msg)
 	}
@@ -518,14 +536,16 @@ func (t *Translator) checkReadySize(ctx context.Context, m *workspace.Marker, re
 
 // effectiveReadyEnvelopeLimit resolves the ready envelope limit against the
 // broker/stream limit. A StreamMaxMsgSize lookup error is transient and is
-// returned so the request stays unacknowledged for redelivery.
+// returned wrapped in errReadyLimitLookup so the request stays
+// unacknowledged for redelivery instead of being confirmed as an
+// empty-failure outcome.
 func (t *Translator) effectiveReadyEnvelopeLimit(ctx context.Context) (int, error) {
 	if t.deps.StreamMaxMsgSize == nil {
 		return wire.ReadyEnvelopeLimitCanonical, nil
 	}
 	broker, err := t.deps.StreamMaxMsgSize(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("read translator stream configuration: %w", err)
+		return 0, fmt.Errorf("%w: %v", errReadyLimitLookup, err)
 	}
 	return wire.EffectiveReadyEnvelopeLimit(broker), nil
 }
