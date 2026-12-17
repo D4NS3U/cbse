@@ -54,7 +54,7 @@ The harness installs the shared stack through `CBSE_STACK_INSTALLER` (default
 `manifest`); any other value is rejected before any cluster mutation. Both
 modes share one flow after stack readiness: the same run namespace/project,
 the same digest image set, the same rendered `SimulationExperiment`, the same
-15-spec Ginkgo suite and assertions, the same ownership label and
+24-spec Ginkgo suite and assertions, the same ownership label and
 `cbse-smoke-lock` Lease, and the same artifact/summary layout (each run writes
 `stack-installer.txt`).
 
@@ -191,6 +191,91 @@ with the finalization step (its availability request declares
 `experiment_type: "standard"` and it verifies the SM's verbatim echo; after
 its standard batches it publishes the finalization batch, gated by
 `EDS_FINALIZE`, default `true`).
+
+## Artifact output mode acceptance (A4)
+
+After the green experiment's terminal phase, the suite provisions a second
+real experiment, `<project>-artifacts`, from the same rendered spec (a deep
+copy with fresh identity and no spec delta) and drives it through the same
+reference EDS recipe interface (its own EDS Service, port-forwarded on local
+port 18084) with **one recipe per artifact output mode** — the explicit
+`artifact_mode` values `image`, `configmap`, and `both` (the legacy
+omitted-mode default is exercised by the green experiment's own recipes). The
+design is fixed and deterministic: twelve entries (ids 5-7 per parameter
+table), three recipes, and three scenarios — the image met-path shape
+(priority 1, 40 reps), the configmap loop-path shape (priority 2, 1 rep), and
+the both loop-path shape (priority 3, 1 rep).
+
+The nine artifact-mode specs prove, against the live stack:
+
+1. **Provisioning** — the complete owned set, the Operator-managed
+   Translator settings ConfigMap (exactly `REPOSITORY` and `BASEIMAGE`), and
+   the digest-pinned base image reference.
+2. **EDS drive** — the explicit per-recipe `artifact_mode`, the Detail DB
+   rows (entries, locator rows with the `artifact_mode` column, view
+   projection, coexisting baseline), the single-batch publish, and the Core
+   DB intake (the persisted `recipe_info.artifact_mode` per scenario, the
+   scenario seeds, and the root seed snapshot).
+3. **Image-mode acceptance** — the accepted digest from the authorized runner
+   repository, SQL NULL for the persisted `configmap`, no artifact ConfigMap
+   (absence proof), the unchanged effective Job shape (no extra volume, no
+   injected command), the live registry proof that the digest is published,
+   the actual Pod completion, and the Result rows with the unchanged seed
+   provenance and the recipe's fixture values.
+4. **Map-only acceptance** — the effective runner image is the exact
+   experiment base digest, the persisted six-file map
+   (`database_endpoint.py`, `main.py`, `model.py`, `result.py`,
+   `resultdb.py`, `scenario.json`), the deterministic immutable experiment-
+   owned ConfigMap with value-identical data (per-key digests against the
+   persisted JSONB), the map-only entrypoint (`python3
+   /opt/cbse/config/main.py`) with the two reserved read-only mounts, the
+   credential boundary on the map data (no connection or registry material),
+   the live registry proof that the deterministic scenario tag is **absent**
+   (no scenario image was built), and the actual result from the mounted
+   entrypoint.
+5. **Combined-mode acceptance** — the accepted generated digest **and** the
+   one-file map (`scenario.json` only), the ConfigMap value identity, the
+   generated-image entrypoint (no injected command) with the reserved
+   mounts, the registry tag-to-digest identity, and the consumed-mounted-
+   inputs proof (the recognizable fixture values in the Result rows are
+   impossible without reading the mounted `scenario.json`, since the
+   generated image bakes no competing copy).
+6. **Later-wave reuse** — each file-bearing scenario tops up through a later
+   runner round, and every round's Job references the one deterministic
+   immutable map (same name, same ConfigMap UID, same content, same
+   accepted image); the persisted configmap is unchanged across waves.
+7. **Non-root / read-only / credential-free contract** — every effective Job
+   carries the deterministic runner ServiceAccount, the disabled token
+   automount, the Never restart policy, the RuntimeDefault seccomp profile,
+   the non-root least-privilege container security, and the required
+   registry pull Secret; the round-1 Pods actually completed; the live map
+   objects are drift-free against the persisted configmap and credential
+   free.
+8. **Convergence** — all three scenarios reach `Finished` with the per-mode
+   bookkeeping (image single-wave, loop paths naturally topped up under the
+   `-max-runners-per-round 30` cap), the final per-mode accepted outcomes, and
+   the full deterministic seed provenance over every Result row in every mode
+   (root seed, scenario seed against the Detail DB, derivation and RNG ids,
+   and the independent Go effective-seed calculation), plus the
+   credential-free mode-matrix receipt (`artifact-mode-receipt.txt`).
+9. **Isolation and cleanup** — every `simcfg-*` map in the namespace belongs
+   to the artifact experiment (the green experiment is image-only and owns
+   none), and deleting the artifact experiment removes its complete owned set
+   (the artifact maps included), its runner Jobs, and its persisted rows,
+   leaving the green experiment untouched.
+
+The registry-side proofs (published digests, absent map-only tags) use the
+plain-Go registry v2 distribution probe in
+`test/e2e/artifact_modes_test.go`, which authenticates from the same
+protected Docker configuration (`CBSE_REGISTRY_AUTH_FILE`) the harness
+already requires; the probe and the deterministic naming helpers carry
+targeted plain-Go tests (`TestRegistryProbeManifest`,
+`TestRegistryProbeCredentials`, `TestArtifactConfigMapHelpers`) that run
+inside the same tagged build without a cluster. Map/Job collision and
+interruption behavior (foreign owner, same-owner-different-content,
+not-immutable, restart reconcile, duplicate delivery) is covered by the
+bounded integration tests in `scenario-manager/internal/jobadapter`
+(`make test-fast`); the live suite proves the deterministic happy chains.
 
 ## Deterministic replication-stream acceptance (D5)
 

@@ -1241,6 +1241,917 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		writeSeedManifest()
 	})
 
+	// ------------------------------------------------------------------
+	// Artifact-mode acceptance (A4): a second real experiment, driven
+	// through the same real EDS recipe interface as the green experiment,
+	// carries one scenario per artifact output mode — the explicit image
+	// mode, the ConfigMap-only mode, and the combined mode — and proves the
+	// accepted DB state, the immutable per-translation runner ConfigMap (or
+	// its absence), the effective Job, the actual Pod completion, the Result
+	// rows, the map-only base-digest/no-scenario-image property, the
+	// combined-mode consumed-mounted-inputs property, the later-wave reuse
+	// of one immutable map, the non-root/read-only/credential-free contract,
+	// the cross-experiment isolation, and the owner-scoped cleanup.
+	// ------------------------------------------------------------------
+
+	var (
+		// The artifact-mode experiment's identity and rendered contract.
+		artifactProject    string
+		artifactUID        types.UID
+		artifactRunnerRepo string
+		artifactBaseImage  string
+
+		// The per-mode accepted outcomes recorded by the acceptance specs
+		// and re-verified by the later-wave, convergence, security, and
+		// isolation specs (scenario ids, the accepted images, the ConfigMap
+		// UIDs, and the persisted configmap value digests).
+		artImageScenarioID int
+		artMapScenarioID   int
+		artBothScenarioID  int
+
+		artImageAcceptedImage string
+		artMapAcceptedImage   string
+		artBothAcceptedImage  string
+
+		artMapConfigMapUID  types.UID
+		artBothConfigMapUID types.UID
+		artMapValueDigests  map[string]string
+		artBothValueDigests map[string]string
+	)
+
+	// Provisions the artifact-mode experiment (the A4 second green): a
+	// deep copy of the live green experiment's CR renamed to
+	// <project>-artifacts with no spec delta, so the single red-delta
+	// builder's contract (fresh identity, no status) applies unchanged. The
+	// operator provisions the complete owned set; the spec asserts
+	// InProgress with the full owned child set and the Operator-managed
+	// Translator settings ConfigMap (the <name>-translator-cfg object with
+	// REPOSITORY and BASEIMAGE — deliberately distinct from SM's
+	// per-translation runner ConfigMap, simcfg-*, which does not exist yet).
+	It("provisions the artifact-mode experiment with the complete owned resource set", func() {
+		artifactProject = project + "-artifacts"
+		art := buildRedExperiment(ctx, k8sClient, types.NamespacedName{Namespace: namespace, Name: project}, artifactProject)
+		Expect(k8sClient.Create(ctx, art)).To(Succeed())
+		artifactUID = art.UID
+		Expect(artifactUID).NotTo(BeEmpty())
+
+		key := types.NamespacedName{Namespace: namespace, Name: artifactProject}
+		Eventually(func(g Gomega) string {
+			experiment := &experimentalpha4.SimulationExperiment{}
+			g.Expect(k8sClient.Get(ctx, key, experiment)).To(Succeed())
+			g.Expect(experiment.Status.Phase).NotTo(Equal("Error"), experiment.Status.Message)
+			return experiment.Status.Phase
+		}, 4*time.Minute, 2*time.Second).Should(Equal("InProgress"))
+
+		ready := &experimentalpha4.SimulationExperiment{}
+		Expect(k8sClient.Get(ctx, key, ready)).To(Succeed())
+		Expect(ready.Status.Message).To(Equal("All components provisioned and ready"))
+
+		states := observeOwnedChildren(ctx, k8sClient, namespace, artifactProject, artifactUID)
+		for _, state := range states {
+			Expect(state.state).To(Equal("present"),
+				"owned %s %s must exist for the artifact-mode experiment", state.kind, state.name)
+		}
+
+		// The Operator-managed Translator settings ConfigMap (the
+		// experiment-owned <name>-translator-cfg): it carries the exact
+		// REPOSITORY and BASEIMAGE the suite asserts against, and nothing
+		// else. This is the settings object the Translator Deployment reads
+		// its REPOSITORY/BASEIMAGE environment from — not SM's
+		// per-translation runner artifact ConfigMap (simcfg-*), which SM
+		// materializes only for file-bearing accepted outcomes.
+		settings := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: artifactProject + "-translator-cfg"}, settings)).To(Succeed())
+		Expect(settings.Data).To(HaveLen(2),
+			"the Operator's Translator settings ConfigMap must carry exactly REPOSITORY and BASEIMAGE")
+		Expect(settings.Data["REPOSITORY"]).To(Equal(art.Spec.Translator.Repository))
+		Expect(settings.Data["BASEIMAGE"]).To(Equal(art.Spec.Translator.BaseImage))
+
+		artifactRunnerRepo = art.Spec.Translator.Repository
+		artifactBaseImage = art.Spec.Translator.BaseImage
+		Expect(artifactBaseImage).To(ContainSubstring("@sha256:"),
+			"spec.translator.baseimage must be a digest reference")
+		Expect(artifactBaseImage).NotTo(HavePrefix(artifactRunnerRepo),
+			"the base digest must not belong to the generated-runner repository")
+		writeExperimentStatusArtifact("artifact-experiment-status.txt", fmt.Sprintf(
+			"experiment=%s\nuid=%s\nphase=%s\nrepository=%s\nbaseimage=%s\nowned children:\n%s\n",
+			artifactProject, artifactUID, ready.Status.Phase, artifactRunnerRepo, artifactBaseImage, ownedChildrenText(states)))
+	})
+
+	// Drives the artifact-mode experiment's reference EDS through the same
+	// real recipe interface the green spec uses, with one recipe per
+	// artifact output mode: the explicit artifact_mode values (image,
+	// configmap, both) — the legacy omitted-mode default is exercised by
+	// the green experiment's own recipes. The design is fixed and
+	// deterministic: twelve entries (ids 5-7 per parameter table), three
+	// recipes, and three scenarios — the image met-path shape (priority 1,
+	// 40 reps), the configmap loop-path shape (priority 2, 1 rep), and the
+	// both loop-path shape (priority 3, 1 rep). Recipe 5 (4, 8, 100, seed
+	// 1005) and recipe 7 (4, 8, 100, seed 1007) carry the canonical fixture
+	// parameters; recipe 6 (5, 9, 120, seed 1006) carries the loop fixture.
+	It("designs, saves, and starts the artifact-mode experiment through the reference EDS API", func() {
+		base, done := portForwardEDS(ctx, k8sClient, artifactProject, edsArtifactLocalPort)
+		defer done()
+
+		// 1. Design: the three entries per parameter (ids 5, 6, 7 in every
+		// entry table — the baseline ids 1-4 stay read-only).
+		ids5, ids6, ids7 := map[string]int{}, map[string]int{}, map[string]int{}
+		for _, pair := range []struct {
+			parameter string
+			value     int
+		}{
+			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"scenario_seed", 1005},
+		} {
+			ids5[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
+			Expect(ids5[pair.parameter]).To(Equal(5), "the first %s entry must take id 5", pair.parameter)
+		}
+		for _, pair := range []struct {
+			parameter string
+			value     int
+		}{
+			{"arrival_rate", 5}, {"service_rate", 9}, {"run_duration", 120}, {"scenario_seed", 1006},
+		} {
+			ids6[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
+			Expect(ids6[pair.parameter]).To(Equal(6), "the second %s entry must take id 6", pair.parameter)
+		}
+		for _, pair := range []struct {
+			parameter string
+			value     int
+		}{
+			{"arrival_rate", 4}, {"service_rate", 8}, {"run_duration", 100}, {"scenario_seed", 1007},
+		} {
+			ids7[pair.parameter] = edsAddEntry(base, pair.parameter, pair.value)
+			Expect(ids7[pair.parameter]).To(Equal(7), "the third %s entry must take id 7", pair.parameter)
+		}
+		recipe5 := edsAddRecipeWithMode(base, ids5["arrival_rate"], ids5["service_rate"], ids5["run_duration"], ids5["scenario_seed"], "image")
+		Expect(recipe5).To(Equal(5))
+		recipe6 := edsAddRecipeWithMode(base, ids6["arrival_rate"], ids6["service_rate"], ids6["run_duration"], ids6["scenario_seed"], "configmap")
+		Expect(recipe6).To(Equal(6))
+		recipe7 := edsAddRecipeWithMode(base, ids7["arrival_rate"], ids7["service_rate"], ids7["run_duration"], ids7["scenario_seed"], "both")
+		Expect(recipe7).To(Equal(7))
+
+		// 2. The three scenarios: one per mode. The image scenario keeps the
+		// met-path shape (single wave); the configmap and both scenarios keep
+		// the loop-path shape (the natural top-up is what exercises the
+		// later-wave reuse of the one immutable map).
+		edsAddScenario(base, 1, 40, 0.91, recipe5)
+		edsAddScenario(base, 2, 1, 0.92, recipe6)
+		edsAddScenario(base, 3, 1, 0.93, recipe7)
+
+		// 3. Save Experiment: one transaction into the artifact Detail DB
+		// (the twelve entries and the three recipe locator rows).
+		savedEntries, savedRecipes := edsSave(base)
+		Expect(savedEntries).To(Equal(12))
+		Expect(savedRecipes).To(Equal(3))
+
+		// 4. Assert the artifact Detail DB: the entry rows (ids 5-7 in every
+		// table), the recipes locator rows, the view's projection, and the
+		// coexisting baseline rows 1-4.
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT id, value FROM public.arrival_rate ORDER BY id")).To(Equal("1|2\n2|3\n3|4\n4|5\n5|4\n6|5\n7|4"))
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT id, value FROM public.service_rate ORDER BY id")).To(Equal("1|4\n2|5\n3|7\n4|8\n5|8\n6|9\n7|8"))
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT id, value FROM public.run_duration ORDER BY id")).To(Equal("1|100\n2|120\n3|150\n4|180\n5|100\n6|120\n7|100"))
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT id, value FROM public.scenario_seed ORDER BY id")).To(Equal("1|1001\n2|1002\n3|1003\n4|1004\n5|1005\n6|1006\n7|1007"))
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT parameterset_id, arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id FROM public.recipes ORDER BY parameterset_id")).To(Equal("1|1|1|1|1\n2|2|2|2|2\n3|3|3|3|3\n4|4|4|4|4\n5|5|5|5|5\n6|6|6|6|6\n7|7|7|7|7"))
+		Expect(queryDetailDatabaseFor(artifactProject, "SELECT parameterset_id, arrival_rate, service_rate, run_duration, scenario_seed FROM public.simulation_parameters ORDER BY parameterset_id")).To(Equal("1|2|4|100|1001\n2|3|5|120|1002\n3|4|7|150|1003\n4|5|8|180|1004\n5|4|8|100|1005\n6|5|9|120|1006\n7|4|8|100|1007"))
+
+		// 5. Start Experiment (batch 1): the pre-flight passes, the
+		// availability handshake completes, and the three scenarios publish
+		// with their explicit artifact modes.
+		batchID, published := edsStart(base)
+		Expect(published).To(Equal(3), "the artifact batch 1 must publish exactly the three designed scenarios")
+		Expect(batchID).NotTo(BeEmpty())
+
+		// 6. Assert the Core DB intake: the project registered, the three
+		// scenarios persisted with their design and the explicit
+		// recipe_info.artifact_mode per scenario.
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT COUNT(*), COUNT(*) FILTER (WHERE ss.recipe_info ? 'parameterset_id' AND ss.recipe_info ? 'artifact_mode') FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s'",
+				artifactProject))
+		}, 3*time.Minute, 2*time.Second).Should(Equal("3|3"))
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.priority || '|' || ss.recipe_info->>'artifact_mode' FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.priority",
+				artifactProject))
+		}, 3*time.Minute, 2*time.Second).Should(Equal("1|image\n2|configmap\n3|both"))
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.priority, ss.number_of_reps FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.priority",
+				artifactProject))
+		}, 3*time.Minute, 2*time.Second).Should(Equal("1|40\n2|1\n3|1"))
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT root_seed FROM project WHERE project_name='%s'", artifactProject))
+		}, 2*time.Minute, 2*time.Second).Should(Equal("123456789"),
+			"the artifact project must carry the canonical fixture root seed")
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.scenario_seed FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.id",
+				artifactProject))
+		}, 2*time.Minute, 2*time.Second).Should(Equal("1005\n1006\n1007"),
+			"the artifact scenario seeds must be the EDS-published values in scenario order")
+	})
+
+	// Accepts the explicit image-mode outcome (recipe 5): the Translator
+	// publishes the generated digest reference from the authorized runner
+	// repository, the accepted row stores it with SQL NULL for the
+	// configmap, no artifact ConfigMap is materialized for the scenario, and
+	// the effective Job keeps its existing shape (no extra volume, no
+	// injected command). The chain proves the actual Pod completion and the
+	// Result rows with the unchanged seed provenance.
+	It("accepts the explicit image-mode outcome: authorized-repository digest, NULL config, no artifact volume", func() {
+		// 1. Wait for the image scenario to reach the terminal Finished state
+		// (the full chain: request, Detail DB lookup, rootless BuildKit build,
+		// authenticated push, runner Job, SimPy run, Result DB insert, PPS met
+		// verdict).
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.state FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=1 ORDER BY ss.id",
+				artifactProject))
+		}, 8*time.Minute, 5*time.Second).Should(Equal("Finished"))
+
+		scenarioID, mode, image, configMapNULL, ok := artifactScenarioRow(artifactProject, 1)
+		Expect(ok).To(BeTrue())
+		artImageScenarioID = scenarioID
+		artImageAcceptedImage = image
+		Expect(mode).To(Equal("image"))
+		Expect(configMapNULL).To(BeTrue(), "the explicit image mode must store SQL NULL for the configmap")
+		Expect(image).To(HavePrefix(artifactRunnerRepo+"@sha256:"),
+			"the accepted image must be a digest reference from the authorized runner repository; got %q", image)
+		Expect(image).NotTo(Equal(artifactBaseImage),
+			"the image mode must carry the generated digest, not the base digest")
+
+		// 2. Absence: no artifact ConfigMap was materialized for this
+		// scenario (the image-only outcome owns no simcfg map).
+		maps := &corev1.ConfigMapList{}
+		Expect(k8sClient.List(ctx, maps,
+			client.InNamespace(namespace),
+			client.MatchingLabels{
+				"experiment.cbse.terministic.de/project":     artifactProject,
+				"experiment.cbse.terministic.de/scenario-id": fmt.Sprintf("%d", scenarioID),
+			})).To(Succeed())
+		Expect(maps.Items).To(BeEmpty(),
+			"the explicit image-mode scenario must have no artifact ConfigMap")
+
+		// 3. The effective Job: the accepted digest, no extra volume, no
+		// injected command/args (the generated image's own entrypoint).
+		job := runnerJobByName(ctx, k8sClient, namespace, artifactUID, scenarioID, 1, 1)
+		runner := runnerContainer(job)
+		Expect(runner.Image).To(Equal(image))
+		Expect(job.Spec.Template.Spec.Volumes).To(BeEmpty(),
+			"the image-mode Job must carry no artifact volumes")
+		Expect(runner.VolumeMounts).To(BeEmpty(),
+			"the image-mode runner must carry no artifact mounts")
+		Expect(runner.Command).To(BeEmpty())
+		Expect(runner.Args).To(BeEmpty())
+
+		// 4. Registry proof: the accepted digest is published in the
+		// authorized runner repository.
+		probe := artifactRegistryProbe(artifactRunnerRepo)
+		ref := strings.TrimPrefix(image, artifactRunnerRepo+"@")
+		digest, absent, err := probe.manifestDigest(ref)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(absent).To(BeFalse(), "the accepted image-mode digest must be published in the authorized runner repository")
+		Expect(digest).To(Equal("sha256:"+strings.TrimPrefix(ref, "sha256:")),
+			"the registry's manifest digest for the accepted reference must match")
+
+		// 5. The Result rows: the actual Pod completion persisted results
+		// with the unchanged seed provenance and the recipe's fixture values.
+		verifyResultStreamProvenance(artifactProject, scenarioID, "5", "4", "8", "100", 1005, 40)
+	})
+
+	// Accepts the map-only outcome (recipe 6): the effective runner image is
+	// the exact experiment base digest (never a Translator-produced
+	// artifact), the accepted row stores the six-file map data, the
+	// deterministic immutable ConfigMap carries exactly the persisted data,
+	// the effective Job invokes the base image entrypoint on the mounted
+	// entrypoint with the two reserved read-only mounts, and the registry
+	// proves no scenario image was built or pushed (the deterministic tag is
+	// absent). The mounted entrypoint actually runs and returns a result.
+	It("accepts the map-only outcome: exact base digest, mounted entrypoint, no scenario image build", func() {
+		// 1. Wait until the accepted outcome is persisted (the state advanced
+		// past StartingRunners) — no BuildKit build gates this mode, so the
+		// transition lands quickly after the EDS intake.
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.state FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=2 ORDER BY ss.id",
+				artifactProject))
+		}, 5*time.Minute, 2*time.Second).Should(Or(Equal("InProcessing"), Equal("PostProcessing"), Equal("Finished")),
+			"the map-only scenario must leave StartingRunners (accepted outcome persisted)")
+
+		scenarioID, mode, image, configMapNULL, ok := artifactScenarioRow(artifactProject, 2)
+		Expect(ok).To(BeTrue())
+		artMapScenarioID = scenarioID
+		artMapAcceptedImage = image
+		Expect(mode).To(Equal("configmap"))
+		Expect(configMapNULL).To(BeFalse(), "the map-only outcome must store the accepted configmap data")
+		Expect(image).To(Equal(artifactBaseImage),
+			"the map-only effective runner image must be the exact experiment base digest, not a generated reference")
+
+		// 2. The persisted map: the exact six-file reference map-only layout.
+		Expect(artifactMapKeys(artifactProject, scenarioID)).To(
+			Equal("database_endpoint.py,main.py,model.py,result.py,resultdb.py,scenario.json"),
+			"the persisted configmap must carry exactly the reference map-only file set")
+		scenario := artifactScenarioJSON(artifactProject, scenarioID)
+		Expect(scenario).To(HaveLen(5),
+			"the persisted scenario.json must carry exactly the five scenario fields (no seed field)")
+		Expect(scenario["scenario_id"]).To(Equal(scenarioID))
+		Expect(scenario["parameterset_id"]).To(Equal(6))
+		Expect(scenario["arrival_rate"]).To(Equal(5))
+		Expect(scenario["service_rate"]).To(Equal(9))
+		Expect(scenario["run_duration"]).To(Equal(120))
+
+		// 3. The ConfigMap: the deterministic immutable, experiment-owned map
+		// with value-identical data (per-key md5 against the persisted
+		// JSONB; the keys from the persisted key set).
+		wantData := make(map[string]string)
+		artMapValueDigests = artifactMapValueDigests(artifactProject, scenarioID)
+		for key := range artMapValueDigests {
+			wantData[key] = ""
+		}
+		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, wantData)
+		artMapConfigMapUID = cm.UID
+		Expect(cm.Data).To(HaveLen(6))
+		for key, data := range cm.Data {
+			Expect(valueDigest(data)).To(Equal(artMapValueDigests[key]),
+				"the ConfigMap value for %s must be byte-identical to the persisted configmap data", key)
+		}
+
+		// 4. The effective Job: the base digest, the map-only entrypoint on
+		// the mounted entrypoint, and the two reserved read-only mounts.
+		job := runnerJobByName(ctx, k8sClient, namespace, artifactUID, scenarioID, 1, 1)
+		runner := runnerContainer(job)
+		Expect(runner.Image).To(Equal(artifactBaseImage))
+		Expect(runner.Command).To(Equal([]string{"python3"}),
+			"the map-only runner must invoke the base image entrypoint on the mounted entrypoint")
+		Expect(runner.Args).To(Equal([]string{"/opt/cbse/config/main.py"}))
+		verifyFileBearingMounts(job, artifactConfigMapName(artifactUID, scenarioID, 1), artifactProject+"-resultdb-sct")
+
+		// 5. Credential boundary: the map carries no Result DB connection
+		// material and no registry material (the connection arrives through
+		// the mounted experiment Secret, never through the map).
+		Expect(artifactMapHasKey(artifactProject, scenarioID, "resultdb.json")).To(BeFalse(),
+			"the map-only data must not carry a resultdb.json file")
+		for _, marker := range []string{"smoke", artifactProject + "-resultdb-svc", artifactRunnerRepo, "cbse-registry-auth"} {
+			Expect(artifactMapValueAbsent(artifactProject, scenarioID, marker)).To(BeTrue(),
+				"the map-only data must not carry the credential-boundary marker %q", marker)
+		}
+
+		// 6. Registry proof: the deterministic scenario tag was never pushed
+		// (no scenario image was built in this mode).
+		probe := artifactRegistryProbe(artifactRunnerRepo)
+		_, absent, err := probe.manifestDigest("runner-" + artifactUIDPrefix(string(artifactUID)) + "-s" + fmt.Sprintf("%d", scenarioID) + "-a1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(absent).To(BeTrue(),
+			"the map-only deterministic scenario tag must be absent from the runner repository: no scenario image was built")
+
+		// 7. The mounted entrypoint actually ran and returned a result (the
+		// base-digest Pod persisted at least one attempt row with the
+		// recipe's fixture values and the unchanged seed provenance).
+		verifyResultStreamProvenance(artifactProject, scenarioID, "6", "5", "9", "120", 1006, 1)
+	})
+
+	// Accepts the combined outcome (recipe 7): the accepted row stores the
+	// generated digest reference from the authorized runner repository AND
+	// the one-file map data, the ConfigMap carries exactly the persisted
+	// scenario.json, the effective Job keeps the generated image entrypoint
+	// (no injected command) with the two reserved read-only mounts, and the
+	// registry proves the tag-to-digest identity. The mounted inputs are
+	// actually consumed: the generated image bakes no competing scenario
+	// copy, so every Result row carries the recipe's recognizable fixture
+	// values only if the mounted scenario.json was read.
+	It("accepts the combined outcome: generated digest and consumed mounted inputs", func() {
+		// 1. Wait until the accepted outcome is persisted (the image-bearing
+		// combined mode gates on the BuildKit build+push).
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT ss.state FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=3 ORDER BY ss.id",
+				artifactProject))
+		}, 8*time.Minute, 5*time.Second).Should(Or(Equal("InProcessing"), Equal("PostProcessing"), Equal("Finished")),
+			"the combined scenario must leave StartingRunners (accepted outcome persisted)")
+
+		scenarioID, mode, image, configMapNULL, ok := artifactScenarioRow(artifactProject, 3)
+		Expect(ok).To(BeTrue())
+		artBothScenarioID = scenarioID
+		artBothAcceptedImage = image
+		Expect(mode).To(Equal("both"))
+		Expect(configMapNULL).To(BeFalse(), "the combined outcome must store the accepted configmap data")
+		Expect(image).To(HavePrefix(artifactRunnerRepo+"@sha256:"),
+			"the combined mode must carry the generated digest reference; got %q", image)
+		Expect(image).NotTo(Equal(artifactBaseImage))
+
+		// 2. The persisted map: exactly the one file scenario.json (the
+		// image owns the code; the map carries only the non-secret scenario
+		// parameters — no competing baked copy exists in the image).
+		Expect(artifactMapKeys(artifactProject, scenarioID)).To(Equal("scenario.json"),
+			"the combined-mode configmap must carry exactly scenario.json")
+		scenario := artifactScenarioJSON(artifactProject, scenarioID)
+		Expect(scenario).To(HaveLen(5))
+		Expect(scenario["scenario_id"]).To(Equal(scenarioID))
+		Expect(scenario["parameterset_id"]).To(Equal(7))
+		Expect(scenario["arrival_rate"]).To(Equal(4))
+		Expect(scenario["service_rate"]).To(Equal(8))
+		Expect(scenario["run_duration"]).To(Equal(100))
+
+		// 3. The ConfigMap: the deterministic immutable, experiment-owned map
+		// with value-identical data.
+		artBothValueDigests = artifactMapValueDigests(artifactProject, scenarioID)
+		wantData := map[string]string{"scenario.json": ""}
+		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, wantData)
+		artBothConfigMapUID = cm.UID
+		Expect(valueDigest(cm.Data["scenario.json"])).To(Equal(artBothValueDigests["scenario.json"]),
+			"the ConfigMap scenario.json must be byte-identical to the persisted configmap data")
+
+		// 4. The effective Job: the accepted generated digest, the generated
+		// image entrypoint (no injected command), and the two reserved
+		// read-only mounts.
+		job := runnerJobByName(ctx, k8sClient, namespace, artifactUID, scenarioID, 1, 1)
+		runner := runnerContainer(job)
+		Expect(runner.Image).To(Equal(image))
+		Expect(runner.Command).To(BeEmpty(),
+			"the combined-mode runner must keep the generated image entrypoint (no injected command)")
+		Expect(runner.Args).To(BeEmpty())
+		verifyFileBearingMounts(job, artifactConfigMapName(artifactUID, scenarioID, 1), artifactProject+"-resultdb-sct")
+
+		// 5. Registry proof: the accepted digest is published, and the
+		// deterministic push tag resolves to exactly that digest.
+		probe := artifactRegistryProbe(artifactRunnerRepo)
+		ref := strings.TrimPrefix(image, artifactRunnerRepo+"@")
+		digest, absent, err := probe.manifestDigest(ref)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(absent).To(BeFalse(), "the accepted combined-mode digest must be published in the authorized runner repository")
+		Expect(digest).To(Equal("sha256:" + strings.TrimPrefix(ref, "sha256:")))
+		tagDigest, absent, err := probe.manifestDigest("runner-" + artifactUIDPrefix(string(artifactUID)) + "-s" + fmt.Sprintf("%d", scenarioID) + "-a1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(absent).To(BeFalse(), "the combined-mode deterministic scenario tag must be present")
+		Expect(tagDigest).To(Equal(digest),
+			"the deterministic tag must resolve to the accepted digest")
+
+		// 6. The mounted inputs are actually consumed: at least one Result row
+		// carries the recipe's recognizable fixture values (arrival 4,
+		// service 8, duration 100) — impossible without reading the mounted
+		// scenario.json, since the generated image bakes no competing copy.
+		verifyResultStreamProvenance(artifactProject, scenarioID, "7", "4", "8", "100", 1007, 1)
+	})
+
+	// Proves the adaptive-wave reuse contract: each file-bearing scenario
+	// tops up through a later runner round (multiple completions), and every
+	// round's Job references the one deterministic immutable map (the same
+	// simcfg name, the same ConfigMap UID, the same content, the same
+	// accepted image) — the map is never rebuilt, republished, or replaced
+	// across waves.
+	It("reuses one immutable map across later waves", func() {
+		for _, tc := range []struct {
+			priority   int
+			uidVar     *types.UID
+			image      string
+			digestsVar *map[string]string
+		}{
+			{2, &artMapConfigMapUID, artMapAcceptedImage, &artMapValueDigests},
+			{3, &artBothConfigMapUID, artBothAcceptedImage, &artBothValueDigests},
+		} {
+			By(fmt.Sprintf("scenario priority %d", tc.priority))
+			// 1. The natural top-up lands: the scenario reaches a later
+			// runner round (multiple completions across waves).
+			var scenarioID int
+			Eventually(func() bool {
+				row := queryDatabase(fmt.Sprintf(
+					"SELECT ss.id, ss.runner_round FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=%d",
+					artifactProject, tc.priority))
+				parts := strings.SplitN(row, "|", 2)
+				if len(parts) != 2 {
+					return false
+				}
+				_, err := fmt.Sscanf(parts[0], "%d", &scenarioID)
+				if err != nil {
+					return false
+				}
+				round, err := strconv.Atoi(parts[1])
+				return err == nil && round >= 2
+			}, 10*time.Minute, 5*time.Second).Should(BeTrue(),
+				"the priority-%d scenario must reach a later runner round (the adaptive top-up)", tc.priority)
+
+			// 2. Exactly one artifact ConfigMap for the scenario, with the
+			// recorded UID (the map is not replaced across waves).
+			maps := &corev1.ConfigMapList{}
+			Expect(k8sClient.List(ctx, maps,
+				client.InNamespace(namespace),
+				client.MatchingLabels{
+					"experiment.cbse.terministic.de/project":     artifactProject,
+					"experiment.cbse.terministic.de/scenario-id": fmt.Sprintf("%d", scenarioID),
+				})).To(Succeed())
+			Expect(maps.Items).To(HaveLen(1),
+				"exactly one artifact ConfigMap must exist for the scenario across all waves")
+			Expect(maps.Items[0].UID).To(Equal(*tc.uidVar),
+				"the artifact ConfigMap must be the same object across later waves (UID unchanged)")
+
+			// 3. Every round's Job references the same deterministic map, and
+			// keeps the accepted image across waves.
+			wantMapName := artifactConfigMapName(artifactUID, scenarioID, 1)
+			jobs := runnerJobsForScenario(ctx, k8sClient, namespace, artifactProject, fmt.Sprintf("%d", scenarioID))
+			Expect(jobs).NotTo(BeEmpty())
+			sawRoundTwo := false
+			for i := range jobs {
+				job := &jobs[i]
+				Expect(job.Spec.Template.Labels["experiment.cbse.terministic.de/runner-round"]).NotTo(BeEmpty())
+				if job.Spec.Template.Labels["experiment.cbse.terministic.de/runner-round"] == "2" {
+					sawRoundTwo = true
+				}
+				found := false
+				for _, volume := range job.Spec.Template.Spec.Volumes {
+					if volume.Name == "cbse-runner-config" && volume.ConfigMap != nil {
+						Expect(volume.ConfigMap.Name).To(Equal(wantMapName),
+							"every round's Job must reference the one deterministic artifact ConfigMap")
+						found = true
+					}
+				}
+				Expect(found).To(BeTrue(), "round Job %s must carry the artifact ConfigMap volume", job.Name)
+				Expect(runnerContainer(job).Image).To(Equal(tc.image),
+					"round Job %s must keep the accepted image across waves", job.Name)
+			}
+			Expect(sawRoundTwo).To(BeTrue(),
+				"a later-wave (runner-round 2) Job must exist for the scenario")
+
+			// 4. The persisted configmap data is unchanged (same key set, same
+			// per-key value digests) — no later wave rewrites the accepted
+			// outcome.
+			current := artifactMapValueDigests(artifactProject, scenarioID)
+			Expect(current).To(BeEquivalentTo(*tc.digestsVar),
+				"the persisted configmap value digests must be unchanged across later waves")
+		}
+	})
+
+	// Verifies the non-root, read-only, and credential-free runner contract
+	// across all three modes: every effective Job's Pod template carries the
+	// deterministic runner ServiceAccount, the disabled token automount,
+	// the Never restart policy, the RuntimeDefault seccomp profile, and the
+	// non-root least-privilege container security; the round-1 Pods actually
+	// completed (Succeeded); and the persisted ConfigMap data is credential-
+	// free and drift-free against the live ConfigMap objects.
+	It("verifies the non-root, read-only, and credential-free runner contract in all three modes", func() {
+		uidPrefix := artifactUIDPrefix(string(artifactUID))
+		for _, tc := range []struct {
+			priority    int
+			scenarioID  int
+			roundReps   int
+			fileBearing bool
+		}{
+			{1, artImageScenarioID, 40, false},
+			{2, artMapScenarioID, 1, true},
+			{3, artBothScenarioID, 1, true},
+		} {
+			By(fmt.Sprintf("mode priority %d", tc.priority))
+			job := runnerJobByName(ctx, k8sClient, namespace, artifactUID, tc.scenarioID, 1, 1)
+			verifyNonRootRunnerPod(job, uidPrefix)
+			if tc.fileBearing {
+				verifyFileBearingMounts(job, artifactConfigMapName(artifactUID, tc.scenarioID, 1), artifactProject+"-resultdb-sct")
+			}
+
+			// The round-1 Pods actually completed (the Pod-level proof of the
+			// non-root execution: every completion index of the round has a
+			// Succeeded Pod whose template carries the asserted security
+			// contract; the count, not the whole list, so a transiently
+			// replaced Pod's failed predecessor cannot mask the proof).
+			Eventually(func() int {
+				pods := &corev1.PodList{}
+				if err := k8sClient.List(ctx, pods,
+					client.InNamespace(namespace),
+					client.MatchingLabels{
+						"experiment.cbse.terministic.de/project":      artifactProject,
+						"experiment.cbse.terministic.de/scenario-id":  fmt.Sprintf("%d", tc.scenarioID),
+						"experiment.cbse.terministic.de/runner-round": "1",
+					}); err != nil {
+					return 0
+				}
+				n := 0
+				for i := range pods.Items {
+					if pods.Items[i].Status.Phase == corev1.PodSucceeded {
+						n++
+					}
+				}
+				return n
+			}, 5*time.Minute, 2*time.Second).Should(BeNumerically(">=", tc.roundReps),
+				"the round-1 Pods of the priority-%d scenario must complete every completion index", tc.priority)
+		}
+
+		// The credential boundary on the live ConfigMap objects: their data is
+		// drift-free against the persisted configmap (per-key value digests)
+		// and carries no connection or registry material.
+		for _, tc := range []struct {
+			scenarioID   int
+			valueDigests map[string]string
+		}{
+			{artMapScenarioID, artMapValueDigests},
+			{artBothScenarioID, artBothValueDigests},
+		} {
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: artifactConfigMapName(artifactUID, tc.scenarioID, 1)}, cm)).To(Succeed())
+			Expect(cm.Data).To(HaveLen(len(tc.valueDigests)))
+			for key, data := range cm.Data {
+				Expect(valueDigest(data)).To(Equal(tc.valueDigests[key]),
+					"the live ConfigMap value for %s must be drift-free against the persisted configmap", key)
+			}
+		}
+		for _, scenarioID := range []int{artMapScenarioID, artBothScenarioID} {
+			Expect(artifactMapHasKey(artifactProject, scenarioID, "resultdb.json")).To(BeFalse(),
+				"the accepted configmap must never carry a resultdb.json file")
+			for _, marker := range []string{"smoke", artifactProject + "-resultdb-svc", artifactRunnerRepo, "cbse-registry-auth"} {
+				Expect(artifactMapValueAbsent(artifactProject, scenarioID, marker)).To(BeTrue(),
+					"the accepted configmap for scenario %d must be free of the credential-boundary marker %q", scenarioID, marker)
+			}
+		}
+	})
+
+	// Converges the three artifact-mode scenarios and verifies the
+	// per-mode final bookkeeping (the image scenario single-wave, the two
+	// loop-path scenarios naturally topped up), the full deterministic
+	// seed provenance over every Result row in every mode (the unchanged
+	// seed contract: root seed, scenario seed, derivation and RNG ids, and
+	// the independent effective-seed calculation), and persists the
+	// credential-free mode-matrix receipt.
+	It("converges the three artifact-mode scenarios with unchanged seed provenance", func() {
+		// 1. Convergence: all three scenarios reach the terminal Finished
+		// state.
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf(
+				"SELECT COUNT(*) FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.state='Finished'",
+				artifactProject))
+		}, 10*time.Minute, 5*time.Second).Should(Equal("3"),
+			"not all three artifact-mode scenarios reached Finished within 10 minutes (inspect SM/PPS logs and the runner Jobs)")
+
+		// 2. Per-mode bookkeeping: the image scenario stays single-wave
+		// (met-path shape); the configmap and both scenarios show the
+		// natural top-up (runner_round >= 2, computed > 1, final wave bounded
+		// by the experiment's -max-runners-per-round 30 cap).
+		bookkeeping := func(priority int) (scenarioID, runnerRound, roundReps, computedReps int) {
+			row := queryDatabase(fmt.Sprintf(
+				"SELECT ss.id, ss.runner_round, ss.round_reps, ss.number_of_computed_reps FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.priority=%d",
+				artifactProject, priority))
+			Expect(row).NotTo(HavePrefix("query-error"))
+			parts := strings.Split(row, "|")
+			Expect(parts).To(HaveLen(4), "malformed bookkeeping row %q", row)
+			_, err := fmt.Sscanf(parts[0], "%d", &scenarioID)
+			Expect(err).NotTo(HaveOccurred())
+			runnerRound, err = strconv.Atoi(parts[1])
+			Expect(err).NotTo(HaveOccurred())
+			roundReps, err = strconv.Atoi(parts[2])
+			Expect(err).NotTo(HaveOccurred())
+			computedReps, err = strconv.Atoi(parts[3])
+			Expect(err).NotTo(HaveOccurred())
+			return
+		}
+		_, imageRound, imageRoundReps, imageComputed := bookkeeping(1)
+		Expect(imageRound).To(Equal(1), "the image scenario must stay single-wave (met path)")
+		Expect(imageRoundReps).To(Equal(40))
+		Expect(imageComputed).To(Equal(40))
+		for _, priority := range []int{2, 3} {
+			_, loopRound, loopRoundReps, loopComputed := bookkeeping(priority)
+			Expect(loopRound).To(BeNumerically(">=", 2),
+				"the priority-%d loop-path scenario must show the natural top-up", priority)
+			Expect(loopComputed).To(BeNumerically(">", 1))
+			Expect(loopRoundReps).To(BeNumerically("<=", 30),
+				"the priority-%d final wave exceeds the -max-runners-per-round 30 cap", priority)
+		}
+
+		// 3. The final accepted outcomes per mode: the image mode stores the
+		// generated digest with SQL NULL config; the map-only mode stores the
+		// exact base digest with the configmap; the combined mode stores the
+		// generated digest with the configmap.
+		imageID, imageMode, imageRef, imageNULL, ok := artifactScenarioRow(artifactProject, 1)
+		Expect(ok).To(BeTrue())
+		Expect(imageMode).To(Equal("image"))
+		Expect(imageRef).To(HavePrefix(artifactRunnerRepo + "@sha256:"))
+		Expect(imageNULL).To(BeTrue())
+		Expect(imageID).To(Equal(artImageScenarioID))
+		Expect(imageRef).To(Equal(artImageAcceptedImage))
+		mapID, mapMode, mapRef, mapNULL, ok := artifactScenarioRow(artifactProject, 2)
+		Expect(ok).To(BeTrue())
+		Expect(mapMode).To(Equal("configmap"))
+		Expect(mapRef).To(Equal(artifactBaseImage))
+		Expect(mapNULL).To(BeFalse())
+		Expect(mapID).To(Equal(artMapScenarioID))
+		Expect(mapRef).To(Equal(artMapAcceptedImage))
+		bothID, bothMode, bothRef, bothNULL, ok := artifactScenarioRow(artifactProject, 3)
+		Expect(ok).To(BeTrue())
+		Expect(bothMode).To(Equal("both"))
+		Expect(bothRef).To(HavePrefix(artifactRunnerRepo + "@sha256:"))
+		Expect(bothNULL).To(BeFalse())
+		Expect(bothID).To(Equal(artBothScenarioID))
+		Expect(bothRef).To(Equal(artBothAcceptedImage))
+
+		// 4. The full deterministic seed provenance over every Result row in
+		// every mode (unchanged seed contract: the root seed equals the CR
+		// pin and the project snapshot, the scenario seed equals the Detail
+		// DB value, the derivation and RNG ids are exact, and every
+		// effective seed equals the independent Go calculation).
+		detailSeedByParameterset := map[string]int64{}
+		for _, parametersetID := range []string{"5", "6", "7"} {
+			row := queryDetailDatabaseFor(artifactProject,
+				"SELECT scenario_seed FROM public.simulation_parameters WHERE parameterset_id="+parametersetID)
+			Expect(row).NotTo(HavePrefix("query-error"))
+			seed, err := strconv.ParseInt(row, 10, 64)
+			Expect(err).NotTo(HaveOccurred())
+			detailSeedByParameterset[parametersetID] = seed
+		}
+		for _, tc := range []struct {
+			scenarioID   int
+			parameterset string
+			fixture      string
+		}{
+			{artImageScenarioID, "5", "4|8|100"},
+			{artMapScenarioID, "6", "5|9|120"},
+			{artBothScenarioID, "7", "4|8|100"},
+		} {
+			By(fmt.Sprintf("scenario %d (parameterset %s)", tc.scenarioID, tc.parameterset))
+			ssRow := queryDatabase(fmt.Sprintf(
+				"SELECT ss.scenario_seed, ss.recipe_info->>'parameterset_id' FROM scenario_status ss WHERE ss.id=%d", tc.scenarioID))
+			Expect(ssRow).NotTo(HavePrefix("query-error"))
+			ssCols := strings.Split(ssRow, "|")
+			Expect(ssCols).To(HaveLen(2))
+			coreScenarioSeed, err := strconv.ParseInt(ssCols[0], 10, 64)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(coreScenarioSeed).To(Equal(detailSeedByParameterset[ssCols[1]]),
+				"scenario %d: the Core DB scenario snapshot must equal the Detail DB value", tc.scenarioID)
+
+			tableName := fmt.Sprintf("scenario_%d_results", tc.scenarioID)
+			physicalRows, err := parseAttemptRows(queryResultDatabaseFor(artifactProject, fmt.Sprintf(
+				"SELECT id, replication_index, result FROM %s ORDER BY replication_index ASC, id ASC", tableName)))
+			Expect(err).NotTo(HaveOccurred())
+			computedReps := bookkeepingByScenario(artifactProject, tc.scenarioID)
+			Expect(len(physicalRows)).To(BeNumerically(">=", computedReps),
+				"scenario %d: physical row count %d < number_of_computed_reps %d", tc.scenarioID, len(physicalRows), computedReps)
+			canonical, conflicts := normalizeAttemptRows(physicalRows)
+			Expect(conflicts).To(BeEmpty(),
+				"scenario %d: the reference normalization must not report conflicts for the real attempts; conflicts: %v", tc.scenarioID, conflicts)
+			Expect(canonical).To(HaveLen(computedReps))
+			for i, row := range canonical {
+				Expect(row.replicationIndex).To(BeNumerically("==", i),
+					"scenario %d: canonical replication indices must be exactly contiguous 0..N-1", tc.scenarioID)
+			}
+
+			fieldRows := queryResultDatabaseFor(artifactProject, fmt.Sprintf(
+				"SELECT replication_index, result->>'replication_index', result->>'parameterset_id', result->>'arrival_rate', result->>'service_rate', result->>'run_duration', result->>'root_seed', result->>'scenario_seed', result->>'seed_derivation', result->>'rng_algorithm', result->>'effective_seed' FROM %s ORDER BY replication_index ASC, id ASC",
+				tableName))
+			Expect(fieldRows).NotTo(HavePrefix("query-error"))
+			lines := strings.Split(fieldRows, "\n")
+			Expect(lines).To(HaveLen(len(physicalRows)))
+			seeds := map[int64]uint64{}
+			for _, line := range lines {
+				cols := strings.Split(line, "|")
+				Expect(cols).To(HaveLen(11), "scenario %d: malformed field row %q", tc.scenarioID, line)
+				columnIndex, err := strconv.ParseInt(cols[0], 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cols[1]).To(Equal(cols[0]),
+					"scenario %d: attempt JSON replication_index %q must equal the table column %q", tc.scenarioID, cols[1], cols[0])
+				Expect(cols[2]).To(Equal(tc.parameterset),
+					"scenario %d: parameterset_id mismatch: got %q want %q", tc.scenarioID, cols[2], tc.parameterset)
+				Expect(cols[3]+"|"+cols[4]+"|"+cols[5]).To(Equal(tc.fixture),
+					"scenario %d: the result row must carry the recipe's fixture parameters; got %q", tc.scenarioID, cols[3]+"|"+cols[4]+"|"+cols[5])
+				Expect(cols[6]).To(Equal("123456789"),
+					"scenario %d: result root_seed must equal the canonical fixture root seed", tc.scenarioID)
+				Expect(cols[7]).To(Equal(ssCols[0]),
+					"scenario %d: result scenario_seed must equal the Core DB scenario snapshot", tc.scenarioID)
+				Expect(cols[8]).To(Equal("cbse-sha256-u63-v1"),
+					"scenario %d: seed_derivation must be exact", tc.scenarioID)
+				Expect(cols[9]).To(Equal("python-random-mt19937"),
+					"scenario %d: rng_algorithm must be exact", tc.scenarioID)
+				actualSeed, err := strconv.ParseUint(cols[10], 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				expectedSeed := expectedEffectiveSeed(123456789, coreScenarioSeed, columnIndex)
+				Expect(actualSeed).To(Equal(expectedSeed),
+					"scenario %d: effective_seed %d for index %d must equal the independent Go calculation %d", tc.scenarioID, actualSeed, columnIndex, expectedSeed)
+				if seen, ok := seeds[columnIndex]; ok {
+					Expect(seen).To(Equal(actualSeed),
+						"scenario %d: same-index attempts must derive the same effective seed", tc.scenarioID)
+				}
+				seeds[columnIndex] = actualSeed
+			}
+			distinct := map[uint64]struct{}{}
+			for index, seed := range seeds {
+				Expect(distinct).NotTo(HaveKey(seed),
+					"scenario %d: effective seed %d (index %d) is not distinct across indices", tc.scenarioID, seed, index)
+				distinct[seed] = struct{}{}
+			}
+			Expect(len(seeds)).To(Equal(computedReps),
+				"scenario %d: one canonical effective seed per contiguous index is required", tc.scenarioID)
+		}
+
+		// 5. The credential-free mode-matrix receipt (mode, references,
+		// counts, and the deterministic map names — no file bodies,
+		// no Secret payloads, no private infrastructure beyond the
+		// already-public image references).
+		writeExperimentStatusArtifact("artifact-mode-receipt.txt", fmt.Sprintf(
+			"root_seed=123456789\nseed_derivation=cbse-sha256-u63-v1\n"+
+				"mode=image scenario=%d container_image=%s configmap=absent\n"+
+				"mode=configmap scenario=%d container_image=%s configmap=%s\n"+
+				"mode=both scenario=%d container_image=%s configmap=%s\n",
+			artImageScenarioID, artImageAcceptedImage,
+			artMapScenarioID, artMapAcceptedImage, artifactConfigMapName(artifactUID, artMapScenarioID, 1),
+			artBothScenarioID, artBothAcceptedImage, artifactConfigMapName(artifactUID, artBothScenarioID, 1)))
+	})
+
+	// Proves the cross-experiment isolation and the owner-scoped cleanup:
+	// every simcfg-* artifact ConfigMap in the namespace belongs to the
+	// artifact experiment (the green experiment is image-only and owns
+	// none), and deleting the artifact experiment removes its complete owned
+	// set — the artifact maps included — plus its persisted rows, leaving no
+	// leaked objects and the green experiment untouched.
+	It("isolates the artifact maps across experiments and cleans up on deletion", func() {
+		if os.Getenv("CBSE_RETAIN_RESOURCES") == "1" {
+			Skip("retained E2E run requested; leaving the artifact-mode experiment and its resources intact")
+		}
+
+		// 1. Isolation: every simcfg-* ConfigMap in the namespace belongs to
+		// the artifact experiment (deterministic names are UID-scoped, and
+		// the label/owner verification is the live proof).
+		all := &corev1.ConfigMapList{}
+		Expect(k8sClient.List(ctx, all, client.InNamespace(namespace))).To(Succeed())
+		var simcfg []corev1.ConfigMap
+		for i := range all.Items {
+			if strings.HasPrefix(all.Items[i].Name, "simcfg-") {
+				simcfg = append(simcfg, all.Items[i])
+			}
+		}
+		Expect(simcfg).To(HaveLen(2),
+			"exactly the two accepted artifact maps must exist in the namespace")
+		for i := range simcfg {
+			cm := &simcfg[i]
+			Expect(cm.Labels["experiment.cbse.terministic.de/project"]).To(Equal(artifactProject),
+				"the artifact ConfigMap %s must be labeled for the artifact experiment", cm.Name)
+			Expect(cm.Labels["experiment.cbse.terministic.de/experiment-uid"]).To(Equal(string(artifactUID)))
+			owned := false
+			for _, ref := range cm.OwnerReferences {
+				if ref.Kind == "SimulationExperiment" && ref.Name == artifactProject && ref.UID == artifactUID {
+					owned = true
+				}
+			}
+			Expect(owned).To(BeTrue(), "the artifact ConfigMap %s must be owned by the artifact experiment", cm.Name)
+		}
+
+		// 2. The green experiment produced no configmap (its recipes are
+		// image mode, explicit or omitted): every green scenario row stores
+		// SQL NULL.
+		Expect(queryDatabase(fmt.Sprintf(
+			"SELECT COUNT(*) FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.configmap IS NOT NULL",
+			project))).To(Equal("0"),
+			"the green experiment must store no configmap data (image mode only)")
+
+		// 3. The owner-scoped cleanup: the user deletes the artifact
+		// experiment while the Scenario Manager is alive, and the complete
+		// owned set disappears — the two artifact maps included (the owner
+		// cascade over the experiment-owned maps) — with the persisted rows
+		// cascade-deleted and no leaked objects.
+		key := types.NamespacedName{Namespace: namespace, Name: artifactProject}
+		Expect(k8sClient.Delete(ctx, &experimentalpha4.SimulationExperiment{ObjectMeta: metav1.ObjectMeta{Name: artifactProject, Namespace: namespace}})).To(Succeed())
+		Eventually(func() bool {
+			err := k8sClient.Get(ctx, key, &experimentalpha4.SimulationExperiment{})
+			if !apierrors.IsNotFound(err) {
+				return false
+			}
+			for _, state := range observeOwnedChildren(ctx, k8sClient, namespace, artifactProject, artifactUID) {
+				if state.state != "absent" {
+					return false
+				}
+			}
+			remaining := &corev1.ConfigMapList{}
+			if err := k8sClient.List(ctx, remaining, client.InNamespace(namespace)); err != nil {
+				return false
+			}
+			for i := range remaining.Items {
+				if strings.HasPrefix(remaining.Items[i].Name, "simcfg-") {
+					return false
+				}
+			}
+			jobs := &batchv1.JobList{}
+			if err := k8sClient.List(ctx, jobs,
+				client.InNamespace(namespace),
+				client.MatchingLabels{"experiment.cbse.terministic.de/project": artifactProject}); err != nil {
+				return false
+			}
+			return len(jobs.Items) == 0
+		}, 120*time.Second, 2*time.Second).Should(BeTrue(),
+			"the GC cascade did not remove the artifact experiment, its owned set, its artifact maps, and its runner Jobs within 120 seconds")
+		Eventually(func() string {
+			return queryDatabase(fmt.Sprintf("SELECT COUNT(*) FROM project WHERE project_name='%s'", artifactProject))
+		}, 120*time.Second, 2*time.Second).Should(Equal("0"))
+		Expect(queryDatabase(fmt.Sprintf(
+			"SELECT COUNT(*) FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s'",
+			artifactProject))).To(Equal("0"),
+			"the artifact project's scenario rows must be cascade-deleted with the project row")
+
+		// 4. The green experiment is untouched: its owned set persists (the
+		// final GC spec below owns its deletion).
+		greenStates := observeOwnedChildren(ctx, k8sClient, namespace, project, func() types.UID {
+			green := &experimentalpha4.SimulationExperiment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: project}, green)).To(Succeed())
+			return green.UID
+		}())
+		for _, state := range greenStates {
+			Expect(state.state).To(Equal("present"),
+				"the green experiment's owned %s %s must persist across the artifact cleanup", state.kind, state.name)
+		}
+	})
+
 	// Verifies a metadata-only update (an annotation timestamp) is reconciled
 	// idempotently: the operator does not create duplicate owned Deployments,
 	// so the project-labeled Deployment count stays at five (detaildb,
