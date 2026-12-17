@@ -1431,7 +1431,7 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		}, 3*time.Minute, 2*time.Second).Should(Equal("3|3"))
 		Eventually(func() string {
 			return queryDatabase(fmt.Sprintf(
-				"SELECT ss.priority || '|' || ss.recipe_info->>'artifact_mode' FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.priority",
+				"SELECT ss.priority || '|' || (ss.recipe_info->>'artifact_mode') FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' ORDER BY ss.priority",
 				artifactProject))
 		}, 3*time.Minute, 2*time.Second).Should(Equal("1|image\n2|configmap\n3|both"))
 		Eventually(func() string {
