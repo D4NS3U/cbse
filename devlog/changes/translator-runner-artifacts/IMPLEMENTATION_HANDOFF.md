@@ -6,16 +6,15 @@ slices are normative and read-only to workers.
 
 ## Current state
 
-**Package status:** in progress under Orca Run `run_ef1d66217fb7`. A1 is
-implemented, verified, independently approved, and landed. A2 and A3 are
-dispatchable in parallel; A4 waits for both.
+**Package status:** in progress under Orca Run `run_ef1d66217fb7`. A1 and A2 are
+implemented, verified, independently approved, and landed. A3 is approved and landed; A4 is ready for dispatch.
 
 | Slice | Dependencies | State | Landing / evidence |
 |---|---|---|---|
 | A1 — recipe mode and accepted translation outcome | none | **complete** | landed `1cc6553` + `65a8824`; receipts below |
-| A2 — ConfigMap and Job | A1 | **incomplete** | ready for dispatch |
-| A3 — Translator generation and replay | A1 | **incomplete** | ready for dispatch |
-| A4 — acceptance and documentation | A2, A3 | **incomplete** | blocked on A2 and A3 |
+| A2 — ConfigMap and Job | A1 | **complete** | landed `c695f5f`; receipts below |
+| A3 — Translator generation and replay | A1 | **complete** | landed `e29c50a` + `ffdbe85`; receipts below |
+| A4 — acceptance and documentation | A2, A3 | **incomplete** | ready for dispatch |
 
 ## A1 — complete
 
@@ -74,11 +73,99 @@ dispatchable in parallel; A4 waits for both.
   A1 child worktree: implementation report, validator-correction report,
   r1–r5 smoke reports, and `a1-glm-review.md`.
 
+## A2 — complete
+
+- Implementation Task/Dispatch: `task_e0057d792446` / `ctx_ca1a95ad302c`;
+  runtime `ai.forge/qwen3.8-27b-nvfp4 thinking=off`; commit
+  `6a319f3cae50fb82dd6803b3ec031b578e8b015e` with the required trailer.
+  Deterministic immutable artifact ConfigMap (`simcfg-<uid-prefix>-s<scenario>
+  -a<attempt>`), exact-content verification, ensure-before-Job ordering with
+  crash reconciliation, read-only `/opt/cbse/config` and Result DB Secret
+  mounts, map-only `python3 /opt/cbse/config/main.py` injection, reserved
+  volume/path policy in the Operator template validator, RBAC parity in both
+  installers, and experiment-deletion cleanup of owned maps including pre-Job
+  creation.
+- Verification: `make test-fast`, targeted `-race -count=1` suites on every
+  touched package, fake-client cases (first create, restart, duplicate,
+  foreign owner, same-owner different contents, forbidden, transient, later
+  wave reuse), and the full smoke receipt below.
+- Exact-HEAD smoke gate Task/Dispatch: `task_1501941e6c7b` /
+  `ctx_7a27ab319cc8`. One incident: the worker's turn ended mid-publish after
+  three components; a coordinator-directed resume verified state read-only and
+  continued without republishing. All eight components staged at
+  `TEST_IMAGE_VERSION=26.12.20`, RUN_ID `a2-configmap-manifest-r2`, with
+  305-second zero-registry cooldowns; one timed-out first
+  scenario-detail-database attempt was verified to have produced no tags and
+  re-run once within the gate. Manifest smoke with `SKIP_BUILD=1` passed
+  **15/15, zero skips** with verified clean teardown. Eight verified digests,
+  provenance suffix `26.12.20.sha-6a319f3cae50-16dc11338bf5-a2-configmap-manifest-r2`.
+- Independent review Task/Dispatch: `task_6c4b5bde9c28` /
+  `ctx_bed333d6d822`; **APPROVE**, zero blocking findings, four non-blocking
+  observations (JobName doc drift, exact-match reserved-path policy, test
+  helper comment nit, LoadProjection glue-test depth). Attestation recorded
+  unaltered as `ai.forge/glm thinking=off`, a coordinator-authorized deviation
+  (`msg_27f7debdd936`) from the review contract's thinking=high, because
+  ai.forge/glm exposes no working reasoning parameter; reviewer independence
+  from the qwen implementer is preserved by model family.
+- Feature-branch landing: `c695f5f`; landed-tree `make test-fast` passed.
+
+## Reviewer lane incident record
+
+The originally dispatched simaicloud1 GLM reviews for A2/A3 could not run:
+the OpenWebUI upstream returned intermittent `engine-core reported fatal
+failure` and repeated `500 Server Connection Error`, and one A2 session also
+retained the pre-fix alias in memory. Three review generations died before any
+verdict. The user then explicitly authorized switching the reviewer lane to
+`ai.forge/glm` (different model family from the implementer, shared provider);
+the lane test passed and both reviews restarted on it. The thinking=high
+requirement is not achievable on this lane (no working reasoning parameter in
+the provider configuration), so reviews run at thinking=off with the deviation
+recorded in each attestation. The blocked/dead dispatches remain in run
+history as evidence.
+
+## A3 — complete
+
+- Implementation Task/Dispatch: `task_28b3c3ba792c` / `ctx_3816feb6fc2a`;
+  runtime `ai.forge/qwen3.8-27b-nvfp4 thinking=off`; commit
+  `cfdc5ba3876d13f067ad02d9bfb5c129e46c45b3` with the required trailer. All
+  three artifact modes (image-only unchanged; map-only with zero build/push and
+  flat trusted-template file layout; both with external `scenario.json` and no
+  baked duplicate), attempt-level replay integrity (byte-for-byte redelivery,
+  failure injection before durable outcome and PubAck, no rebuild of pushed
+  images), and both size ceilings enforced before publication.
+- Verification: translator module `-race` suites across 17 packages, the
+  reference runner Python executed in all three modes from read-only mounted
+  files with non-root semantics (87 tests OK), and `make test-fast`.
+- Exact-HEAD smoke gate Task/Dispatch: `task_48651d4df653` /
+  `ctx_e6a132fb6f16`. All eight components staged at
+  `TEST_IMAGE_VERSION=26.12.21`, RUN_ID `a3-generation-manifest-r1`, with all
+  seven inter-component cooldowns exactly 305 seconds and zero 403/HTML
+  responses. Manifest smoke with `SKIP_BUILD=1` passed **15/15, zero skips**
+  with verified clean teardown at exact HEAD `cfdc5ba`.
+- Independent review: in flight on the authorized forge-GLM lane
+  (`task_7a5f014a432c` / `ctx_3f8d10f85e45`, attestation ruling
+  `msg_4e3894eed348`).
+
+- Round 1 requested changes for transient envelope-limit lookup handling and missing byte-exact boundary tests. Fix `24abfcc` passed `a3-envelope-fix-r1` (15/15, zero skips, clean teardown; only Translator rebuilt). Round 2 `task_fdd4c3b91d7b` / `ctx_5f11ecea40d8` approved that exact HEAD on `ai.forge/glm thinking=off`. Landed `e29c50a` and `ffdbe85`; landed-tree `make test-fast` passed.
+
 ## Lane policy
 
 - Implementation: `ai.forge/qwen3.8-27b-nvfp4` (thinking level recorded).
-- Independent review: `simaicloud1/zai-org/GLM-5.3-Flash`, Pi thinking `high`,
-  exact-HEAD, fresh-shell acceptance rerun, one verdict.
+- Independent review through A3: GLM under the recorded dispatch-specific
+  lane and attestation rules. A3's corrected-HEAD re-review stays on that lane.
+- Starting with A4, spawn a separate Vibe reviewer for every review round,
+  including re-reviews, using Mistral Large 4 at medium or high effort. Verify
+  and record the actual model, effort, and availability of both `vibe-security`
+  functions before proceeding. The reviewer must run in the native Vibe agent
+  using its intended token allowance, never Pi (even with the same model), a
+  Pi wrapper, or another fallback. If native Vibe execution or the intended
+  allowance cannot be verified, stop and report the blocker. Required functions:
+  `code-review-changes` and
+  `code-vulnerability-scanning`. Use both for defensive review of the exact
+  candidate checkout, with source findings and remediation guidance only;
+  no exploit development, offensive testing, or live targets. Report missing
+  capabilities as a blocker rather than silently substituting another lane.
+  Preserve exact-HEAD review, fresh-shell acceptance, and one verdict.
 - Cluster/registry mutation only on explicit coordinator gates. The sanctioned
   registry mitigation is staged single-component publishes with 5-minute
   cooldowns plus `SKIP_BUILD=1` smoke on verified digest sets; stop at the
@@ -87,11 +174,7 @@ dispatchable in parallel; A4 waits for both.
 
 ## Dispatch rules
 
-- A2 and A3 may dispatch in parallel in separate child worktrees; both share
-  the runner file contract in FEATURE.md (`/opt/cbse/config/main.py`,
-  `scenario.json`, read-only mount, separate Result DB Secret) which is
-  already settled.
-- A4 dispatches only after both land.
+- A4 dispatches only after A3 lands.
 - Every commit carries `[orchestration: task … dispatch …]` trailers; workers
   never edit `devlog/**`; no merge to local `main` and no push to
   `origin/main` without separate explicit user approval.
