@@ -44,6 +44,7 @@ import (
 	"github.com/D4NS3U/cbse/scenario-manager/internal/aggregate"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/config"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/evaluationpub"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/informer"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/jobadapter"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/nats"
@@ -227,6 +228,13 @@ func RunScenarioManager(ctx context.Context, readiness readinessReporter) {
 	if err != nil {
 		log.Fatalf("Scenario Manager startup: runner-start scheduler: %v", err)
 	}
+	// Production scenario-observability wiring: attach the process logger to the
+	// runner-start scheduler before Start so its allowlisted eventlog records
+	// (creation, adoption, and the terminal failure with the failing step)
+	// reach the SM log instead of being discarded by the NopLogger default.
+	// Records carry only the allowlisted scenario fields and the adapter's
+	// bounded short reason — never credentials or recipe payloads.
+	runnerStartScheduler.SetLogger(eventRecordLogger{})
 	observationScheduler, err := observation.NewScheduler(
 		&observation.PersistenceStore{DB: store},
 		adapter,
@@ -318,6 +326,23 @@ func RunScenarioManager(ctx context.Context, readiness readinessReporter) {
 	}
 	wg.Wait()
 	log.Printf("Scenario Manager shutdown complete: %v", ctx.Err())
+}
+
+// eventRecordLogger is the production scenario-observability logger attached
+// to the runner-start scheduler. It emits one eventlog.Record as one process
+// log line carrying exactly the record's allowlisted fields: the event kind,
+// the scenario identity, the deterministic Job name, the repetition counts,
+// the stable outcome, the allowlisted failing step (fail records only), and
+// the adapter's bounded short reason. It formats no object contents, ConfigMap
+// data, or credential material beyond the record's fields.
+type eventRecordLogger struct{}
+
+// Log implements eventlog.Logger for the production process logger. The
+// standard log package serializes concurrent worker emissions.
+func (eventRecordLogger) Log(rec eventlog.Record) {
+	log.Printf("runner-start scenario-observability: event=%s namespace=%s experiment=%s scenario_id=%d attempt=%d job=%s requested_reps=%d computed_reps=%d outcome=%s stage=%s reason=%s",
+		rec.Event, rec.Namespace, rec.Experiment, rec.ScenarioID, rec.Attempt,
+		rec.JobName, rec.RequestedReps, rec.ComputedReps, rec.Outcome, rec.Stage, rec.Reason)
 }
 
 // markReady flips the explicit readiness state to ready and emits the

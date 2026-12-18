@@ -222,6 +222,7 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 				JobName:       res.JobName,
 				RequestedReps: proj.RoundReps,
 				Outcome:       res.Outcome.String(),
+				Stage:         res.Stage,
 				Reason:        terminalReason(res.Err),
 			})
 		}
@@ -243,8 +244,9 @@ func (s *Scheduler) reconcile(ctx context.Context, d dispatch) workerResult {
 
 // permanentProjectionFailure applies the guarded StartingRunners -> Failed
 // transition for a corrupted projection (ErrInvalidProjection) and emits the
-// terminal fail record when this replica wins the transition. The projection
-// never loaded, so the record carries only the scenario id and the reason.
+// terminal fail record with the allowlisted projection stage when this replica
+// wins the transition. The projection never loaded, so the record carries only
+// the scenario id, the stage, and the reason.
 func (s *Scheduler) permanentProjectionFailure(ctx context.Context, d dispatch, cause error) workerResult {
 	ok, err := s.store.MarkFailed(ctx, d.scenarioID)
 	if err != nil {
@@ -255,6 +257,7 @@ func (s *Scheduler) permanentProjectionFailure(ctx context.Context, d dispatch, 
 			Event:      eventlog.EventFail,
 			ScenarioID: d.scenarioID,
 			Outcome:    "projection-invalid",
+			Stage:      eventlog.StageProjection,
 			Reason:     cause.Error(),
 		})
 	}

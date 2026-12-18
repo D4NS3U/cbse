@@ -32,6 +32,7 @@ import (
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/effectivejob"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/registry"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
@@ -86,6 +87,9 @@ func NewAdapter(k8s k8sClient) *Adapter { return &Adapter{k8s: k8s} }
 func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) scheduler.RunnerStartResult {
 	exp, outcome := a.admitLiveExperiment(ctx, req.Namespace, req.ExperimentName)
 	if outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 
@@ -95,37 +99,43 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 	// digest is the exact experiment base digest and the
 	// generated-repository check does not apply to it (A1 settled contract).
 	if err := registry.ValidateDigestImage(req.ContainerImage); err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner image: %w", err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner image: %w", err))
 	}
 	if req.ArtifactMode != scheduler.ArtifactModeConfigMap {
 		repo, err := registry.RepositoryFromDigest(req.ContainerImage)
 		if err != nil {
-			return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner repository: %w", err))
+			return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner repository: %w", err))
 		}
 		if repo != exp.Spec.Translator.Repository {
-			return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner repository %q does not equal spec.translator.repository %q", repo, exp.Spec.Translator.Repository))
+			return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner repository %q does not equal spec.translator.repository %q", repo, exp.Spec.Translator.Repository))
 		}
 	}
 
 	// Direct named GET + validation for the registry Secret.
 	secret, outcome := a.getRegistrySecret(ctx, req.Namespace)
 	if outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 	dockerconfigjson, err := registry.ValidateRegistrySecret(secret)
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, err)
 	}
 	authority, err := registry.RegistryAuthority(req.ContainerImage)
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, err)
 	}
 	if _, _, err := registry.ResolveDockerAuth(dockerconfigjson, authority); err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("registry auth for %s: %w", authority, err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, fmt.Errorf("registry auth for %s: %w", authority, err))
 	}
 
 	// Direct named GET for the deterministic runner ServiceAccount.
 	if outcome := a.confirmServiceAccount(ctx, exp.UID, req.Namespace); outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 
@@ -150,7 +160,7 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		ArtifactMode:       req.ArtifactMode,
 	})
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("effective job: %w", err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageJobBuild, fmt.Errorf("effective job: %w", err))
 	}
 	jobName := job.Name
 
@@ -163,7 +173,7 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 	// original Job.
 	if len(req.ConfigMap) != 0 {
 		if outcome, err := a.ensureRunnerConfigMap(ctx, exp, req); outcome != admitOK {
-			return runnerStartResult(outcome, jobName, "", err)
+			return permanentRunnerStartResult(outcome, jobName, eventlog.StageConfigMapEnsure, err)
 		}
 	}
 
@@ -177,7 +187,7 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		return a.confirmAlreadyExists(ctx, exp, jobName)
 	}
 	if apierrors.IsForbidden(err) {
-		return runnerStartResult(scheduler.RunnerStartForbidden, jobName, "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartForbidden, jobName, eventlog.StageJobCreate, err)
 	}
 	return runnerStartResult(scheduler.RunnerStartTransient, jobName, "", err)
 }
@@ -189,12 +199,12 @@ func (a *Adapter) confirmAlreadyExists(ctx context.Context, exp *experimentalpha
 	job, err := a.getJob(ctx, exp.Namespace, jobName)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			return runnerStartResult(scheduler.RunnerStartForbidden, jobName, "", err)
+			return permanentRunnerStartResult(scheduler.RunnerStartForbidden, jobName, eventlog.StageJobCreate, err)
 		}
 		return runnerStartResult(scheduler.RunnerStartTransient, jobName, "", err)
 	}
 	if verr := lifecycle.VerifyRunnerJob(job, exp); verr != nil {
-		return runnerStartResult(scheduler.RunnerStartCollision, jobName, "", verr)
+		return permanentRunnerStartResult(scheduler.RunnerStartCollision, jobName, eventlog.StageJobCreate, verr)
 	}
 	return runnerStartResult(scheduler.RunnerStartConfirmed, jobName, "", nil)
 }
@@ -525,6 +535,14 @@ func canonicalPositive(s string) (int, bool) {
 // runnerStartResult is a small constructor for clarity at return sites.
 func runnerStartResult(o scheduler.RunnerStartOutcome, name, uid string, err error) scheduler.RunnerStartResult {
 	return scheduler.RunnerStartResult{Outcome: o, JobName: name, CreatedJobUID: uid, Err: err}
+}
+
+// permanentRunnerStartResult builds a permanent-failure result carrying the
+// allowlisted failing step. stage is one of the eventlog Stage* values chosen
+// at the failing branch; it is never derived from err, and it stays empty on
+// every non-permanent outcome.
+func permanentRunnerStartResult(o scheduler.RunnerStartOutcome, name, stage string, err error) scheduler.RunnerStartResult {
+	return scheduler.RunnerStartResult{Outcome: o, JobName: name, Stage: stage, Err: err}
 }
 
 func boolPtr(b bool) *bool { return &b }

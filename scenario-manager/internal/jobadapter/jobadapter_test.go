@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1412,4 +1413,174 @@ func configMapVolumeName(t *testing.T, job *batchv1.Job) string {
 	}
 	t.Fatalf("created Job carries no cbse-runner-config volume: %+v", job.Spec.Template.Spec.Volumes)
 	return ""
+}
+
+// ---- sanitized failing-step diagnostics ----
+
+// TestStartPermanentOutcomeCarriesFailingStage proves each permanent adapter
+// failure branch reports its allowlisted failing step in the result's Stage:
+// the structured, fixed-vocabulary diagnostic the terminal fail record
+// carries, chosen at the failing branch and never derived from the error.
+func TestStartPermanentOutcomeCarriesFailingStage(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*fakeK8s)
+		req     scheduler.RunnerStartRequest
+		outcome scheduler.RunnerStartOutcome
+		stage   string
+	}{
+		{
+			name: "experiment forbidden",
+			mutate: func(f *fakeK8s) {
+				f.expErr = apierrors.NewForbidden(alpha4GR("simulationexperiments"), expName, errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "experiment missing",
+			mutate:  func(f *fakeK8s) { f.exp = nil },
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "registry secret missing",
+			mutate:  func(f *fakeK8s) { f.secret = nil },
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name: "registry secret forbidden",
+			mutate: func(f *fakeK8s) {
+				f.secretErr = apierrors.NewForbidden(corev1.Resource("secrets"), "cbse-registry-auth", errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name: "service account missing",
+			mutate: func(f *fakeK8s) {
+				f.saErr = apierrors.NewNotFound(corev1.Resource("serviceaccounts"), saName)
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "invalid digest",
+			req:     startReq(7, 1, 1, 4, "registry.example.com/runner:latest"),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageProjection,
+		},
+		{
+			name: "repository mismatch",
+			mutate: func(f *fakeK8s) {
+				f.exp = newExperiment("InProgress")
+				f.exp.Spec.Translator.Repository = "other.example.com/runner"
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageProjection,
+		},
+		{
+			name:    "reps out of range (effective job build)",
+			req:     startReq(7, 1, 1, 100001, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageJobBuild,
+		},
+		{
+			name: "configmap create forbidden",
+			mutate: func(f *fakeK8s) {
+				f.cmCreateErr = apierrors.NewForbidden(corev1.Resource("configmaps"), cmName(7, 1), errors.New("rbac"))
+			},
+			req:     startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageConfigMapEnsure,
+		},
+		{
+			name: "configmap verification collision",
+			mutate: func(f *fakeK8s) {
+				foreign := ownedCM(7, 1, testFiles, true)
+				foreign.OwnerReferences[0].UID = "different-uid"
+				f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): foreign}
+			},
+			req:     startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles),
+			outcome: scheduler.RunnerStartCollision,
+			stage:   eventlog.StageConfigMapEnsure,
+		},
+		{
+			name: "job create forbidden",
+			mutate: func(f *fakeK8s) {
+				f.createErr = apierrors.NewForbidden(batchv1.Resource("jobs"), jobName(7, 1, 1), errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageJobCreate,
+		},
+		{
+			name: "job verification collision",
+			mutate: func(f *fakeK8s) {
+				wrong := ownedJob(7, 1, 1)
+				wrong.OwnerReferences[0].UID = "different-uid"
+				f.jobs = map[string]*batchv1.Job{ns + "/" + jobName(7, 1, 1): wrong}
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartCollision,
+			stage:   eventlog.StageJobCreate,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := happyFake()
+			if tc.mutate != nil {
+				tc.mutate(f)
+			}
+			res := NewAdapter(f).Start(context.Background(), tc.req)
+			if res.Outcome != tc.outcome {
+				t.Fatalf("outcome = %s, want %s", res.Outcome, tc.outcome)
+			}
+			if res.Stage != tc.stage {
+				t.Fatalf("stage = %q, want %q", res.Stage, tc.stage)
+			}
+		})
+	}
+}
+
+// TestStartNonPermanentOutcomeCarriesNoStage proves the failing step is a
+// terminal-failure diagnostic only: success, transient, and experiment-terminal
+// outcomes carry an empty Stage.
+func TestStartNonPermanentOutcomeCarriesNoStage(t *testing.T) {
+	// Created.
+	f := happyFake()
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("created stage = %q, want empty", res.Stage)
+	}
+	// Confirmed (AlreadyExists recovery).
+	f = happyFake()
+	f.jobs = map[string]*batchv1.Job{ns + "/" + jobName(7, 1, 1): ownedJob(7, 1, 1)}
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("confirmed stage = %q, want empty", res.Stage)
+	}
+	// Transient: ordinary transport failure on the Job create.
+	f = happyFake()
+	f.createErr = errors.New("apiserver timeout")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("transient stage = %q, want empty", res.Stage)
+	}
+	// Transient admission: an unavailable (Pending) experiment.
+	f = happyFake()
+	f.exp = newExperiment("Pending")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("transient admission stage = %q, want empty", res.Stage)
+	}
+	// Experiment terminal.
+	f = happyFake()
+	f.exp = newExperiment("Finished")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("experiment-terminal stage = %q, want empty", res.Stage)
+	}
 }

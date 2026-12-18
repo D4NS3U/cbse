@@ -1330,3 +1330,144 @@ func TestRunnerStartInvalidProjectionFailsScenario(t *testing.T) {
 		t.Fatalf("adapter Start calls = %d, want none for a corrupted projection", adapter.startCount())
 	}
 }
+
+// ---- sanitized failing-step diagnostics (production observability fix) ----
+
+// TestRunnerStartFailRecordCarriesSanitizedStage proves an injected permanent
+// runner-start failure emits the allowlisted failing step on the terminal
+// fail record and preserves the existing state behavior: the stage is the
+// fixed-vocabulary value carried by the adapter result, the outcome is the
+// stable class name, exactly one guarded MarkFailed moves each scenario out
+// of StartingRunners, and exactly one record is emitted per scenario.
+func TestRunnerStartFailRecordCarriesSanitizedStage(t *testing.T) {
+	cases := []struct {
+		id    int
+		res   scheduler.RunnerStartResult
+		stage string
+	}{
+		{61, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartForbidden, JobName: "job-s61", Stage: eventlog.StageAdmission, Err: errors.New("injected experiment admission forbidden")}, eventlog.StageAdmission},
+		{62, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartProjectionInvalid, Stage: eventlog.StageJobBuild, Err: errors.New("injected effective job build failure")}, eventlog.StageJobBuild},
+		{63, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartForbidden, JobName: "job-s63", Stage: eventlog.StageConfigMapEnsure, Err: errors.New("injected configmap ensure forbidden")}, eventlog.StageConfigMapEnsure},
+		{64, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartForbidden, JobName: "job-s64", Stage: eventlog.StageJobCreate, Err: errors.New("injected job create forbidden")}, eventlog.StageJobCreate},
+		{65, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartCollision, JobName: "job-s65", Stage: eventlog.StageJobCreate, Err: errors.New("injected job identity collision")}, eventlog.StageJobCreate},
+	}
+	store := newFakeStore(61, 62, 63, 64, 65)
+	adapter := newFakeAdapter()
+	for _, c := range cases {
+		adapter.setOutcome(c.id, c.res)
+	}
+	rec := &eventlog.Recorder{}
+	s := startSchedulerWithLogger(t, store, adapter, 2, rec)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return len(rec.Records()) == len(cases) }, "one fail record per scenario")
+	byID := make(map[int]eventlog.Record, len(cases))
+	for _, r := range rec.Records() {
+		byID[r.ScenarioID] = r
+	}
+	for _, c := range cases {
+		r, ok := byID[c.id]
+		if !ok {
+			t.Fatalf("no fail record for scenario %d", c.id)
+		}
+		if r.Event != eventlog.EventFail {
+			t.Errorf("scenario %d: event = %s, want fail", c.id, r.Event)
+		}
+		if r.Stage != c.stage {
+			t.Errorf("scenario %d: stage = %q, want %q", c.id, r.Stage, c.stage)
+		}
+		if r.Outcome != c.res.Outcome.String() {
+			t.Errorf("scenario %d: outcome = %q, want %q", c.id, r.Outcome, c.res.Outcome.String())
+		}
+		// Existing state behavior preserved: the scenario left
+		// StartingRunners through the guarded transition.
+		if store.isStarting(c.id) {
+			t.Errorf("scenario %d still StartingRunners", c.id)
+		}
+	}
+	// Exactly one guarded MarkFailed per scenario.
+	store.mu.Lock()
+	perID := make(map[int]int)
+	for _, id := range store.markFailedCalls {
+		perID[id]++
+	}
+	store.mu.Unlock()
+	for _, c := range cases {
+		if perID[c.id] != 1 {
+			t.Errorf("scenario %d: MarkFailed calls = %d, want 1", c.id, perID[c.id])
+		}
+	}
+}
+
+// TestRunnerStartProjectionFailRecordCarriesProjectionStage proves the
+// pre-adapter permanent branch (a corrupted projection) emits the terminal
+// fail record with the allowlisted projection stage and the stable
+// projection-invalid outcome, while preserving the existing state behavior:
+// no adapter Start is made and exactly one guarded MarkFailed applies.
+func TestRunnerStartProjectionFailRecordCarriesProjectionStage(t *testing.T) {
+	store := newFakeStore(42)
+	store.invalidProj = true
+	adapter := newFakeAdapter()
+	rec := &eventlog.Recorder{}
+	s := startSchedulerWithLogger(t, store, adapter, 1, rec)
+	defer s.Shutdown(context.Background())
+
+	poll(t, func() bool { return !store.isStarting(42) }, "scenario 42 failed")
+	poll(t, func() bool { return len(rec.Records()) == 1 }, "one fail record")
+	got := rec.Records()[0]
+	if got.Event != eventlog.EventFail || got.ScenarioID != 42 {
+		t.Fatalf("record = %+v, want the fail record for scenario 42", got)
+	}
+	if got.Stage != eventlog.StageProjection {
+		t.Errorf("stage = %q, want %q", got.Stage, eventlog.StageProjection)
+	}
+	if got.Outcome != scheduler.RunnerStartProjectionInvalid.String() {
+		t.Errorf("outcome = %q, want %q", got.Outcome, scheduler.RunnerStartProjectionInvalid.String())
+	}
+	if adapter.startCount() != 0 {
+		t.Errorf("adapter Start calls = %d, want none for a corrupted projection", adapter.startCount())
+	}
+	store.mu.Lock()
+	mf := len(store.markFailedCalls)
+	store.mu.Unlock()
+	if mf != 1 {
+		t.Errorf("MarkFailed calls = %d, want 1", mf)
+	}
+}
+
+// TestRunnerStartTransientFailureRetriesWithoutRecord proves an injected
+// transient runner-start failure preserves the existing retry behavior and
+// emits no observability record: the ID is delayed without any state
+// transition, the delayed retry re-runs the full workflow, and the eventual
+// success emits exactly one creation record with an empty stage.
+func TestRunnerStartTransientFailureRetriesWithoutRecord(t *testing.T) {
+	store := newFakeStore(37)
+	adapter := newFakeAdapter()
+	adapter.setOutcome(37, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartTransient, Err: errors.New("injected transient failure")})
+	rec := &eventlog.Recorder{}
+	s := startSchedulerWithLogger(t, store, adapter, 1, rec)
+	defer s.Shutdown(context.Background())
+
+	// First attempt: transient -> delayed. No record, no failure transition.
+	poll(t, func() bool { return contains(s.Snapshot().Delayed, 37) }, "id 37 delayed after transient")
+	if got := rec.Records(); len(got) != 0 {
+		t.Fatalf("transient failure should emit no record, got %+v", got)
+	}
+	store.mu.Lock()
+	mf := len(store.markFailedCalls)
+	store.mu.Unlock()
+	if mf != 0 {
+		t.Fatalf("MarkFailed calls = %d, want 0 (transient never fails the scenario)", mf)
+	}
+	if !store.isStarting(37) {
+		t.Fatal("scenario 37 left StartingRunners on a transient failure")
+	}
+
+	// The delayed retry re-runs the full workflow and succeeds exactly once.
+	adapter.setOutcome(37, scheduler.RunnerStartResult{Outcome: scheduler.RunnerStartCreated, JobName: "job-s37"})
+	poll(t, func() bool { return !store.isStarting(37) }, "retry transitioned scenario 37")
+	poll(t, func() bool { return len(rec.Records()) == 1 }, "exactly one creation record")
+	if got := rec.Records()[0]; got.Event != eventlog.EventCreate || got.Stage != "" {
+		t.Fatalf("creation record = %+v, want create with an empty stage", got)
+	}
+}

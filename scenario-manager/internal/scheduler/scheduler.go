@@ -190,6 +190,12 @@ type RunnerStartResult struct {
 	// CreatedJobUID is the UID Kubernetes assigned to the created Job. Set only
 	// for the Created outcome; empty otherwise.
 	CreatedJobUID string
+	// Stage is the adapter-reported allowlisted failing step for a permanent
+	// failure outcome (Collision, Forbidden, or ProjectionInvalid): one of the
+	// eventlog Stage* values, chosen at the failing branch and never derived
+	// from Err. Empty on Created, Confirmed, ExperimentTerminal, and
+	// Transient outcomes.
+	Stage string
 	// Err is the underlying error for Transient, Forbidden, and
 	// ProjectionInvalid outcomes. It is for diagnostics only and may be nil.
 	Err error

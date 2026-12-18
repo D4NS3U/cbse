@@ -24,6 +24,11 @@
 // The Logger interface is resource-neutral so the runner-start and observation
 // schedulers can emit records without importing Kubernetes types. A NopLogger
 // discards records; tests use a capturing fake.
+//
+// A terminal fail record carries the allowlisted failing step in Stage: one
+// of the fixed Stage* values, chosen at the failing branch and never a
+// free-form error string, object content, ConfigMap data, or credential
+// material.
 package eventlog
 
 import "sync"
@@ -61,6 +66,7 @@ type Record struct {
 	RequestedReps int
 	ComputedReps  int
 	Outcome       string // stable outcome name
+	Stage         string // allowlisted failing step; one of the Stage* values on a terminal fail record, empty otherwise
 	Reason        string // short reason; must not contain credential material
 }
 
@@ -68,6 +74,35 @@ type Record struct {
 type Logger interface {
 	Log(rec Record)
 }
+
+// Stage values are the allowlisted runner-start failing steps a terminal
+// fail record may carry. Stage is a structured, fixed-vocabulary diagnostic:
+// it is set at the failing branch to exactly one of these values and is
+// never derived from an error string or object content. Stage is empty on
+// non-fail records.
+const (
+	// StageProjection means the persisted runner-start projection failed
+	// integrity or validation before any Kubernetes call: the recipe mode or
+	// accepted configmap data does not resolve, or the persisted runner
+	// image does not validate (digest form, repository match).
+	StageProjection = "projection"
+	// StageAdmission means a live admission check failed before any runner
+	// object is created: the experiment get or lifecycle gate, the registry
+	// Secret fetch, content, authority, and auth validation, or the runner
+	// ServiceAccount get.
+	StageAdmission = "admission"
+	// StageJobBuild means the effective Job failed to build from the
+	// Operator-validated template (invalid seed coordinates, template, or
+	// request values).
+	StageJobBuild = "job-build"
+	// StageConfigMapEnsure means the runner artifact ConfigMap create or
+	// its AlreadyExists verification (immutable flag, owner identity,
+	// exact contents) failed.
+	StageConfigMapEnsure = "configmap-ensure"
+	// StageJobCreate means the runner Job create, or the AlreadyExists
+	// verification of the existing Job, failed.
+	StageJobCreate = "job-create"
+)
 
 // NopLogger discards all records.
 type NopLogger struct{}
