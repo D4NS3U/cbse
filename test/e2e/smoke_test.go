@@ -644,26 +644,32 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		}, 5*time.Minute, 2*time.Second).Should(BeTrue(),
 			"the batch-2 loop scenario did not enter its in-flight second runner round within 5 minutes")
 
-		// The pre-insert snapshot: only the round-1 replication (index 0)
-		// has completed; same-index retries (if any) appended identical
-		// payloads (same coordinates derive the same stream and model
-		// output), so the table holds one payload at index 0.
+		// The pre-insert snapshot: the full table state is preserved as
+		// the reference for the later no-mutation checks. By the time the
+		// second round is observed in flight, its runners may already have
+		// written natural attempts, so the snapshot can carry mixed
+		// indices; canonical payload selection for the synthetic inserts
+		// therefore uses only the index-0 group. The round-1 attempt is
+		// persisted before the second round is in flight (a round begins
+		// only after the PPS evaluation of the completed round), so the
+		// index-0 group must be nonempty; same-index retries (if any)
+		// appended identical payloads (same coordinates derive the same
+		// stream and model output), so the group holds one payload.
 		syntheticSnapshot, err = parseAttemptRows(queryResultDatabase(fmt.Sprintf(
 			"SELECT id, replication_index, result FROM scenario_%d_results ORDER BY replication_index ASC, id ASC",
 			loop2ID,
 		)))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(syntheticSnapshot).NotTo(BeEmpty(),
+		index0Group := index0AttemptGroup(syntheticSnapshot)
+		Expect(index0Group).NotTo(BeEmpty(),
 			"the batch-2 loop scenario's round-1 attempt must be persisted before its second round is in flight")
 		var minSnapshotRow attemptRow
-		for i, row := range syntheticSnapshot {
+		for i, row := range index0Group {
 			if i == 0 || row.id < minSnapshotRow.id {
 				minSnapshotRow = row
 			}
 		}
-		for _, row := range syntheticSnapshot {
-			Expect(row.replicationIndex).To(BeNumerically("==", 0),
-				"only the round-1 replication (index 0) may have completed before the second round is in flight; found index %d", row.replicationIndex)
+		for _, row := range index0Group {
 			Expect(row.resultText).To(Equal(minSnapshotRow.resultText),
 				"same-index retry attempts must carry the identical payload")
 		}
@@ -3171,6 +3177,63 @@ func parseAttemptRows(rows string) ([]attemptRow, error) {
 		parsed = append(parsed, attemptRow{id: id, replicationIndex: index, resultText: cols[2]})
 	}
 	return parsed, nil
+}
+
+// index0AttemptGroup selects the index-0 (round-1) attempts from a
+// pre-insert snapshot that may already carry natural attempts written by
+// the observed second round; the full snapshot remains the caller's
+// no-mutation reference, and only this group is eligible for the
+// canonical-payload selection of the synthetic inserts.
+func index0AttemptGroup(snapshot []attemptRow) []attemptRow {
+	group := make([]attemptRow, 0, len(snapshot))
+	for _, row := range snapshot {
+		if row.replicationIndex == 0 {
+			group = append(group, row)
+		}
+	}
+	return group
+}
+
+// TestIndex0AttemptGroup is the bounded regression coverage for the spec-5
+// pre-insert snapshot: by the time the second round is observed in flight,
+// natural round-2 attempts may already sit in the table alongside the
+// round-1 index-0 group. The full snapshot stays the no-mutation reference;
+// only the index-0 group is eligible for the canonical-payload selection.
+func TestIndex0AttemptGroup(t *testing.T) {
+	snapshot := []attemptRow{
+		{id: 12, replicationIndex: 1, resultText: "round-2 attempt"},
+		{id: 10, replicationIndex: 0, resultText: `{"a":1}`},
+		{id: 13, replicationIndex: 2, resultText: "round-2 attempt"},
+		{id: 11, replicationIndex: 0, resultText: `{"a":1}`}, // same-index retry
+	}
+	if got := len(snapshot); got != 4 {
+		t.Fatalf("snapshot len = %d, want 4 (full state preserved)", got)
+	}
+	group := index0AttemptGroup(snapshot)
+	if len(group) != 2 {
+		t.Fatalf("group len = %d, want 2 (index-0 attempts only)", len(group))
+	}
+	wantIDs := []int64{10, 11}
+	for i, row := range group {
+		if row.replicationIndex != 0 {
+			t.Fatalf("group[%d] carries index %d, want only index-0 attempts", i, row.replicationIndex)
+		}
+		if row.id != wantIDs[i] {
+			t.Fatalf("group[%d].id = %d, want %d (snapshot order kept)", i, row.id, wantIDs[i])
+		}
+		if row.resultText != `{"a":1}` {
+			t.Fatalf("group[%d] payload = %q, want the identical index-0 payload", i, row.resultText)
+		}
+	}
+	// Edge cases: empty input and a snapshot with only natural round-2
+	// attempts (the live spec must fail its nonempty-group requirement in
+	// that state, so the group must be empty).
+	if got := index0AttemptGroup(nil); len(got) != 0 {
+		t.Fatalf("nil snapshot group = %v, want empty", got)
+	}
+	if got := index0AttemptGroup([]attemptRow{{id: 20, replicationIndex: 1, resultText: "x"}}); len(got) != 0 {
+		t.Fatalf("round-2-only group = %v, want empty", got)
+	}
 }
 
 // normalizeAttemptRows applies the reference PPS logical-observation
