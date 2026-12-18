@@ -41,6 +41,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -152,14 +153,46 @@ func artifactUIDPrefix(uid string) string {
 	return stripped
 }
 
+// artifactConfigMapKeyDiff reports the filenames present in exactly one of
+// two filename sets: missing (in want, absent from got) and extra (in got,
+// absent from want). Both results are sorted; an empty pair means the sets
+// are exactly equal. The comparison is over filenames only and never
+// inspects file contents: per-key value identity is the caller's
+// persisted-versus-live digest comparison.
+func artifactConfigMapKeyDiff(got, want []string) (missing, extra []string) {
+	gotSet := make(map[string]bool, len(got))
+	for _, key := range got {
+		gotSet[key] = true
+	}
+	wantSet := make(map[string]bool, len(want))
+	for _, key := range want {
+		wantSet[key] = true
+	}
+	for key := range wantSet {
+		if !gotSet[key] {
+			missing = append(missing, key)
+		}
+	}
+	for key := range gotSet {
+		if !wantSet[key] {
+			extra = append(extra, key)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	return missing, extra
+}
+
 // getArtifactConfigMap Gets the deterministic runner artifact ConfigMap for
 // the experiment and verifies its full accepted identity: the deterministic
 // name, immutability, the four reserved identity labels, the exact alpha4
-// controller owner reference, no binary data, and data value-identical to
-// the accepted file map (no extra keys, no missing keys, no byte drift).
-// It returns the live object so the caller can record the UID and content
-// for the later-wave reuse assertions.
-func getArtifactConfigMap(ctx context.Context, k8sClient client.Client, namespace, project string, uid types.UID, scenarioID, attempt int, wantData map[string]string) *corev1.ConfigMap {
+// controller owner reference, no binary data, and the exact expected
+// filename set (no missing file, no extra file). It never compares value
+// contents: the per-key persisted-versus-live value identity is the
+// caller's digest comparison against the accepted configmap data. It
+// returns the live object so the caller can record the UID and content for
+// the later-wave reuse assertions.
+func getArtifactConfigMap(ctx context.Context, k8sClient client.Client, namespace, project string, uid types.UID, scenarioID, attempt int, wantKeys []string) *corev1.ConfigMap {
 	cm := &corev1.ConfigMap{}
 	Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: artifactConfigMapName(uid, scenarioID, attempt)}, cm)).To(Succeed(),
 		"the accepted artifact ConfigMap simcfg-%s-s%d-a%d must exist in %s", artifactUIDPrefix(string(uid)), scenarioID, attempt, namespace)
@@ -186,8 +219,16 @@ func getArtifactConfigMap(ctx context.Context, k8sClient client.Client, namespac
 	}
 	Expect(owned).To(BeTrue(),
 		"the accepted artifact ConfigMap must carry the exact alpha4 controller owner reference of %s", project)
-	Expect(cm.Data).To(BeEquivalentTo(wantData),
-		"the ConfigMap data must be value-identical to the accepted file data")
+	liveKeys := make([]string, 0, len(cm.Data))
+	for key := range cm.Data {
+		liveKeys = append(liveKeys, key)
+	}
+	sort.Strings(liveKeys)
+	missing, extra := artifactConfigMapKeyDiff(liveKeys, wantKeys)
+	Expect(missing).To(BeEmpty(),
+		"the ConfigMap is missing accepted file(s) %v: the live filename set is %v", missing, liveKeys)
+	Expect(extra).To(BeEmpty(),
+		"the ConfigMap carries unexpected file(s) %v: the expected filename set is %v", extra, wantKeys)
 	return cm
 }
 
@@ -653,6 +694,87 @@ func TestArtifactConfigMapHelpers(t *testing.T) {
 	decoded := decodeConfigMapJSONB(`{"b":"2","a":"1"}`)
 	if len(decoded) != 2 || decoded["a"] != "1" || decoded["b"] != "2" {
 		t.Fatalf("decode = %v, want the flat map", decoded)
+	}
+}
+
+// TestArtifactConfigMapKeyDiff pins the exact-filename-set semantics of the
+// shared ConfigMap identity assertion: missing, extra, and matching files
+// are reported over filenames only, in sorted order, independent of value
+// contents. The A4 runner-start diagnostic gate receipt
+// (a4-runnerstart-diag-r1) showed the former placeholder-value form of the
+// assertion (values compared against empty placeholders) failing on a
+// correctly populated ConfigMap; this regression keeps a value-coupled
+// comparison from returning. It runs targeted as
+// `go test -tags=e2e -run TestArtifactConfigMapKeyDiff`.
+func TestArtifactConfigMapKeyDiff(t *testing.T) {
+	cases := []struct {
+		name        string
+		got, want   []string
+		wantMissing []string
+		wantExtra   []string
+	}{
+		{
+			name: "identical set in different order is an exact match",
+			got:  []string{"main.py", "scenario.json", "model.py"},
+			want: []string{"model.py", "main.py", "scenario.json"},
+		},
+		{
+			name:        "a missing accepted file is reported missing",
+			got:         []string{"main.py", "model.py"},
+			want:        []string{"main.py", "model.py", "scenario.json"},
+			wantMissing: []string{"scenario.json"},
+		},
+		{
+			name:      "an unexpected live file is reported extra",
+			got:       []string{"main.py", "model.py", "stray.py"},
+			want:      []string{"main.py", "model.py"},
+			wantExtra: []string{"stray.py"},
+		},
+		{
+			name:        "missing and extra files are reported independently",
+			got:         []string{"main.py", "stray.py"},
+			want:        []string{"main.py", "model.py"},
+			wantMissing: []string{"model.py"},
+			wantExtra:   []string{"stray.py"},
+		},
+		{
+			name: "two empty sets match",
+			got:  nil,
+			want: nil,
+		},
+		{
+			name:        "an empty live set reports every accepted file missing",
+			got:         nil,
+			want:        []string{"scenario.json"},
+			wantMissing: []string{"scenario.json"},
+		},
+		{
+			name:      "an empty expected set reports every live file extra",
+			got:       []string{"scenario.json"},
+			want:      nil,
+			wantExtra: []string{"scenario.json"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			missing, extra := artifactConfigMapKeyDiff(tc.got, tc.want)
+			if len(missing) != len(tc.wantMissing) {
+				t.Fatalf("missing = %v, want %v", missing, tc.wantMissing)
+			}
+			for i := range tc.wantMissing {
+				if missing[i] != tc.wantMissing[i] {
+					t.Fatalf("missing = %v, want %v", missing, tc.wantMissing)
+				}
+			}
+			if len(extra) != len(tc.wantExtra) {
+				t.Fatalf("extra = %v, want %v", extra, tc.wantExtra)
+			}
+			for i := range tc.wantExtra {
+				if extra[i] != tc.wantExtra[i] {
+					t.Fatalf("extra = %v, want %v", extra, tc.wantExtra)
+				}
+			}
+		})
 	}
 }
 

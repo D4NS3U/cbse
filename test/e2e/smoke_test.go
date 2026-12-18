@@ -1568,16 +1568,13 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		Expect(scenario["run_duration"]).To(Equal(120))
 
 		// 3. The ConfigMap: the deterministic immutable, experiment-owned map
-		// with value-identical data (per-key md5 against the persisted
-		// JSONB; the keys from the persisted key set).
-		wantData := make(map[string]string)
+		// with the exact accepted filename set (the six-file reference
+		// layout) and value-identical data (per-key md5 of every live value
+		// against the persisted JSONB).
 		artMapValueDigests = artifactMapValueDigests(artifactProject, scenarioID)
-		for key := range artMapValueDigests {
-			wantData[key] = ""
-		}
-		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, wantData)
+		wantKeys := []string{"database_endpoint.py", "main.py", "model.py", "result.py", "resultdb.py", "scenario.json"}
+		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, wantKeys)
 		artMapConfigMapUID = cm.UID
-		Expect(cm.Data).To(HaveLen(6))
 		for key, data := range cm.Data {
 			Expect(valueDigest(data)).To(Equal(artMapValueDigests[key]),
 				"the ConfigMap value for %s must be byte-identical to the persisted configmap data", key)
@@ -1660,10 +1657,10 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 		Expect(scenario["run_duration"]).To(Equal(100))
 
 		// 3. The ConfigMap: the deterministic immutable, experiment-owned map
-		// with value-identical data.
+		// with exactly the one accepted filename and value-identical data
+		// (per-key md5 of the live value against the persisted JSONB).
 		artBothValueDigests = artifactMapValueDigests(artifactProject, scenarioID)
-		wantData := map[string]string{"scenario.json": ""}
-		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, wantData)
+		cm := getArtifactConfigMap(ctx, k8sClient, namespace, artifactProject, artifactUID, scenarioID, 1, []string{"scenario.json"})
 		artBothConfigMapUID = cm.UID
 		Expect(valueDigest(cm.Data["scenario.json"])).To(Equal(artBothValueDigests["scenario.json"]),
 			"the ConfigMap scenario.json must be byte-identical to the persisted configmap data")
