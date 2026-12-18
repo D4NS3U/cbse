@@ -1749,17 +1749,29 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 				"the artifact ConfigMap must be the same object across later waves (UID unchanged)")
 
 			// 3. Every round's Job references the same deterministic map, and
-			// keeps the accepted image across waves.
+			// keeps the accepted image across waves. Seeing the persisted
+			// round advance (step 1) is not proof the later-wave Job exists
+			// yet: the round is claimed before its Job is created, so
+			// bound-wait for the exact expected later-wave Job instead of
+			// taking a one-shot list snapshot.
 			wantMapName := artifactConfigMapName(artifactUID, scenarioID, 1)
-			jobs := runnerJobsForScenario(ctx, k8sClient, namespace, artifactProject, fmt.Sprintf("%d", scenarioID))
+			wantJobName := runnerJobName(artifactUID, scenarioID, 1, 2)
+			var jobs []batchv1.Job
+			Eventually(func() bool {
+				listed := runnerJobsForScenario(ctx, k8sClient, namespace, artifactProject, fmt.Sprintf("%d", scenarioID))
+				for i := range listed {
+					if listed[i].Name == wantJobName {
+						jobs = listed
+						return true
+					}
+				}
+				return false
+			}, 5*time.Minute, 2*time.Second).Should(BeTrue(),
+				"the exact expected later-wave Job %s must exist for the scenario", wantJobName)
 			Expect(jobs).NotTo(BeEmpty())
-			sawRoundTwo := false
 			for i := range jobs {
 				job := &jobs[i]
 				Expect(job.Spec.Template.Labels["experiment.cbse.terministic.de/runner-round"]).NotTo(BeEmpty())
-				if job.Spec.Template.Labels["experiment.cbse.terministic.de/runner-round"] == "2" {
-					sawRoundTwo = true
-				}
 				found := false
 				for _, volume := range job.Spec.Template.Spec.Volumes {
 					if volume.Name == "cbse-runner-config" && volume.ConfigMap != nil {
@@ -1772,8 +1784,6 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 				Expect(runnerContainer(job).Image).To(Equal(tc.image),
 					"round Job %s must keep the accepted image across waves", job.Name)
 			}
-			Expect(sawRoundTwo).To(BeTrue(),
-				"a later-wave (runner-round 2) Job must exist for the scenario")
 
 			// 4. The persisted configmap data is unchanged (same key set, same
 			// per-key value digests) — no later wave rewrites the accepted
