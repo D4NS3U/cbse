@@ -232,15 +232,33 @@ func getArtifactConfigMap(ctx context.Context, k8sClient client.Client, namespac
 	return cm
 }
 
-// artifactMapKeys returns the persisted configmap JSONB's key set as a
-// sorted, comma-joined string (the keys are validated safe filenames, so
-// they are transport-safe in a single psql cell).
+// artifactMapKeys returns the persisted configmap JSONB's key set as the
+// canonical comma-joined string. The keys are validated safe filenames, so
+// they are transport-safe in a single psql cell. The server-side order of
+// string_agg follows the core DB's collation (byte order under C collation,
+// locale order otherwise), so the order is normalized in Go via
+// artifactMapKeysSorted and the exact-set comparison is collation-
+// independent.
 func artifactMapKeys(project string, scenarioID int) string {
 	row := queryDatabase(fmt.Sprintf(
-		"SELECT COALESCE(string_agg(k, ',' ORDER BY k), '') FROM (SELECT jsonb_object_keys(ss.configmap) AS k FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.id=%d) t",
+		"SELECT COALESCE(string_agg(k, ','), '') FROM (SELECT jsonb_object_keys(ss.configmap) AS k FROM scenario_status ss JOIN project p ON p.id=ss.project_id WHERE p.project_name='%s' AND ss.id=%d) t",
 		project, scenarioID))
 	Expect(row).NotTo(HavePrefix("query-error"))
-	return row
+	return artifactMapKeysSorted(row)
+}
+
+// artifactMapKeysSorted takes the persisted configmap key set as a
+// comma-joined psql cell in any server-side order and returns the canonical
+// byte-order (sort.Strings) joined form. An empty cell yields the empty
+// string. Filenames are validated safe names (no commas), so the cell
+// round-trips through split/join exactly.
+func artifactMapKeysSorted(cell string) string {
+	if cell == "" {
+		return ""
+	}
+	keys := strings.Split(cell, ",")
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
 }
 
 // artifactMapValueDigest returns the md5 of one persisted configmap JSONB
@@ -773,6 +791,43 @@ func TestArtifactConfigMapKeyDiff(t *testing.T) {
 				if extra[i] != tc.wantExtra[i] {
 					t.Fatalf("extra = %v, want %v", extra, tc.wantExtra)
 				}
+			}
+		})
+	}
+}
+
+// TestArtifactMapKeysSorted pins the collation-independent canonical
+// ordering of the persisted configmap key set: a byte-order cell and a
+// locale-collation cell (resultdb.py before result.py — the order a
+// punctuation-ignoring collation produces) normalize to the same canonical
+// string, and a missing or an extra file still fails the exact-set
+// comparison.
+func TestArtifactMapKeysSorted(t *testing.T) {
+	const want = "database_endpoint.py,main.py,model.py,result.py,resultdb.py,scenario.json"
+	cases := []struct {
+		name  string
+		cell  string
+		canon bool
+	}{
+		{"byte-order cell is the canonical form", want, true},
+		{"locale-order cell (resultdb.py before result.py) normalizes to the same set",
+			"database_endpoint.py,main.py,model.py,resultdb.py,result.py,scenario.json", true},
+		{"an arbitrary server order normalizes to the same set",
+			"scenario.json,resultdb.py,main.py,database_endpoint.py,model.py,result.py", true},
+		{"a missing accepted file fails the exact-set comparison",
+			"database_endpoint.py,main.py,model.py,resultdb.py,scenario.json", false},
+		{"an unexpected extra file fails the exact-set comparison",
+			"database_endpoint.py,extra.py,main.py,model.py,result.py,resultdb.py,scenario.json", false},
+		{"an empty cell yields the empty canonical string", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := artifactMapKeysSorted(tc.cell)
+			if tc.canon && got != want {
+				t.Fatalf("got %q, want the canonical byte-order set %q", got, want)
+			}
+			if !tc.canon && got == want {
+				t.Fatalf("got the canonical set %q, want a differing set", want)
 			}
 		})
 	}
