@@ -6,15 +6,16 @@ slices are normative and read-only to workers.
 
 ## Current state
 
-**Package status:** in progress under Orca Run `run_ef1d66217fb7`. A1 and A2 are
-implemented, verified, independently approved, and landed. A3 is approved and landed; A4 is ready for dispatch.
+**Package status:** A1–A4 are verified, independently approved, and landed on
+`D4NS3U/translator-runner-artifacts` under Orca Run `run_ef1d66217fb7`. The
+feature is not merged into `main`.
 
 | Slice | Dependencies | State | Landing / evidence |
 |---|---|---|---|
 | A1 — recipe mode and accepted translation outcome | none | **complete** | landed `1cc6553` + `65a8824`; receipts below |
 | A2 — ConfigMap and Job | A1 | **complete** | landed `c695f5f`; receipts below |
 | A3 — Translator generation and replay | A1 | **complete** | landed `e29c50a` + `ffdbe85`; receipts below |
-| A4 — acceptance and documentation | A2, A3 | **incomplete** | ready for dispatch |
+| A4 — acceptance and documentation | A2, A3 | **complete** | reviewed and landed at `f38a946`; receipts below |
 
 ## A1 — complete
 
@@ -148,6 +149,24 @@ history as evidence.
 
 - Round 1 requested changes for transient envelope-limit lookup handling and missing byte-exact boundary tests. Fix `24abfcc` passed `a3-envelope-fix-r1` (15/15, zero skips, clean teardown; only Translator rebuilt). Round 2 `task_fdd4c3b91d7b` / `ctx_5f11ecea40d8` approved that exact HEAD on `ai.forge/glm thinking=off`. Landed `e29c50a` and `ffdbe85`; landed-tree `make test-fast` passed.
 
+## A4 — complete
+
+- Implemented and corrected on the A4 child branch, then fast-forwarded the
+  feature branch to exact reviewed commit `f38a946330a41fdba8219a2447ec9c4230688689`.
+  The slice includes all three artifact modes, later-wave ConfigMap reuse,
+  test-only SQL and timing corrections, and the separately authorized sanitized
+  runner-start logging change `9adf548`.
+- Final live gate: `task_e06c1d3d97a0` / `ctx_38e7fe5b8526`. Manifest
+  `a4-artifacts-manifest-r7` and Helm `a4-artifacts-helm-r2` each passed 24/24
+  with zero skips, clean teardown and byte-identical seed manifests, using the
+  same verified immutable image set. Landed-tree `make test-fast` passed.
+- The direct native Vibe pilot approved the exact HEAD using Mistral Large 4
+  (`mistral-large-4-0`) at medium effort; the effective allowance category was
+  not exposed on the successful run. `code-review-changes` reported 12/12 files
+  reviewed, zero findings, and the scoped `code-vulnerability-scanning` pass
+  reported 9/9 files reviewed, zero findings. No Pi fallback was used.
+  The review report and plugin receipts remain local to the A4 worktree.
+
 ## Lane policy
 
 - Implementation: `ai.forge/qwen3.8-27b-nvfp4` (thinking level recorded).
@@ -174,7 +193,7 @@ history as evidence.
 
 ## Dispatch rules
 
-- A4 dispatches only after A3 lands.
+- All four slices have landed on the feature branch; no further slice is queued.
 - Every commit carries `[orchestration: task … dispatch …]` trailers; workers
   never edit `devlog/**`; no merge to local `main` and no push to
   `origin/main` without separate explicit user approval.
