@@ -58,7 +58,14 @@
 #   HELM (optional, helm installer) pinned helm binary; defaults to
 #            bin/helm-v3.18.4 under the repository root, self-installed via
 #            test/harness/install-helm.sh when missing.
-#   CBSE_REGISTRY (default registry.unibw.de/i31bdase/cbse-test) image prefix.
+#   CBSE_REGISTRY (required) image prefix; environment-provided, never
+#            defaulted in this repository.
+#   CBSE_EXPECTED_APISERVER (required) expected API server endpoint passed to
+#            preflight; environment-provided, never defaulted in this
+#            repository.
+#   CBSE_RUNNER_REPOSITORY (required) test-runner image repository
+#            (environment-provided, no default) rendered into the experiment
+#            manifest and exported to the e2e suite.
 #   TEST_IMAGE_VERSION (default 26.7.16) canonical image tag (YY.M.D).
 #   CBSE_REGISTRY_AUTH_FILE  passed to build-images.sh for push credentials.
 #   SKIP_BUILD=1  reuse pre-built images from OPERATOR_IMAGE, SM_IMAGE, EDS_IMAGE,
@@ -111,6 +118,8 @@ project="smoke-${run_id}"
 artifact_dir="${root}/artifacts/test/${run_id}"
 pull_secret_name="${CBSE_PULL_SECRET_NAME:-cbse-registry-auth}"
 pull_secret_namespace="${CBSE_PULL_SECRET_NAMESPACE:-cbse-test-system}"
+runner_repository="${CBSE_RUNNER_REPOSITORY:?CBSE_RUNNER_REPOSITORY must name the test-runner image repository (env-provided, no default)}"
+export CBSE_RUNNER_REPOSITORY="${runner_repository}"
 
 # Installer selection (H5): manifest (default, the existing path) or helm.
 # An invalid value fails before any cluster mutation (before preflight, before
@@ -249,7 +258,7 @@ KUBECTL="${kubectl_bin}" KUBECONFIG="${kubeconfig}" RUN_ID="${run_id}" \
 lock_acquired=1
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-  CBSE_REGISTRY="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}" \
+  CBSE_REGISTRY="${CBSE_REGISTRY:?CBSE_REGISTRY is required (environment-provided; no default in this repository)}" \
     TEST_IMAGE_VERSION="${TEST_IMAGE_VERSION:-26.7.16}" RUN_ID="${run_id}" \
     CBSE_REGISTRY_AUTH_FILE="${CBSE_REGISTRY_AUTH_FILE}" CBSE_IMAGE_ARTIFACT_DIR="${artifact_dir}" \
     "${root}/test/harness/build-images.sh"
@@ -423,7 +432,7 @@ sed \
   -e "s|CBSE_TRANS_IMAGE|${TRANS_IMAGE}|g" \
   -e "s|CBSE_BUILDER_IMAGE|${BUILDER_IMAGE}|g" \
   -e "s|CBSE_RUNNER_BASE_IMAGE|${RUNNER_BASE_IMAGE}|g" \
-  -e "s|CBSE_RUNNER_REPOSITORY|${CBSE_RUNNER_REPOSITORY:-registry.unibw.de/i31bdase/cbse-test-runner}|g" \
+  -e "s|CBSE_RUNNER_REPOSITORY|${runner_repository}|g" \
   -e "s|CBSE_DETAIL_DB_IMAGE|${DETAIL_DB_IMAGE}|g" \
   -e "s|CBSE_POSTGRES_IMAGE|${POSTGRES_IMAGE}|g" \
   "${root}/test/e2e/manifests/experiment.yaml" >"${artifact_dir}/experiment.yaml"

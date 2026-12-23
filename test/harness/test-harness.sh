@@ -43,8 +43,8 @@
 #
 # Inputs / environment:
 #   (none required) all binaries are stubbed in a temp dir; PATH is extended
-#   with that dir. The fake kubectl honors FAKE_SERVER, FAKE_VERSION,
-#   FAKE_NODES_FILE, and FAKE_USERNS to drive preflight reject cases.
+#   with that dir. The fake kubectl honors FAKE_SERVER, FAKE_CONTEXT,
+#   FAKE_VERSION, FAKE_NODES_FILE, and FAKE_USERNS to drive preflight reject cases.
 #
 # Exit codes:
 #   0  all self-tests passed (prints "Harness self-tests passed.").
@@ -83,8 +83,8 @@ cat >"${tmp}/kubectl" <<'EOF'
 set -euo pipefail
 args="$*"
 case "${args}" in
-  *"config current-context"*) echo default ;;
-  *"config view --minify"*) printf '%s' "${FAKE_SERVER:-https://192.168.101.245:6443}" ;;
+  *"config current-context"*) printf '%s' "${FAKE_CONTEXT:-default}" ;;
+  *"config view --minify"*) printf '%s' "${FAKE_SERVER:-https://api-server.example.test:6443}" ;;
   *"version -o json"*)
     if [[ -n "${FAKE_VERSION:-}" ]]; then printf '%s' "{\"serverVersion\":{\"gitVersion\":\"${FAKE_VERSION}\"}}";
     else printf '%s' '{"serverVersion":{"gitVersion":"v1.32.5+k3s1"}}'; fi ;;
@@ -111,6 +111,8 @@ common=(
   KUBECONFIG="${tmp}/kubeconfig"
   SKIP_BUILD=1
   FAKE_NODES_FILE="${tmp}/node_amd64.json"
+  CBSE_EXPECTED_APISERVER=https://api-server.example.test:6443
+  CBSE_REGISTRY=registry.private.example.test/cbse-test
   OPERATOR_IMAGE=registry.example.test/operator@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   SM_IMAGE=registry.example.test/sm@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   EDS_IMAGE=registry.example.test/eds@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -134,6 +136,8 @@ partial_common=(
   KUBECONFIG="${tmp}/kubeconfig"
   SKIP_BUILD=1
   FAKE_NODES_FILE="${tmp}/node_amd64.json"
+  CBSE_EXPECTED_APISERVER=https://api-server.example.test:6443
+  CBSE_REGISTRY=registry.private.example.test/cbse-test
   OPERATOR_IMAGE=registry.example.test/operator@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   SM_IMAGE=registry.example.test/sm@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   EDS_IMAGE=registry.example.test/eds@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -165,14 +169,37 @@ grep -Fq 'source "${root}/test/harness/image-lock.sh"' "${root}/test/harness/pre
 grep -Fqx 'pull_secret_name="${CBSE_PULL_SECRET_NAME:-cbse-registry-auth}"' "${root}/test/harness/preflight.sh"
 grep -Fqx 'pull_secret_namespace="${CBSE_PULL_SECRET_NAMESPACE:-cbse-test-system}"' "${root}/test/harness/preflight.sh"
 grep -Fq 'name: cbse-registry-auth' "${root}/test/e2e/manifests/base/stack.yaml"
-grep -Fq 'registry.unibw.de/i31bdase/cbse-test' "${root}/test/e2e/README.md"
+# Publication-hygiene invariants (value-free): the public e2e README must use
+# placeholders for every environment-provided input and carry no IPv4 literal
+# (the former private API-server, registry, and kubeconfig values are gone).
+grep -Fq 'CBSE_REGISTRY=<your-registry>' "${root}/test/e2e/README.md"
+grep -Fq 'CBSE_EXPECTED_APISERVER=<your-apiserver>' "${root}/test/e2e/README.md"
+grep -Fq 'CBSE_RUNNER_REPOSITORY=<your-runner-repository>' "${root}/test/e2e/README.md"
+grep -Fq '<path-to-kubeconfig>' "${root}/test/e2e/README.md"
+if grep -Eq '(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)' "${root}/test/e2e/README.md"; then
+  echo "test/e2e/README.md contains an IPv4 literal" >&2; exit 1
+fi
+# The smoke entry point must pass the required API-server identity through to
+# the harness (fail-closed cluster identity check).
+grep -Fq 'CBSE_EXPECTED_APISERVER="$(CBSE_EXPECTED_APISERVER)"' "${root}/Makefile"
+grep -Fqx 'CBSE_EXPECTED_APISERVER ?=' "${root}/Makefile"
+grep -Fqx 'CBSE_RUNNER_REPOSITORY ?=' "${root}/Makefile"
 grep -Fq 'registry-cleanup.sh' "${root}/test/harness/preflight.sh"
 grep -Fq 'experiment.cbse.terministic.de/experiment-uid' "${root}/test/harness/registry-cleanup.sh"
 
 # Preflight must reject unsafe or non-conforming inputs.
-if env "${common[@]}" FAKE_SERVER=https://wrong.example.test:6443 "${root}/test/harness/preflight.sh" >/dev/null 2>&1; then
-  echo "preflight accepted the wrong API server" >&2; exit 1
-fi
+wrong_server_rc=0
+wrong_server_out="$(env "${common[@]}" FAKE_SERVER=https://wrong.example.test:6443 "${root}/test/harness/preflight.sh" 2>&1)" || wrong_server_rc=$?
+[[ "${wrong_server_rc}" -ne 0 ]] || { echo "preflight accepted the wrong API server" >&2; exit 1; }
+grep -Fq 'Refusing cluster mutation: API server' <<<"${wrong_server_out}" || {
+  echo "wrong-API-server rejection message missing" >&2; exit 1
+}
+wrong_context_rc=0
+wrong_context_out="$(env "${common[@]}" FAKE_CONTEXT=wrong-context "${root}/test/harness/preflight.sh" 2>&1)" || wrong_context_rc=$?
+[[ "${wrong_context_rc}" -ne 0 ]] || { echo "preflight accepted the wrong context" >&2; exit 1; }
+grep -Fq 'Refusing cluster mutation: context wrong-context does not match default' <<<"${wrong_context_out}" || {
+  echo "wrong-context rejection message missing" >&2; exit 1
+}
 if env "${common[@]}" FAKE_VERSION=v1.29.4+k3s1 "${root}/test/harness/preflight.sh" >/dev/null 2>&1; then
   echo "preflight accepted an older-than-1.30 Kubernetes server" >&2; exit 1
 fi
@@ -213,6 +240,38 @@ if env "${common[@]}" HELM_HOOK_KUBECTL_VERSION=override "${root}/test/harness/p
   echo "preflight accepted a hook kubectl locked source-version environment override" >&2; exit 1
 fi
 
+# Missing required inputs must fail preflight (fail fast, read-only, before
+# any cluster or registry interaction).
+run_preflight_without() {
+  local removed="$1" v
+  local -a filtered=()
+  for v in "${common[@]}"; do
+    if [[ "${v%%=*}" != "${removed}" ]]; then filtered+=("${v}"); fi
+  done
+  env "${filtered[@]}" "${root}/test/harness/preflight.sh"
+}
+missing_rc=0
+missing_out="$(run_preflight_without CBSE_REGISTRY 2>&1)" || missing_rc=$?
+[[ "${missing_rc}" -ne 0 ]] || { echo "preflight accepted a missing CBSE_REGISTRY" >&2; exit 1; }
+grep -Fq 'CBSE_REGISTRY is required' <<<"${missing_out}" || {
+  echo "missing-CBSE_REGISTRY rejection message missing" >&2; exit 1
+}
+missing_rc=0
+missing_out="$(run_preflight_without CBSE_EXPECTED_APISERVER 2>&1)" || missing_rc=$?
+[[ "${missing_rc}" -ne 0 ]] || { echo "preflight accepted a missing CBSE_EXPECTED_APISERVER" >&2; exit 1; }
+grep -Fq 'CBSE_EXPECTED_APISERVER is required' <<<"${missing_out}" || {
+  echo "missing-CBSE_EXPECTED_APISERVER rejection message missing" >&2; exit 1
+}
+# The Harbor project is required exactly when the artifact-list preflight
+# runs: a registry host that carries credentials in the auth fixture must
+# fail without CBSE_HARBOR_PROJECT, before any registry contact.
+missing_rc=0
+missing_out="$(env "${common[@]}" CBSE_REGISTRY=registry.example.test/cbse-test "${root}/test/harness/preflight.sh" 2>&1)" || missing_rc=$?
+[[ "${missing_rc}" -ne 0 ]] || { echo "preflight ran the Harbor preflight without a Harbor project" >&2; exit 1; }
+grep -Fq 'CBSE_HARBOR_PROJECT is required' <<<"${missing_out}" || {
+  echo "missing-CBSE_HARBOR_PROJECT rejection message missing" >&2; exit 1
+}
+
 # build-images.sh: flat shared components, nested Detail DB, locked build args.
 mkdir -p "${tmp}/fake-bin" "${tmp}/docker-source" "${tmp}/build-artifacts"
 cp "${tmp}/auth.json" "${tmp}/docker-source/config.json"
@@ -237,29 +296,29 @@ EOF
 chmod +x "${tmp}/fake-bin/docker"
 PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
   FAKE_DOCKER_LOG="${tmp}/docker-tags.txt" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test \
   TEST_IMAGE_VERSION=26.9.7 RUN_ID=alpha4-repository-test \
   CBSE_IMAGE_COMPONENTS=exop,sm,eds-mock,eds,translator,runner-base,scenario-detail-database,pps \
   CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/build-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null
 for image in exop sm eds-mock eds translator runner-base scenario-detail-database pps; do
-  grep -Fqx "registry.unibw.de/i31bdase/cbse-test/${image}:26.9.7" "${tmp}/docker-tags.txt"
-  grep -Eq "^registry\.unibw\.de/i31bdase/cbse-test/${image}:26\.9\.7\.sha-" "${tmp}/docker-tags.txt"
+  grep -Fqx "registry.private.example.test/cbse-test/${image}:26.9.7" "${tmp}/docker-tags.txt"
+  grep -Eq "^registry\.private\.example\.test/cbse-test/${image}:26\.9\.7\.sha-" "${tmp}/docker-tags.txt"
 done
 grep -Fqx 'ARG TRANSLATOR_GO_BUILDER_IMAGE=docker.io/library/golang@sha256:3bf5b04541eb4a37fe62aa1bc9c98a1dec09db9d2e79c1d2eb54e3c9d08dbca9' "${tmp}/docker-tags.txt"
 grep -Fqx 'ARG EDS_GO_BUILDER_IMAGE=docker.io/library/golang@sha256:3bf5b04541eb4a37fe62aa1bc9c98a1dec09db9d2e79c1d2eb54e3c9d08dbca9' "${tmp}/docker-tags.txt"
 grep -Fqx 'ARG PYTHON_BASE_IMAGE=docker.io/library/python@sha256:b921fe7e7522f828d45197a47656ec465a9b15689b27fa8e1fba2864fca5b967' "${tmp}/docker-tags.txt"
 grep -Fqx 'ARG POSTGRES_IMAGE=docker.io/library/postgres@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7' "${tmp}/docker-tags.txt"
 grep -Fqx 'ARG PPS_GO_BUILDER_IMAGE=docker.io/library/golang@sha256:3bf5b04541eb4a37fe62aa1bc9c98a1dec09db9d2e79c1d2eb54e3c9d08dbca9' "${tmp}/docker-tags.txt"
-grep -Eq '^OPERATOR_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/exop@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^SM_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/sm@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^EDS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/eds-mock@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^OPERATOR_IMAGE=registry\.private\.example\.test/cbse-test/exop@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^SM_IMAGE=registry\.private\.example\.test/cbse-test/sm@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^EDS_IMAGE=registry\.private\.example\.test/cbse-test/eds-mock@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
 grep -Eq '^EDS_REFERENCE_IMAGE=.*/eds@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^TRANS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/translator@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^RUNNER_BASE_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/runner-base@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^DETAIL_DB_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/scenario-detail-database@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
-grep -Eq '^PPS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/pps@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^TRANS_IMAGE=registry\.private\.example\.test/cbse-test/translator@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^RUNNER_BASE_IMAGE=registry\.private\.example\.test/cbse-test/runner-base@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^DETAIL_DB_IMAGE=registry\.private\.example\.test/cbse-test/scenario-detail-database@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
+grep -Eq '^PPS_IMAGE=registry\.private\.example\.test/cbse-test/pps@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts/images.env"
 
 # build-images.sh default (alpha4): the cutover build default is the real
 # translator 7-component set, so the default build produces the real Translator
@@ -267,22 +326,22 @@ grep -Eq '^PPS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/pps@sha256:[a-f0-9]{
 # synthetic translator mock.
 PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
   FAKE_DOCKER_LOG="${tmp}/docker-tags-default.txt" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test \
   TEST_IMAGE_VERSION=26.9.7 RUN_ID=alpha4-default \
   CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/build-artifacts-default" \
   "${root}/test/harness/build-images.sh" >/dev/null
-grep -Fqx "registry.unibw.de/i31bdase/cbse-test/translator:26.9.7" "${tmp}/docker-tags-default.txt"
+grep -Fqx "registry.private.example.test/cbse-test/translator:26.9.7" "${tmp}/docker-tags-default.txt"
 grep -Eq '^.*/eds:26\.9\.7$' "${tmp}/docker-tags-default.txt"
-grep -Fqx "registry.unibw.de/i31bdase/cbse-test/runner-base:26.9.7" "${tmp}/docker-tags-default.txt"
-grep -Fqx "registry.unibw.de/i31bdase/cbse-test/scenario-detail-database:26.9.7" "${tmp}/docker-tags-default.txt"
-grep -Fqx "registry.unibw.de/i31bdase/cbse-test/pps:26.9.7" "${tmp}/docker-tags-default.txt"
-grep -Eq '^OPERATOR_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/exop@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
+grep -Fqx "registry.private.example.test/cbse-test/runner-base:26.9.7" "${tmp}/docker-tags-default.txt"
+grep -Fqx "registry.private.example.test/cbse-test/scenario-detail-database:26.9.7" "${tmp}/docker-tags-default.txt"
+grep -Fqx "registry.private.example.test/cbse-test/pps:26.9.7" "${tmp}/docker-tags-default.txt"
+grep -Eq '^OPERATOR_IMAGE=registry\.private\.example\.test/cbse-test/exop@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
 grep -Eq '^EDS_REFERENCE_IMAGE=.*/eds@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
-grep -Eq '^TRANS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/translator@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
-grep -Eq '^RUNNER_BASE_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/runner-base@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
-grep -Eq '^DETAIL_DB_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/scenario-detail-database@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
-grep -Eq '^PPS_IMAGE=registry\.unibw\.de/i31bdase/cbse-test/pps@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
+grep -Eq '^TRANS_IMAGE=registry\.private\.example\.test/cbse-test/translator@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
+grep -Eq '^RUNNER_BASE_IMAGE=registry\.private\.example\.test/cbse-test/runner-base@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
+grep -Eq '^DETAIL_DB_IMAGE=registry\.private\.example\.test/cbse-test/scenario-detail-database@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
+grep -Eq '^PPS_IMAGE=registry\.private\.example\.test/cbse-test/pps@sha256:[a-f0-9]{64}$' "${tmp}/build-artifacts-default/images.env"
 if grep -Fq 'trans-mock' "${tmp}/docker-tags-default.txt"; then
   echo "alpha4 default build produced the synthetic translator mock" >&2; exit 1
 fi
@@ -290,35 +349,35 @@ fi
 # build-images.sh must reject unknown, empty, and duplicate component tokens
 # and locked source-image environment overrides before any build.
 if PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test TEST_IMAGE_VERSION=26.9.7 \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test TEST_IMAGE_VERSION=26.9.7 \
   CBSE_IMAGE_COMPONENTS=exop,bogus CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/bad-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null 2>&1; then
   echo "build-images accepted an unknown component token" >&2; exit 1
 fi
 if PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test TEST_IMAGE_VERSION=26.9.7 \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test TEST_IMAGE_VERSION=26.9.7 \
   CBSE_IMAGE_COMPONENTS=exop,exop CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/bad-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null 2>&1; then
   echo "build-images accepted a duplicate component token" >&2; exit 1
 fi
 if BUILDER_IMAGE=override PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test TEST_IMAGE_VERSION=26.9.7 \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test TEST_IMAGE_VERSION=26.9.7 \
   CBSE_IMAGE_COMPONENTS=exop CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/bad-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null 2>&1; then
   echo "build-images accepted a locked source-image environment override" >&2; exit 1
 fi
 if PPS_GO_BUILDER_IMAGE=override PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test TEST_IMAGE_VERSION=26.9.7 \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test TEST_IMAGE_VERSION=26.9.7 \
   CBSE_IMAGE_COMPONENTS=exop CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/bad-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null 2>&1; then
   echo "build-images accepted a PPS locked source-image environment override" >&2; exit 1
 fi
 if PPS_GO_VERSION=override PATH="${tmp}/fake-bin:${PATH}" DOCKER_CONFIG="${tmp}/docker-source" \
-  CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test TEST_IMAGE_VERSION=26.9.7 \
+  CBSE_REGISTRY=registry.private.example.test/cbse-test TEST_IMAGE_VERSION=26.9.7 \
   CBSE_IMAGE_COMPONENTS=exop CBSE_REGISTRY_AUTH_FILE="${tmp}/auth.json" \
   CBSE_IMAGE_ARTIFACT_DIR="${tmp}/bad-artifacts" \
   "${root}/test/harness/build-images.sh" >/dev/null 2>&1; then
@@ -400,11 +459,13 @@ printf '%s\n%s\n%s\n' \
   "runner-111111112222-s2-a1" \
   "runner-111111112222-s3-a1" >"${tmp}/runner-records.txt"
 cat >"${tmp}/harbor-auth.json" <<'EOF'
-{"auths":{"registry.unibw.de":{"auth":"dGVzdDp0ZXN0"}}}
+{"auths":{"registry.private.example.test":{"auth":"dGVzdDp0ZXN0"}}}
 EOF
 cleanup_rc=0
 PATH="${tmp}/fake-bin:${PATH}" FAKE_HARBOR_STATE="${tmp}/harbor-state" \
   CBSE_REGISTRY_AUTH_FILE="${tmp}/harbor-auth.json" \
+  CBSE_HARBOR_API="https://registry.private.example.test/api/v2.0" \
+  CBSE_HARBOR_PROJECT=cbse \
   CBSE_EXPERIMENT_UID="11111111-2222-3333-4444-555555555555" \
   CBSE_RUNNER_RECORDS="${tmp}/runner-records.txt" \
   "${root}/test/harness/registry-cleanup.sh" >"${tmp}/cleanup.out" 2>"${tmp}/cleanup.err" || cleanup_rc=$?
@@ -414,6 +475,8 @@ PATH="${tmp}/fake-bin:${PATH}" FAKE_HARBOR_STATE="${tmp}/harbor-state" \
 grep -Fq 'experiment-uid mismatch' "${tmp}/cleanup.err" || { echo "cleanup failure log missing mismatch report" >&2; exit 1; }
 if PATH="${tmp}/fake-bin:${PATH}" FAKE_HARBOR_STATE="${tmp}/harbor-state" \
   CBSE_REGISTRY_AUTH_FILE="${tmp}/harbor-auth.json" \
+  CBSE_HARBOR_API="https://registry.private.example.test/api/v2.0" \
+  CBSE_HARBOR_PROJECT=cbse \
   CBSE_EXPERIMENT_UID="11111111-2222-3333-4444-555555555555" \
   CBSE_RUNNER_REPO="cbse-test" \
   "${root}/test/harness/registry-cleanup.sh" >/dev/null 2>&1; then
@@ -990,6 +1053,8 @@ smoke_common=(
   KUBECONFIG="${tmp}/kubeconfig"
   FAKE_SERVER="https://<cluster-api-endpoint>"
   CBSE_EXPECTED_APISERVER="https://<cluster-api-endpoint>"
+  CBSE_REGISTRY=registry.private.example.test/cbse-test
+  CBSE_RUNNER_REPOSITORY=registry.private.example.test/cbse-test-runner
   SKIP_BUILD=1
   FAKE_NODES_FILE="${tmp}/node_amd64.json"
   OPERATOR_IMAGE=registry.example.test/operator@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -1177,6 +1242,23 @@ f_nsdel="$(line_of 'delete namespace cbse-e2e-h5fail' "${smoke_log_f}")"
 [[ ! -e "${smoke_state_f}" ]] || { echo "failed helm run left a release state behind" >&2; exit 1; }
 grep -Fq '"result":"failed"' "${root}/artifacts/test/h5fail/summary.json" || { echo "failed helm run summary is not failed" >&2; exit 1; }
 
+# --- missing required input: no cluster mutation before preflight ----------
+smoke_log_x="${tmp}/smoke-x-cmds.log"
+rm -f "${smoke_log_x}"
+missing_smoke_env=()
+for v in "${smoke_common[@]}"; do
+  if [[ "${v%%=*}" != "CBSE_REGISTRY" ]]; then missing_smoke_env+=("${v}"); fi
+done
+smoke_x_rc=0
+PATH="${tmp}/fake-bin:${PATH}" \
+  FAKE_CMD_LOG="${smoke_log_x}" FAKE_LEASE_HOLDER=h5noreg \
+  RUN_ID=h5noreg CBSE_STACK_INSTALLER=manifest HELM="${tmp}/no-helm" \
+  env "${missing_smoke_env[@]}" "${root}/test/harness/smoke.sh" >/dev/null 2>&1 || smoke_x_rc=$?
+[[ "${smoke_x_rc}" -ne 0 ]] || { echo "smoke.sh accepted a missing CBSE_REGISTRY" >&2; exit 1; }
+if [[ -s "${smoke_log_x}" ]] && grep -Eq 'create namespace cbse-e2e-| create -f ' "${smoke_log_x}"; then
+  echo "smoke.sh mutated the cluster before validating CBSE_REGISTRY" >&2; exit 1
+fi
+
 # --- clean.sh: Helm-aware CRs-first ordering and surfaced failure -----------
 cat >"${tmp}/kubectl-clean-h5" <<'EOF'
 #!/usr/bin/env bash
@@ -1255,6 +1337,6 @@ chmod +x "${tmp}/helm-pinned"
 env "${common[@]}" CBSE_STACK_INSTALLER=helm HELM="${tmp}/helm-pinned" "${root}/test/harness/preflight.sh" >/dev/null
 
 # Self-test artifact cleanup (the ignored artifacts/ directory stays pristine).
-rm -rf "${root}/artifacts/test/h5manifest" "${root}/artifacts/test/h5helm" "${root}/artifacts/test/h5fail"
+rm -rf "${root}/artifacts/test/h5manifest" "${root}/artifacts/test/h5helm" "${root}/artifacts/test/h5fail" "${root}/artifacts/test/h5noreg"
 
 echo "Harness self-tests passed."

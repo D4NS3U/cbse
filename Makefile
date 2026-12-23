@@ -14,7 +14,13 @@ RUN_ID ?=
 # environment-provided and has no default in this repository; see
 # docs/CBSE_TESTING_GUIDE.md. The consuming targets (publish-test-images,
 # test-smoke, test-e2e-retained) fail fast when it is unset.
+# CBSE_EXPECTED_APISERVER (the fail-closed cluster identity check) and
+# CBSE_RUNNER_REPOSITORY (the test-runner image repository) are required for
+# the cluster targets; they are environment-provided with no default in this
+# repository, and the targets fail fast when they are unset.
 CBSE_REGISTRY ?=
+CBSE_EXPECTED_APISERVER ?=
+CBSE_RUNNER_REPOSITORY ?=
 TEST_IMAGE_VERSION ?= $(shell date -u +%-y.%-m.%-d)
 CBSE_IMAGE_COMPONENTS ?= exop,sm,eds-mock,eds,translator,runner-base,scenario-detail-database,pps
 
@@ -24,9 +30,9 @@ help:
 	@echo "CBSE test commands:"
 	@echo "  make test-fast"
 	@echo "  make publish-test-images TEST_IMAGE_VERSION=$(TEST_IMAGE_VERSION)"
-	@echo "  make test-smoke KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry>"
-	@echo "  make test-helm-smoke KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry>"
-	@echo "  make test-e2e-retained KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry>"
+	@echo "  make test-smoke KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry> CBSE_EXPECTED_APISERVER=<your-apiserver> CBSE_RUNNER_REPOSITORY=<your-runner-repository>"
+	@echo "  make test-helm-smoke KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry> CBSE_EXPECTED_APISERVER=<your-apiserver> CBSE_RUNNER_REPOSITORY=<your-runner-repository>"
+	@echo "  make test-e2e-retained KUBECONFIG=/path/to/config CBSE_REGISTRY=<your-registry> CBSE_EXPECTED_APISERVER=<your-apiserver> CBSE_RUNNER_REPOSITORY=<your-runner-repository>"
 	@echo "  make test-diagnose RUN_ID=<run-id> KUBECONFIG=/path/to/config"
 	@echo "  make test-clean RUN_ID=<run-id> KUBECONFIG=/path/to/config"
 	@echo "  make helm-lint"
@@ -125,7 +131,11 @@ publish-test-images:
 
 test-smoke: test-tools
 	@test -n "$(CBSE_REGISTRY)" || { echo "CBSE_REGISTRY is required (environment-provided; see docs/CBSE_TESTING_GUIDE.md)" >&2; exit 2; }
+	@test -n "$(CBSE_EXPECTED_APISERVER)" || { echo "CBSE_EXPECTED_APISERVER is required (environment-provided; no default in this repository)" >&2; exit 2; }
+	@test -n "$(CBSE_RUNNER_REPOSITORY)" || { echo "CBSE_RUNNER_REPOSITORY is required (environment-provided; no default in this repository)" >&2; exit 2; }
 	KUBECTL="$(KUBECTL)" CBSE_REGISTRY="$(CBSE_REGISTRY)" \
+	  CBSE_EXPECTED_APISERVER="$(CBSE_EXPECTED_APISERVER)" \
+	  CBSE_RUNNER_REPOSITORY="$(CBSE_RUNNER_REPOSITORY)" \
 	  TEST_IMAGE_VERSION="$(TEST_IMAGE_VERSION)" $(TEST_DIR)/harness/smoke.sh
 
 # Helm-installed smoke (H5): the existing test-smoke recipe with the Helm
@@ -137,8 +147,12 @@ test-helm-smoke: helm-tools
 
 test-e2e-retained: test-tools
 	@test -n "$(CBSE_REGISTRY)" || { echo "CBSE_REGISTRY is required (environment-provided; see docs/CBSE_TESTING_GUIDE.md)" >&2; exit 2; }
+	@test -n "$(CBSE_EXPECTED_APISERVER)" || { echo "CBSE_EXPECTED_APISERVER is required (environment-provided; no default in this repository)" >&2; exit 2; }
+	@test -n "$(CBSE_RUNNER_REPOSITORY)" || { echo "CBSE_RUNNER_REPOSITORY is required (environment-provided; no default in this repository)" >&2; exit 2; }
 	CBSE_KEEP_NAMESPACE=1 CBSE_RETAIN_RESOURCES=1 CBSE_SELECTOR_ENABLED=1 \
 	  KUBECTL="$(KUBECTL)" CBSE_REGISTRY="$(CBSE_REGISTRY)" \
+	  CBSE_EXPECTED_APISERVER="$(CBSE_EXPECTED_APISERVER)" \
+	  CBSE_RUNNER_REPOSITORY="$(CBSE_RUNNER_REPOSITORY)" \
 	  TEST_IMAGE_VERSION="$(TEST_IMAGE_VERSION)" $(TEST_DIR)/harness/smoke.sh
 
 test-diagnose: test-tools

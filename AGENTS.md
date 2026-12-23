@@ -24,10 +24,12 @@ make test-smoke \
   KUBECONFIG=/path/to/kubeconfig \
   TEST_IMAGE_VERSION=26.7.16 \
   CBSE_REGISTRY=<your-registry> \
+  CBSE_EXPECTED_APISERVER=<your-apiserver> \
+  CBSE_RUNNER_REPOSITORY=<your-runner-repository> \
   CBSE_REGISTRY_AUTH_FILE=<protected-docker-config>
 ```
 
-`CBSE_REGISTRY` is required and environment-provided; the repository never embeds a default registry value. Related entry points: `make publish-test-images` (build and publish the component test images into `CBSE_REGISTRY`) and `make test-e2e-retained` (smoke run with unconditional retention for active debugging).
+`CBSE_REGISTRY`, `CBSE_EXPECTED_APISERVER`, and `CBSE_RUNNER_REPOSITORY` are required and environment-provided; the repository never embeds a default registry value, API-server endpoint, or runner-repository name. Related entry points: `make publish-test-images` (build and publish the component test images into `CBSE_REGISTRY`) and `make test-e2e-retained` (smoke run with unconditional retention for active debugging).
 
 Diagnostics and JUnit output are written below `artifacts/test/<run-id>/`; never add that directory to commits.
 

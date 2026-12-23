@@ -114,12 +114,16 @@ make test-smoke \
   KUBECONFIG=<your-kubeconfig-path> \
   TEST_IMAGE_VERSION=<image-version> \
   CBSE_REGISTRY=<your-registry> \
+  CBSE_EXPECTED_APISERVER=<your-apiserver> \
+  CBSE_RUNNER_REPOSITORY=<your-runner-repository> \
   CBSE_REGISTRY_AUTH_FILE=<path-to-docker-config>
 ```
 
 - `KUBECONFIG` — kubeconfig of a cluster that meets the [cluster requirements](docs/CLUSTER_REQUIREMENTS.md) (Kubernetes >= 1.30, `UserNamespacesSupport` feature gate enabled for the reference Translator's rootless BuildKit sidecar).
 - `TEST_IMAGE_VERSION` — version label for the published test image set (defaults to the current UTC date when omitted).
 - `CBSE_REGISTRY` — the container registry (repository prefix) where the test image set is published; environment-provided, never embedded in the repository.
+- `CBSE_EXPECTED_APISERVER` — the expected API server endpoint; the harness refuses a different cluster identity before any mutation.
+- `CBSE_RUNNER_REPOSITORY` — the test-runner image repository rendered into the experiment manifest.
 - `CBSE_REGISTRY_AUTH_FILE` — path to a Docker configuration file with pull/push rights for `CBSE_REGISTRY`; never commit it.
 
 Each run receives an isolated namespace, is serialized with a Kubernetes Lease, writes diagnostics to `artifacts/test/<run-id>/`, and cleans itself up. See [Testing guide](docs/CBSE_TESTING_GUIDE.md) for the current architecture, test layout, and artifact-reading guide.

@@ -27,8 +27,9 @@
 # environment override.
 #
 # Inputs / environment:
-#   CBSE_REGISTRY (default registry.unibw.de/i31bdase/cbse-test) registry
-#              prefix; each component gets <registry>/<component>:<version>.
+#   CBSE_REGISTRY (required) registry prefix; environment-provided, never
+#              defaulted in this repository. Each component gets
+#              <registry>/<component>:<version>.
 #   TEST_IMAGE_VERSION (default today's YY.M.D) canonical tag; must be YY.M.D.
 #   RUN_ID   (default timestamp+random) part of the immutable provenance tag.
 #   CBSE_IMAGE_ARTIFACT_DIR (default <root>/artifacts/test-images/<ver>/<run_id>)
@@ -53,7 +54,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-registry="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}"
+registry="${CBSE_REGISTRY:?CBSE_REGISTRY is required (environment-provided; no default in this repository)}"
 version="${TEST_IMAGE_VERSION:-$(date -u +%-y.%-m.%-d)}"
 run_id="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-$(openssl rand -hex 3)}"
 artifact_dir="${CBSE_IMAGE_ARTIFACT_DIR:-${root}/artifacts/test-images/${version}/${run_id}}"

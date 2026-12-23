@@ -5,7 +5,7 @@ This guide is the human-facing entry point for the current CBSE implementation a
 ## The two test tiers
 
 - **Module tier (fully public).** Pure Go toolchain, with no cluster and no registry involved. `make test-fast` — which includes `make verify-generated` — is the gate for every code change; the required-tier contract lives in [`AGENTS.md`](../AGENTS.md).
-- **Cluster tier (environment-gated).** The full-stack smoke suite is complete, but it runs only on infrastructure you provide: a conformant cluster ([`CLUSTER_REQUIREMENTS.md`](CLUSTER_REQUIREMENTS.md)), a registry you control (`CBSE_REGISTRY` — required, environment-provided, never defaulted in this repository), a dedicated Docker auth config (`CBSE_REGISTRY_AUTH_FILE`), and an explicit `KUBECONFIG`. The harness owns its ephemeral `cbse-e2e-<run-id>` namespace lifecycle and cleanup; it never deploys test resources to `default` or `kube-system`.
+- **Cluster tier (environment-gated).** The full-stack smoke suite is complete, but it runs only on infrastructure you provide: a conformant cluster ([`CLUSTER_REQUIREMENTS.md`](CLUSTER_REQUIREMENTS.md)), a registry you control (`CBSE_REGISTRY` — required, environment-provided, never defaulted in this repository), a dedicated Docker auth config (`CBSE_REGISTRY_AUTH_FILE`), and an explicit `KUBECONFIG`. The smoke run additionally requires `CBSE_EXPECTED_APISERVER` (the expected API server endpoint for the harness's fail-closed cluster identity check) and `CBSE_RUNNER_REPOSITORY` (the test-runner image repository); neither is defaulted in this repository. The harness owns its ephemeral `cbse-e2e-<run-id>` namespace lifecycle and cleanup; it never deploys test resources to `default` or `kube-system`.
 
 > **Cluster requirements**: CBSE needs Kubernetes >= 1.30 with the `UserNamespacesSupport` feature gate enabled (for the reference Translator's rootless BuildKit sidecar) and experiment namespaces that permit the sidecar's unconfined seccomp/AppArmor profiles (Pod Security enforce `privileged`). See [`CLUSTER_REQUIREMENTS.md`](CLUSTER_REQUIREMENTS.md) for the exact enablement steps, prerequisites, and verification; it is the source the `cbse` Helm chart's prerequisites reference, and [`HELM_INSTALLATION.md`](HELM_INSTALLATION.md) is the user-facing install guide.
 
@@ -96,7 +96,7 @@ Component-local Go tests remain under `experiment-operator/test/` because that i
 | `make test-diagnose RUN_ID=<id>` | A retained failure needs fresh diagnostics | Does not change workloads |
 | `make test-clean RUN_ID=<id>` | `CBSE_KEEP_ON_FAILURE=1` retained a failed namespace | Does not delete the shared CRD or the harness's helper namespaces |
 
-`CBSE_REGISTRY` is required and environment-provided for `publish-test-images`, `test-smoke`, `test-helm-smoke`, and `test-e2e-retained`; those targets fail fast when it is unset. Set `CBSE_KEEP_NAMESPACE=1` on `make test-smoke` to retain a successful run's namespace for manual inspection. To reuse already-published images instead of building, set `SKIP_BUILD=1` and supply every `*_IMAGE` reference as an immutable digest; a mutable (floating-tag) reference is rejected by preflight. Clean a retained namespace with the ownership-checked `make test-clean RUN_ID=<id>` command when finished.
+`CBSE_REGISTRY` is required and environment-provided for `publish-test-images`, `test-smoke`, `test-helm-smoke`, and `test-e2e-retained`; those targets fail fast when it is unset. `CBSE_EXPECTED_APISERVER` and `CBSE_RUNNER_REPOSITORY` are likewise required and environment-provided for `test-smoke`, `test-helm-smoke`, and `test-e2e-retained`, which fail fast when either is unset. Set `CBSE_KEEP_NAMESPACE=1` on `make test-smoke` to retain a successful run's namespace for manual inspection. To reuse already-published images instead of building, set `SKIP_BUILD=1` and supply every `*_IMAGE` reference as an immutable digest; a mutable (floating-tag) reference is rejected by preflight. Clean a retained namespace with the ownership-checked `make test-clean RUN_ID=<id>` command when finished.
 
 ### Helm chart tiers
 
@@ -133,6 +133,8 @@ ignored root `bin/` directory):
   CBSE_STACK_INSTALLER=helm make test-e2e-retained \
     KUBECONFIG=/path/to/kubeconfig \
     CBSE_REGISTRY=<your-registry> \
+    CBSE_EXPECTED_APISERVER=<your-apiserver> \
+    CBSE_RUNNER_REPOSITORY=<your-runner-repository> \
     CBSE_REGISTRY_AUTH_FILE=<protected-docker-config>
   ```
 
@@ -227,6 +229,8 @@ make test-smoke \
   KUBECONFIG=/path/to/kubeconfig \
   TEST_IMAGE_VERSION=26.7.16 \
   CBSE_REGISTRY=<your-registry> \
+  CBSE_EXPECTED_APISERVER=<your-apiserver> \
+  CBSE_RUNNER_REPOSITORY=<your-runner-repository> \
   CBSE_REGISTRY_AUTH_FILE=<protected-docker-config>
 ```
 

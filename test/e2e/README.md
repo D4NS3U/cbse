@@ -17,11 +17,16 @@ Processing Service are built from `component-templates/`.
   schedulable Node. The alpha4 Translator Deployment uses a native sidecar
   BuildKit container, so the 1.30-through-1.32 native-sidecar feature gate must
   be enabled on the cluster (graduated to GA in 1.33).
-- A readable kubeconfig. Linux agents normally use `/home/d4ns3u/.kube/config`;
-  set another explicit path when needed.
-- Access to the K3s API server at `https://192.168.101.245:6443`.
-- Access to the University Harbor repository prefix
-  `registry.unibw.de/i31bdase/cbse-test` from both the agent and the K3s node.
+- A readable kubeconfig; every example in this guide uses the
+  `<path-to-kubeconfig>` placeholder, so set `KUBECONFIG` to the explicit
+  path of your dedicated test-cluster config.
+- Access to the test-cluster API server. The expected endpoint is
+  environment-provided through `CBSE_EXPECTED_APISERVER` (required, never
+  defaulted in this repository); the harness refuses any other cluster
+  identity.
+- Access to the test registry prefix (`CBSE_REGISTRY` — required,
+  environment-provided, never defaulted in this repository) from both the
+  agent and the K3s node.
   All eight component images use the **nested** layout, one dedicated repository
   per component below the prefix
   (`${CBSE_REGISTRY}/<component>:<version>`), including the reference
@@ -43,8 +48,11 @@ The harness downloads kubectl v1.32.5 into the ignored root `bin/` directory.
 
 ```bash
 make test-smoke \
-  KUBECONFIG=/home/d4ns3u/.kube/config \
+  KUBECONFIG=<path-to-kubeconfig> \
   TEST_IMAGE_VERSION=26.7.16 \
+  CBSE_REGISTRY=<your-registry> \
+  CBSE_EXPECTED_APISERVER=<your-apiserver> \
+  CBSE_RUNNER_REPOSITORY=<your-runner-repository> \
   CBSE_REGISTRY_AUTH_FILE=<protected-docker-config>
 ```
 
@@ -122,16 +130,16 @@ To reuse already published images, every reference must include a digest:
 
 ```bash
 SKIP_BUILD=1 \
-OPERATOR_IMAGE=registry.unibw.de/i31bdase/cbse-test/exop@sha256:... \
-SM_IMAGE=registry.unibw.de/i31bdase/cbse-test/sm@sha256:... \
-EDS_IMAGE=registry.unibw.de/i31bdase/cbse-test/eds-mock@sha256:... \
+OPERATOR_IMAGE=<registry>/exop@sha256:<digest> \
+SM_IMAGE=<registry>/sm@sha256:<digest> \
+EDS_IMAGE=<registry>/eds-mock@sha256:<digest> \
 EDS_REFERENCE_IMAGE=<registry>/eds@sha256:<digest> \
-TRANS_IMAGE=registry.unibw.de/i31bdase/cbse-test/translator@sha256:... \
-RUNNER_BASE_IMAGE=registry.unibw.de/i31bdase/cbse-test/runner-base@sha256:... \
-DETAIL_DB_IMAGE=registry.unibw.de/i31bdase/cbse-test/scenario-detail-database@sha256:... \
+TRANS_IMAGE=<registry>/translator@sha256:<digest> \
+RUNNER_BASE_IMAGE=<registry>/runner-base@sha256:<digest> \
+DETAIL_DB_IMAGE=<registry>/scenario-detail-database@sha256:<digest> \
 PPS_IMAGE=<registry>/pps@sha256:<digest> \
 CBSE_REGISTRY_AUTH_FILE=<protected-docker-config> \
-make test-smoke KUBECONFIG=/home/d4ns3u/.kube/config
+make test-smoke KUBECONFIG=<path-to-kubeconfig>
 ```
 
 The eight `*_IMAGE` variables are all required when `SKIP_BUILD=1`; a mutable

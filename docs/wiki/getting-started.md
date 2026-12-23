@@ -27,7 +27,7 @@ The full chain against a real cluster (the smoke harness creates and removes its
 
 ```bash
 make publish-test-images CBSE_REGISTRY=<your-registry> CBSE_REGISTRY_AUTH_FILE=<docker-config>
-make test-smoke KUBECONFIG=<path-to-test-cluster-config> CBSE_REGISTRY=<your-registry> CBSE_REGISTRY_AUTH_FILE=<docker-config>
+make test-smoke KUBECONFIG=<path-to-test-cluster-config> CBSE_REGISTRY=<your-registry> CBSE_EXPECTED_APISERVER=<your-apiserver> CBSE_RUNNER_REPOSITORY=<your-runner-repository> CBSE_REGISTRY_AUTH_FILE=<docker-config>
 ```
 
 `TEST_IMAGE_VERSION` defaults to a date-stamped version; images are referenced by digest, never by floating tag. Diagnostics and JUnit output land under `artifacts/test/<run-id>/` (never committed).
