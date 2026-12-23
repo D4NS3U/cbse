@@ -38,7 +38,7 @@ func ValidateDigestImage(ref string) error {
 
 // ValidateRepository rejects a translator.repository that carries a tag or a
 // digest. A repository is a plain push path such as
-// registry.unibw.de/i31bdase/cbse-test-runner; a trailing :tag or @digest is a
+// registry.example.com/i31bdase/cbse-test-runner; a trailing :tag or @digest is a
 // configuration error.
 func ValidateRepository(repo string) error {
 	if strings.TrimSpace(repo) == "" {

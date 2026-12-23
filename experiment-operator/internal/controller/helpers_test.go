@@ -27,15 +27,15 @@ import (
 )
 
 func TestValidateDigestImage(t *testing.T) {
-	valid := "registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("a", 64)
+	valid := "registry.example.com/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("a", 64)
 	if err := ValidateDigestImage(valid); err != nil {
 		t.Fatalf("valid digest ref rejected: %v", err)
 	}
 	bad := []string{
-		"registry.unibw.de/i31bdase/cbse-test/translator:latest",
-		"registry.unibw.de/i31bdase/cbse-test/translator@sha256:short",
-		"registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("A", 64), // uppercase hex
-		"registry.unibw.de/i31bdase/cbse-test/translator",
+		"registry.example.com/i31bdase/cbse-test/translator:latest",
+		"registry.example.com/i31bdase/cbse-test/translator@sha256:short",
+		"registry.example.com/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("A", 64), // uppercase hex
+		"registry.example.com/i31bdase/cbse-test/translator",
 		"",
 	}
 	for _, ref := range bad {
@@ -46,12 +46,12 @@ func TestValidateDigestImage(t *testing.T) {
 }
 
 func TestValidateRepository(t *testing.T) {
-	if err := ValidateRepository("registry.unibw.de/i31bdase/cbse-test-runner"); err != nil {
+	if err := ValidateRepository("registry.example.com/i31bdase/cbse-test-runner"); err != nil {
 		t.Fatalf("valid repository rejected: %v", err)
 	}
 	bad := []string{
-		"registry.unibw.de/i31bdase/cbse-test-runner:v1",
-		"registry.unibw.de/i31bdase/cbse-test-runner@sha256:" + strings.Repeat("a", 64),
+		"registry.example.com/i31bdase/cbse-test-runner:v1",
+		"registry.example.com/i31bdase/cbse-test-runner@sha256:" + strings.Repeat("a", 64),
 		"nginx:1.2",
 		"",
 	}
@@ -64,12 +64,12 @@ func TestValidateRepository(t *testing.T) {
 
 func TestRegistryAuthority(t *testing.T) {
 	tests := map[string]string{
-		"registry.unibw.de/i31bdase/cbse-test-runner":                                       "registry.unibw.de",
-		"registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("a", 64): "registry.unibw.de",
-		"localhost:5000/my/image":                                                           "localhost:5000",
-		"nginx":                                                                             "docker.io",
-		"library/postgres":                                                                  "docker.io",
-		"docker.io/library/postgres":                                                        "docker.io",
+		"registry.example.com/i31bdase/cbse-test-runner":                                       "registry.example.com",
+		"registry.example.com/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("a", 64): "registry.example.com",
+		"localhost:5000/my/image":    "localhost:5000",
+		"nginx":                      "docker.io",
+		"library/postgres":           "docker.io",
+		"docker.io/library/postgres": "docker.io",
 	}
 	for ref, want := range tests {
 		got, err := RegistryAuthority(ref)
@@ -90,7 +90,7 @@ func b64Auth(user, pass string) string {
 func TestResolveDockerAuth(t *testing.T) {
 	auth := b64Auth("robot", "secret")
 	// Standard alias set exercised by the preflight jq resolver.
-	cfg := `{"auths":{"https://registry.unibw.de":{"auth":"` + auth + `"},"https://index.docker.io/v1/":{"auth":"` + b64Auth("dock", "hub") + `"}}}`
+	cfg := `{"auths":{"https://registry.example.com":{"auth":"` + auth + `"},"https://index.docker.io/v1/":{"auth":"` + b64Auth("dock", "hub") + `"}}}`
 	type tc struct {
 		name      string
 		authority string
@@ -98,8 +98,8 @@ func TestResolveDockerAuth(t *testing.T) {
 		wantErr   string
 	}
 	cases := []tc{
-		{"bare host alias", "registry.unibw.de", "robot", ""},
-		{"https host alias", "registry.unibw.de", "robot", ""}, // same config, different candidate
+		{"bare host alias", "registry.example.com", "robot", ""},
+		{"https host alias", "registry.example.com", "robot", ""}, // same config, different candidate
 		{"docker.io index alias", "docker.io", "dock", ""},
 		{"missing authority", "quay.io", "", "no basic-auth entry"},
 	}
@@ -123,19 +123,19 @@ func TestResolveDockerAuth(t *testing.T) {
 }
 
 func TestResolveDockerAuthRejectsTokensAndHelpers(t *testing.T) {
-	tokenOnly := `{"auths":{"https://registry.unibw.de":{"identitytoken":"tok"}}}`
-	if _, _, err := ResolveDockerAuth([]byte(tokenOnly), "registry.unibw.de"); err == nil ||
+	tokenOnly := `{"auths":{"https://registry.example.com":{"identitytoken":"tok"}}}`
+	if _, _, err := ResolveDockerAuth([]byte(tokenOnly), "registry.example.com"); err == nil ||
 		!strings.Contains(err.Error(), "identity tokens are unsupported") {
 		t.Fatalf("token-only entry should be rejected, got %v", err)
 	}
 	helperOnly := `{"auths":{},"credsStore":"osxkeychain"}`
-	if _, _, err := ResolveDockerAuth([]byte(helperOnly), "registry.unibw.de"); err == nil ||
+	if _, _, err := ResolveDockerAuth([]byte(helperOnly), "registry.example.com"); err == nil ||
 		!strings.Contains(err.Error(), "credential-helper-only") {
 		t.Fatalf("credential-helper-only entry should be rejected, got %v", err)
 	}
 	// Missing entry with no helpers and no unauthenticated fallback.
 	missing := `{"auths":{"https://quay.io":{"auth":"` + b64Auth("q", "p") + `"}}}`
-	if _, _, err := ResolveDockerAuth([]byte(missing), "registry.unibw.de"); err == nil ||
+	if _, _, err := ResolveDockerAuth([]byte(missing), "registry.example.com"); err == nil ||
 		!strings.Contains(err.Error(), "no basic-auth entry") {
 		t.Fatalf("missing entry should be rejected without unauthenticated fallback, got %v", err)
 	}
@@ -145,7 +145,7 @@ func TestValidateRegistrySecret(t *testing.T) {
 	valid := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: registryAuthSecretName, Namespace: "ns"},
 		Type:       registryAuthSecretType,
-		Data:       map[string][]byte{dockerConfigSecretKey: []byte(`{"auths":{"https://registry.unibw.de":{"auth":"` + b64Auth("u", "p") + `"}}}`)},
+		Data:       map[string][]byte{dockerConfigSecretKey: []byte(`{"auths":{"https://registry.example.com":{"auth":"` + b64Auth("u", "p") + `"}}}`)},
 	}
 	if _, err := ValidateRegistrySecret(valid); err != nil {
 		t.Fatalf("valid secret rejected: %v", err)
@@ -252,7 +252,7 @@ func TestValidateDatabaseSpec(t *testing.T) {
 	// A baseline valid image-form spec; variants override individual fields.
 	base := func() experimentalpha4.DatabaseSpec {
 		return experimentalpha4.DatabaseSpec{
-			Image:  "registry.unibw.de/i31bdase/cbse-test/db:latest",
+			Image:  "registry.example.com/i31bdase/cbse-test/db:latest",
 			DBName: "d", User: "u", Password: "p", Port: 5432,
 		}
 	}
