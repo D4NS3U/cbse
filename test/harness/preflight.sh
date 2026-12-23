@@ -39,18 +39,24 @@
 #              bin/helm-v3.18.4 under the repository root.
 #   HELM_VERSION (default v3.18.4) required helm version for the helm
 #              installer.
-#   CBSE_EXPECTED_APISERVER (default https://192.168.101.245:6443) required
-#              API server; a mismatch aborts to protect the wrong cluster.
+#   CBSE_EXPECTED_APISERVER (required) expected API server endpoint;
+#              environment-provided, never defaulted in this repository. A
+#              mismatch aborts to protect the wrong cluster.
 #   CBSE_EXPECTED_CONTEXT   (default default) required current-context.
 #   CBSE_PULL_SECRET_NAME      (default cbse-registry-auth).
 #   CBSE_PULL_SECRET_NAMESPACE (default cbse-test-system).
-#   CBSE_REGISTRY          (default registry.unibw.de/i31bdase/cbse-test).
+#   CBSE_REGISTRY          (required) registry prefix; environment-provided,
+#              never defaulted in this repository.
 #   CBSE_REGISTRY_AUTH_FILE   required when building or when supplied; must be
 #              a non-empty Docker config with creds for the registry host.
 #   SKIP_BUILD=1  skip docker/registry checks and require pre-built digest
 #              images (OPERATOR_IMAGE, SM_IMAGE, EDS_IMAGE, TRANS_IMAGE,
 #              RUNNER_BASE_IMAGE, DETAIL_DB_IMAGE, PPS_IMAGE) instead.
-#   CBSE_HARBOR_API, CBSE_HARBOR_PROJECT, CBSE_RUNNER_REPO  Harbor defaults.
+#   CBSE_HARBOR_API (default derived from the registry host),
+#   CBSE_HARBOR_PROJECT (required when the Harbor artifact-list preflight
+#              runs; environment-provided, never defaulted), and
+#   CBSE_RUNNER_REPO (default cbse-test-runner) Harbor generated-runner
+#              inputs.
 #
 # Exit codes:
 #   0  all preflight checks passed.
@@ -67,7 +73,7 @@ set -euo pipefail
 
 kubectl_bin="${KUBECTL:?KUBECTL is required}"
 kubeconfig="${KUBECONFIG:?KUBECONFIG must point to the dedicated test-cluster config}"
-expected_server="${CBSE_EXPECTED_APISERVER:-https://192.168.101.245:6443}"
+expected_server="${CBSE_EXPECTED_APISERVER:?CBSE_EXPECTED_APISERVER is required (environment-provided; no default in this repository)}"
 expected_context="${CBSE_EXPECTED_CONTEXT:-default}"
 pull_secret_name="${CBSE_PULL_SECRET_NAME:-cbse-registry-auth}"
 pull_secret_namespace="${CBSE_PULL_SECRET_NAMESPACE:-cbse-test-system}"
@@ -202,7 +208,7 @@ done
 source "${root}/test/harness/image-lock.sh"
 load_image_lock "${lock_file}"
 
-registry="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}"
+registry="${CBSE_REGISTRY:?CBSE_REGISTRY is required (environment-provided; no default in this repository)}"
 registry_host="${registry%%/*}"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
@@ -259,9 +265,9 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
 fi
 
 # Built-in registry cleanup adapter: must exist and be executable. The adapter
-# targets only the generated-runner repository (i31bdase/cbse-test-runner) and
-# never the shared (cbse-test) or Detail DB (cbse-test/scenario-detail-database)
-# repositories.
+# targets only the generated-runner repository
+# (<harbor-project>/cbse-test-runner) and never the shared (cbse-test) or
+# Detail DB (cbse-test/scenario-detail-database) repositories.
 cleanup_adapter="${root}/test/harness/registry-cleanup.sh"
 [[ -x "${cleanup_adapter}" ]] || {
   echo "Built-in registry cleanup adapter is missing or not executable: ${cleanup_adapter}" >&2
@@ -275,11 +281,14 @@ cleanup_adapter="${root}/test/harness/registry-cleanup.sh"
 # registry host are available in the auth file; otherwise skip (e.g. a
 # synthetic harness self-test with unrelated credentials).
 harbor_api="${CBSE_HARBOR_API:-https://${registry_host}/api/v2.0}"
-harbor_project="${CBSE_HARBOR_PROJECT:-i31bdase}"
-runner_repo="${CBSE_RUNNER_REPO:-cbse-test-runner}"
 if [[ -n "${CBSE_REGISTRY_AUTH_FILE:-}" && -r "${CBSE_REGISTRY_AUTH_FILE}" ]]; then
   harbor_auth="$(jq -r --arg h "${registry_host}" '.auths[$h].auth // empty' "${CBSE_REGISTRY_AUTH_FILE}" 2>/dev/null || true)"
   if [[ -n "${harbor_auth}" ]]; then
+    # The generated-runner repository identity is only needed when the
+    # artifact-list preflight runs, so the project is required lazily; the
+    # repository name itself is a fixed structural identifier.
+    harbor_project="${CBSE_HARBOR_PROJECT:?CBSE_HARBOR_PROJECT is required for the Harbor artifact-list preflight (environment-provided; no default in this repository)}"
+    runner_repo="${CBSE_RUNNER_REPO:-cbse-test-runner}"
     list_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
       -H "Authorization: Basic ${harbor_auth}" \
       "${harbor_api}/projects/${harbor_project}/repositories/${runner_repo}/artifacts" || true)"

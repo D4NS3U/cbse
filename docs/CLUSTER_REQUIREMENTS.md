@@ -84,6 +84,7 @@ The mandatory smoke suite additionally requires:
 
 - At least one `Ready` node whose `kubernetes.io/arch` label is exactly `amd64` (the smoke image set is `linux/amd64` only). The node check does not inspect taints, allocatable capacity, or resource pressure.
 - A registry you control, reachable from the harness agent and the test nodes, configured through `CBSE_REGISTRY` (required, environment-provided, never defaulted in this repository) with a Docker configuration (`CBSE_REGISTRY_AUTH_FILE`) authorizing pull/push and artifact list/read/delete. Outside the smoke profile the deployment owner supplies the `cbse-registry-auth` `kubernetes.io/dockerconfigjson` Secret independently; CBSE fixes its name and validation, not a production account.
+- The test-cluster API server endpoint configured through `CBSE_EXPECTED_APISERVER` (required, environment-provided, never defaulted in this repository); the harness compares the kubeconfig's live cluster identity against it and refuses a different cluster before any mutation.
 
 ## Summary for the Helm chart
 

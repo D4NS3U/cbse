@@ -414,9 +414,11 @@ var _ = Describe("full-stack smoke", Ordered, func() {
 
 		// The runner container image must be the digest-pinned generated
 		// runner published to the configured runner repository (not a tag).
+		// The repository is environment-provided by the smoke harness
+		// (CBSE_RUNNER_REPOSITORY, no tracked default).
 		Expect(completedJob.Spec.Template.Spec.Containers).NotTo(BeEmpty())
 		runnerImage := completedJob.Spec.Template.Spec.Containers[0].Image
-		Expect(runnerImage).To(HavePrefix("registry.unibw.de/i31bdase/cbse-test-runner@sha256:"),
+		Expect(runnerImage).To(HavePrefix(requiredEnv("CBSE_RUNNER_REPOSITORY")+"@sha256:"),
 			"runner image must be a digest reference in the generated-runner repository; got %q", runnerImage)
 		Expect(strings.Contains(runnerImage, ":")).To(BeTrue())
 

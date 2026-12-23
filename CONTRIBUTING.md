@@ -33,7 +33,7 @@ The repository exposes one test contract (the normative statement lives in [AGEN
 | Tier | Command | When |
 |---|---|---|
 | Module tier (hermetic) | `make test-fast` | **Mandatory** for any Go, CRD, Dockerfile, or test-harness change — and a good default for any code change |
-| Cluster tier (smoke) | `make test-smoke` | Exists but is **environment-gated**: it requires a user-provided Kubernetes cluster and registry via `KUBECONFIG`, `CBSE_REGISTRY`, and `CBSE_REGISTRY_AUTH_FILE` (no repository defaults). Use it for changes to the operator reconciliation path, API/CRD, Scenario Manager Kubernetes/NATS/database integration, container images, or Kubernetes manifests |
+| Cluster tier (smoke) | `make test-smoke` | Exists but is **environment-gated**: it requires a user-provided Kubernetes cluster and registry via `KUBECONFIG`, `CBSE_REGISTRY`, `CBSE_EXPECTED_APISERVER`, `CBSE_RUNNER_REPOSITORY`, and `CBSE_REGISTRY_AUTH_FILE` (no repository defaults). Use it for changes to the operator reconciliation path, API/CRD, Scenario Manager Kubernetes/NATS/database integration, container images, or Kubernetes manifests |
 | None | — | Documentation-only changes need no test tier |
 
 Two working rules:

@@ -15,7 +15,8 @@
 
 # registry-cleanup.sh — annotation-verified generated-runner artifact cleanup.
 #
-# Targets ONLY the generated-runner repository (i31bdase/cbse-test-runner). It
+# Targets ONLY the generated-runner repository
+# (${CBSE_HARBOR_PROJECT}/cbse-test-runner). It
 # never deletes or prunes cbse-test, cbse-test/scenario-detail-database, or any
 # shared Operator/SM/Builder/base/PostgreSQL/EDS/Translator image. It uses only
 # the already-required curl and jq (no separate registry CLI or credential
@@ -39,8 +40,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-api_base="${CBSE_HARBOR_API:-https://registry.unibw.de/api/v2.0}"
-project="${CBSE_HARBOR_PROJECT:-i31bdase}"
+api_base="${CBSE_HARBOR_API:?CBSE_HARBOR_API is required (environment-provided; no default in this repository)}"
+project="${CBSE_HARBOR_PROJECT:?CBSE_HARBOR_PROJECT is required (environment-provided; no default in this repository)}"
 repo="${CBSE_RUNNER_REPO:-cbse-test-runner}"
 auth_file="${CBSE_REGISTRY_AUTH_FILE:?CBSE_REGISTRY_AUTH_FILE is required}"
 uid="${CBSE_EXPERIMENT_UID:?CBSE_EXPERIMENT_UID is required}"
