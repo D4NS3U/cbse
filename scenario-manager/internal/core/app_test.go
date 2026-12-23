@@ -16,13 +16,19 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/D4NS3U/cbse/scenario-manager/internal/config"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/runnerstart"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
 )
 
 // Env var name literals for the messaging template/stream-name checks (the
@@ -317,5 +323,183 @@ func TestRunScenarioManagerStartupFailureSkipsReadyTransition(t *testing.T) {
 	}
 	if strings.Contains(string(out), "Scenario Manager is ready") {
 		t.Fatal("ready log emitted although startup validation failed")
+	}
+}
+
+// ---- production scenario-observability wiring ----
+
+// TestEventRecordLoggerEmitsAllowlistedFields proves the production
+// scenario-observability logger formats one record as one process log line
+// carrying exactly the record's allowlisted fields: the event kind, the
+// scenario identity, the deterministic Job name, the repetition counts, the
+// stable outcome, the allowlisted failing step (fail records only), and the
+// bounded reason.
+func TestEventRecordLoggerEmitsAllowlistedFields(t *testing.T) {
+	previous := log.Writer()
+	sink := &orderedLogSink{events: &[]string{}}
+	log.SetOutput(sink)
+	defer log.SetOutput(previous)
+
+	eventRecordLogger{}.Log(eventlog.Record{
+		Event: eventlog.EventFail, Namespace: "ns-x", Experiment: "exp-x",
+		ScenarioID: 7, Attempt: 2, JobName: "simrun-abcdef1234-s7-a2",
+		RequestedReps: 4, Outcome: "forbidden",
+		Stage:  eventlog.StageConfigMapEnsure,
+		Reason: "injected short reason",
+	})
+	eventRecordLogger{}.Log(eventlog.Record{
+		Event: eventlog.EventCreate, Namespace: "ns-x", Experiment: "exp-x",
+		ScenarioID: 7, Attempt: 2, JobName: "simrun-abcdef1234-s7-a2",
+		RequestedReps: 4, Outcome: "created",
+	})
+
+	events := *sink.events
+	if len(events) != 2 {
+		t.Fatalf("events = %#v, want exactly 2 log lines", events)
+	}
+	failLine, createLine := events[0], events[1]
+	for _, want := range []string{
+		"event=fail", "namespace=ns-x", "experiment=exp-x", "scenario_id=7", "attempt=2",
+		"job=simrun-abcdef1234-s7-a2", "requested_reps=4", "outcome=forbidden",
+		"stage=configmap-ensure", "reason=injected short reason",
+	} {
+		if !strings.Contains(failLine, want) {
+			t.Errorf("fail line %q missing %q", failLine, want)
+		}
+	}
+	for _, want := range []string{"event=create", "outcome=created"} {
+		if !strings.Contains(createLine, want) {
+			t.Errorf("create line %q missing %q", createLine, want)
+		}
+	}
+	// Non-fail records carry no failing step.
+	if !strings.Contains(createLine, "stage= reason=") {
+		t.Errorf("create line %q, want an empty stage and reason", createLine)
+	}
+}
+
+// attachProbeStore is the minimal runnerstart.Store for the logger-attachment
+// test: one StartingRunners scenario with a loadable projection and working
+// guarded transitions.
+type attachProbeStore struct {
+	mu         sync.Mutex
+	id         int
+	starting   bool
+	markFailed bool
+}
+
+func (s *attachProbeStore) ListStartingRunners(ctx context.Context) ([]int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.starting {
+		return nil, nil
+	}
+	return []int{s.id}, nil
+}
+
+func (s *attachProbeStore) LoadProjection(ctx context.Context, scenarioID int) (*runnerstart.Projection, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.starting {
+		return nil, nil
+	}
+	return &runnerstart.Projection{
+		ID: s.id, TranslationAttempt: 1, NumberOfReps: 4, Round: 1, RoundReps: 4,
+		ContainerImage:   "registry.example.com/cbse/runner@sha256:" + strings.Repeat("a", 64),
+		ProjectNamespace: "ns-x", ProjectName: "exp-x",
+	}, nil
+}
+
+func (s *attachProbeStore) MarkInProcessing(ctx context.Context, scenarioID int) (bool, error) {
+	return false, nil
+}
+
+func (s *attachProbeStore) MarkFailed(ctx context.Context, scenarioID int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.starting {
+		return false, nil
+	}
+	s.starting = false
+	s.markFailed = true
+	return true, nil
+}
+
+// attachProbeAdapter is the minimal scheduler.RunnerStartAdapter returning one
+// fixed permanent runner-start failure with the allowlisted failing step.
+type attachProbeAdapter struct {
+	res scheduler.RunnerStartResult
+}
+
+func (a attachProbeAdapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) scheduler.RunnerStartResult {
+	return a.res
+}
+
+func (a attachProbeAdapter) DeleteCreated(ctx context.Context, namespace, name, createdUID string) error {
+	return nil
+}
+
+// TestRunnerStartLoggerAttachmentEmitsFailingStage verifies the production
+// logger attachment path as practical: the same logger type the production
+// composition attaches is wired to a real runner-start scheduler via SetLogger
+// before Start, and an injected permanent failure reaches the process log as
+// the sanitized failing step while the existing state behavior is preserved
+// (the guarded MarkFailed applies and the scenario leaves StartingRunners).
+func TestRunnerStartLoggerAttachmentEmitsFailingStage(t *testing.T) {
+	previous := log.Writer()
+	sink := &orderedLogSink{events: &[]string{}}
+	log.SetOutput(sink)
+	defer log.SetOutput(previous)
+
+	store := &attachProbeStore{id: 3, starting: true}
+	adapter := attachProbeAdapter{res: scheduler.RunnerStartResult{
+		Outcome: scheduler.RunnerStartForbidden,
+		JobName: "simrun-1234abcd5678-s3-a1",
+		Stage:   eventlog.StageConfigMapEnsure,
+		Err:     errors.New("injected configmap ensure forbidden"),
+	}}
+	s, err := runnerstart.NewScheduler(store, adapter, runnerstart.Config{Workers: 1})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	// The same attachment the production composition performs: SetLogger
+	// before Start.
+	s.SetLogger(eventRecordLogger{})
+	s.Start()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var failed bool
+	for {
+		store.mu.Lock()
+		failed = store.markFailed
+		store.mu.Unlock()
+		if failed || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !failed {
+		t.Fatal("injected permanent failure did not apply the guarded MarkFailed")
+	}
+
+	// Join the scheduler before reading the captured log: the shutdown join
+	// guarantees no worker can still be writing a record, giving this read a
+	// happens-before edge against every emission.
+	if err := s.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	var line string
+	for _, e := range *sink.events {
+		if strings.Contains(e, "stage=configmap-ensure") {
+			line = e
+		}
+	}
+	if line == "" {
+		t.Fatalf("events = %#v, want the fail record line with the sanitized failing step", *sink.events)
+	}
+	for _, want := range []string{"event=fail", "scenario_id=3", "outcome=forbidden", "stage=configmap-ensure"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("line %q missing %q", line, want)
+		}
 	}
 }

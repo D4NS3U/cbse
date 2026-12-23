@@ -110,6 +110,29 @@ func ClaimScenarioForTranslation(ctx context.Context, store Store, scenarioID in
 	return claimed, nil
 }
 
+// LoadScenarioRecipeInfo loads the persisted recipe_info of one scenario row
+// (the reference recipe locator the EDS published, including the requested
+// artifact output mode). It is the ready workflow's read of the REQUESTED
+// mode: the mode is never inferred from the returned artifacts or by
+// comparing image digests. A nil result with nil error means the row is
+// absent (the ready is poison: ACK, no mutation); a nil recipe_info with a
+// found row is the legacy pre-mode state (the caller resolves it to the
+// image default).
+func LoadScenarioRecipeInfo(ctx context.Context, db DB, scenarioID int) ([]byte, bool, error) {
+	if scenarioID <= 0 {
+		return nil, false, errPositiveID
+	}
+	var recipeInfo []byte
+	err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT recipe_info FROM %s WHERE id = $1`, ScenarioStatusTable()), scenarioID).Scan(&recipeInfo)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("load recipe info for scenario %d: %w", scenarioID, err)
+	}
+	return recipeInfo, true, nil
+}
+
 // MarkTranslationPublishStarted records that the owning worker is about to
 // call NATS publication for the exact Scheduled attempt. It sets
 // translation_publish_started_at = NOW() only for the exact Scheduled attempt

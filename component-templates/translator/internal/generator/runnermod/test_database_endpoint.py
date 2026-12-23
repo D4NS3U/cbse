@@ -21,13 +21,13 @@ normalized addresses, stable A/AAAA ordering and de-duplication, one shared
 deadline, fallback choice, fresh DNS resolution, no re-resolution of an
 established connection, and separate host/port driver values.
 
-Run with: ``python3 -m database_endpoint.test_dispatcher`` from the runnermod
+Run with: ``python3 -m unittest test_database_endpoint`` from the runnermod
 directory.
 """
 
 import unittest
-from . import dispatcher
-from . import RESOLUTION_DEADLINE_SECONDS
+import database_endpoint as dispatcher
+from database_endpoint import RESOLUTION_DEADLINE_SECONDS
 
 
 def ip(s):

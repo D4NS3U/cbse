@@ -21,6 +21,45 @@ func TestNopLoggerDiscards(t *testing.T) {
 	// Nothing to assert; the point is it does not panic or record.
 }
 
+// TestStageValuesAreAllowlistedAndStable pins the failing-step vocabulary: the
+// stage is a fixed allowlist of kebab-case diagnostic names, distinct and
+// stable, so a terminal fail record's Stage is a structured class, never a
+// free-form error string.
+func TestStageValuesAreAllowlistedAndStable(t *testing.T) {
+	stages := []string{StageProjection, StageAdmission, StageJobBuild, StageConfigMapEnsure, StageJobCreate}
+	seen := make(map[string]struct{}, len(stages))
+	for _, s := range stages {
+		if s == "" {
+			t.Fatal("stage value is empty")
+		}
+		if _, dup := seen[s]; dup {
+			t.Fatalf("duplicate stage value %q", s)
+		}
+		seen[s] = struct{}{}
+		for _, r := range s {
+			if !((r >= 'a' && r <= 'z') || r == '-') {
+				t.Fatalf("stage %q is not kebab-case vocabulary", s)
+			}
+		}
+	}
+	// The allowlist is exactly the documented set.
+	want := map[string]struct{}{
+		"projection":       {},
+		"admission":        {},
+		"job-build":        {},
+		"configmap-ensure": {},
+		"job-create":       {},
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("stage allowlist = %v, want %v", seen, want)
+	}
+	for s := range seen {
+		if _, ok := want[s]; !ok {
+			t.Fatalf("unexpected stage value %q", s)
+		}
+	}
+}
+
 func TestRecorderCapturesAndCopies(t *testing.T) {
 	var r Recorder
 	r.Log(Record{Event: EventCreate, ScenarioID: 1, JobName: "j-1"})

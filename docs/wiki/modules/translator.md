@@ -42,12 +42,13 @@ sequenceDiagram
 
 The sequence in `Translator.handle` (`internal/translator/translator.go`) for one delivery of a request with usable identity:
 
-1. **Retained marker**: if `ready-outcome.json` exists in the attempt workspace and validates against the current (UID, scenario, attempt, ready subject), the exact ready message is republished from the marker without regeneration. An invalid retained marker is discarded and the build input removed.
-2. **Registry tag recovery**: if no marker exists, the deterministic tag `<repository>:runner-<uid12>-s<scenario-id>-a<attempt>` is resolved through `registry.VerifyAndResolve`. A resolved, annotation-verified tag becomes a success marker (the "success-marker-loss" path). A clean `ErrNotFound` proceeds to generation; any other resolution failure is a confirmed empty-image outcome with failure class `digest_resolution`.
-3. **Generate**: the stale `runner/` directory and `Dockerfile` are removed, then `Generator.Generate` runs under the in-progress-ack loop.
-4. **Build and push**: the attempt directory is submitted as both Dockerfile and build context to BuildKit, pushed to the deterministic tag with the framework-owned OCI manifest annotations.
-5. **Verify**: the tag is resolved over the registry HTTP API and the normalized repository plus all three identity annotations must exactly match the current request.
-6. **Finish**: the success marker is written, the ready message (digest reference `<repository>@sha256:...`) is published with JetStream confirmation *before* the request is acknowledged, and the attempt workspace is removed.
+1. **Retained marker**: if `ready-outcome.json` exists in the attempt workspace and validates against the current (UID, scenario, attempt, ready subject, mode), the exact ready message is republished from the marker without regeneration — for the map-bearing modes the marker carries the accepted file data, so the republish is byte-identical to the original ready. An invalid retained marker is discarded and the build input removed.
+2. **Mode resolution**: the recipe's `artifact_mode` (an omitted field is the legacy image default) branches the workflow before any registry lookup or build — `configmap` proceeds to the map-only path (no BuildKit, no push, no generated-image lookup of any kind); `image` and `both` continue the image-bearing flow below.
+3. **Registry tag recovery** (image and both only): if no marker exists, the deterministic tag `<repository>:runner-<uid12>-s<scenario-id>-a<attempt>` is resolved through `registry.VerifyAndResolve`. A resolved, annotation-verified tag becomes a success marker (the "success-marker-loss" path — for both mode the map files are read from the attempt workspace and validated against the recovered digest; a mismatch is rejected rather than paired with missing or changed map files). A clean `ErrNotFound` proceeds to generation; any other resolution failure is a confirmed empty-image outcome with failure class `digest_resolution`.
+4. **Generate**: the stale `runner/` directory and `Dockerfile` (or, for the map-bearing modes, the stale map under `configmap/`) are removed, then `Generator.Generate` runs under the in-progress-ack loop.
+5. **Build and push** (image and both): the attempt directory is submitted as both Dockerfile and build context to BuildKit, pushed to the deterministic tag with the framework-owned OCI manifest annotations.
+6. **Verify** (image and both): the tag is resolved over the registry HTTP API and the normalized repository plus all three identity annotations must exactly match the current request.
+7. **Finish**: the success marker is written (carrying the tag/digest and, for the map-bearing modes, the accepted file data), the ready message is published with JetStream confirmation *before* the request is acknowledged — the image-only ready keeps the exact two-field legacy shape, the map-only ready carries an empty `container_image` plus the flat `configmap` object, and the both-mode ready carries both — and the attempt workspace is removed.
 
 ## NATS request/publish surface
 
@@ -70,27 +71,65 @@ A request that fails strict decoding or carries a non-positive `id` or `translat
 
 **Ready subject**: derived per scenario as `cbse.<namespace>.<project>.trans.<scenario-id>.ready`; the framework accepts only the canonical template `cbse.{namespace}.{project}.trans.{scenario_id}.ready` at startup so it can never publish outside the injected namespace or project.
 
-**Ready payload** (two fields, always published with PubAck before the request ACK): `{"translation_attempt": <positive int>, "container_image": "<repository>@sha256:..."}`.
+**Ready payload** (always published with PubAck before the request ACK): `translation_attempt` (positive int) and `container_image` (digest reference `<repository>@sha256:...`), plus — for the accepted file-data modes — the flat `configmap` object of UTF-8 filename to text:
+
+```json
+{"translation_attempt": 1, "container_image": "<repository>@sha256:..."}
+{"translation_attempt": 1, "container_image": "", "configmap": {"<filename>": "<text>", "...": "..."}}
+```
+
+The `configmap` field is `omitempty`: the image-only ready keeps the exact two-field legacy shape byte-identical to the pre-map contract, and a map-only ready carries an **empty** `container_image` (the effective runner image is the experiment base digest resolved by the Scenario Manager, never a Translator-produced artifact).
 
 On an empty-image failure the `container_image` is the empty string; the empty image is only ever published after an empty-failure outcome marker. During long operations the framework sends 30-second in-progress acknowledgements (`messaging.InProgressInterval`) so the server does not redeliver under the two-minute `AckWait`; a failed in-progress acknowledgement cancels the operation and leaves the request unacknowledged. NATS transport or ready-publication failures leave the request unacknowledged and retryable; they never manufacture an empty result.
+
+## Artifact output modes
+
+The reference generator resolves the recipe's artifact output mode from
+`recipe_info.artifact_mode` (an omitted field is the legacy `image` default;
+an explicit null, a non-string value, and an unknown string are rejected —
+an invalid value is never a default) and generates the mode-specific input:
+
+| Mode | Generated input | Registry work | Effective runner (SM) |
+| --- | --- | --- | --- |
+| `image` | complete build context (runner modules, baked `scenario.json`, baked `resultdb.json`, `Dockerfile`) | build, push, verify | the generated digest; no artifact volume or mount |
+| `configmap` | the flat map files under `configmap/` (entrypoint, required local modules, `scenario.json`) — no build context, no Result DB connection material | none | the exact experiment base digest with the map mounted at `/opt/cbse/config` and the injected entrypoint `python3 /opt/cbse/config/main.py` |
+| `both` | the build context **without a baked `scenario.json`** (the generated image reads the mounted `scenario.json`; no competing baked copy) plus the flat map (`scenario.json` only) | build, push, verify | the generated digest with the map mounted at `/opt/cbse/config` |
+
+The accepted file data is validated against the accepted file-data contract:
+a nonempty flat map of UTF-8 filenames to text, safe keys (within the 253-byte
+length bound, no path separators, traversal names, NUL, or control
+characters), NUL-free valid-UTF-8 values, and a total decoded size (all
+filenames plus contents) within the inclusive 524,288-byte (512 KiB) ceiling.
+The complete ready message as serialized on the wire is bounded
+independently by the 1,048,576-byte (1 MiB) canonical envelope limit, refined
+downward by a lower configured broker/stream limit. An oversized outcome is
+rejected with a size-only diagnostic (failure class `ready_envelope`); the
+framework never switches artifact modes as a fallback.
+
+The credential boundary: the map data never carries Result DB connection
+material or registry material — the connection reaches the runner through the
+mounted experiment Secret (`/resultdb-connection`); the image-bearing modes
+keep the trusted-prototype assumption that the generated image contains the
+baked Result DB credentials (`runner/resultdb.json`, `0600`).
 
 ## Per-attempt workspace and outcome marker
 
 The framework owns a pod-local workspace rooted at `/workspace` (`internal/workspace/workspace.go`). Each attempt lives at `/workspace/scenario-<scenario-id>/attempt-<translation-attempt>/` containing:
 
-- `runner/` — the generated build context (Python modules + `scenario.json` + `resultdb.json`),
-- `Dockerfile` — generated: `FROM <baseimage digest>`, `COPY runner/`, `USER 1000:1000`, the model entrypoint,
+- `runner/` — the generated build context for the image-bearing modes (Python modules + `scenario.json` + `resultdb.json` for image; the same without the baked `scenario.json` for both),
+- `configmap/` — the accepted flat file data for the map-bearing modes (the exact bytes published as the ready's `configmap` object),
+- `Dockerfile` — generated for the image-bearing modes: `FROM <baseimage digest>`, `COPY runner/`, `USER 1000:1000`, the model entrypoint,
 - `ready-outcome.json` — the single credential-free durable outcome marker.
 
-`ready-outcome.json` (`workspace.Marker`) contains `outcome` (`success` | `empty_failure`), `scenario_id`, `translation_attempt`, `ready_subject`, and the full `experiment_uid`. A success additionally carries the deterministic `tag` and `digest`; an empty failure carries `empty_image: true` and a short non-sensitive `failure_class` (`generator`, `build`, or `digest_resolution`). The file is written to `.ready-outcome.json.tmp` in the same directory and renamed over the marker, so a crash never leaves a partial marker. A valid marker is authoritative for its attempt: it is what makes the marker-reuse path skip regeneration entirely. The attempt workspace is retained until ready publication and server-confirmed ACK both succeed, then removed.
+`ready-outcome.json` (`workspace.Marker`) contains `outcome` (`success` | `empty_failure`), `scenario_id`, `translation_attempt`, `ready_subject`, and the full `experiment_uid`; a success additionally carries the artifact `mode`, and for the image-bearing modes the deterministic `tag` and `digest`, and for the map-bearing modes the exact accepted `configmap` file bytes (the marker-reuse republish is byte-identical to the original ready). An empty failure carries `empty_image: true` and a short non-sensitive `failure_class` (`generator`, `build`, `digest_resolution`, `artifact_recovery`, or `ready_envelope`). The file is written to `.ready-outcome.json.tmp` in the same directory and renamed over the marker, so a crash never leaves a partial marker. A valid marker is authoritative for its attempt: it is what makes the marker-reuse path skip regeneration entirely. The attempt workspace is retained until ready publication and server-confirmed ACK both succeed, then removed.
 
 ## Generator: recipe validation and Detail DB lookup
 
 `ExampleGenerator.Generate` (`internal/generator/generator.go`) receives `GenerationInput` (scenario ID, translation attempt, raw `recipe_info`, `confidence_metric`, digest-pinned `BaseImage`, the attempt workspace path, and the `DetailDatabase` and `ResultDatabase` `dbconfig.DatabaseConfig` values). It:
 
-1. **Validates the recipe** (`ValidateRecipe`): `recipe_info` must be exactly one JSON object containing exactly one field, `parameterset_id`, a positive integer — missing, null, malformed, a non-object, an extra field, or a non-positive value is a permanent `RecipeError`.
+1. **Validates the recipe** (`ValidateRecipe`): `recipe_info` must be exactly one JSON object containing exactly one field, `parameterset_id`, a positive integer, plus — when present — an `artifact_mode` that is one of `image`, `configmap`, or `both` (an omitted field is the legacy image default; an explicit null, a non-string value, an unknown string, or any other extra field is a permanent `RecipeError`).
 2. **Looks up the parameters** through `detaildb.Lookup` against the Scenario Detail Database (never baking Detail DB credentials into the image).
-3. **Writes the build context** into `runner/`: the embedded runner modules, `scenario.json`, `resultdb.json`, and the top-level `Dockerfile`.
+3. **Writes the mode-specific input** into the attempt workspace: for `image`, the build context into `runner/` (the embedded runner modules, `scenario.json`, `resultdb.json`, and the top-level `Dockerfile`); for `configmap`, the flat map files under `configmap/` (no build context, no Result DB connection material); for `both`, the build context **without a baked `scenario.json`** plus the `scenario.json`-only map under `configmap/`.
 
 ### detaildb lookup contract
 
@@ -117,6 +156,8 @@ The real connector (`internal/detaildb/pgx_connector.go`) is pgx v5: it builds t
 - **`runner/scenario.json`** (0644): the scenario identity and looked-up parameters — `scenario_id`, `parameterset_id`, `arrival_rate`, `service_rate`, `run_duration`. These are baked parameters, not credentials, and the file carries no seed field (the runner's stream coordinates are SM-injected runtime variables; see [simulation-runner.md](simulation-runner.md) and the [reproducibility guide](../../REPRODUCIBILITY.md)).
 - **`runner/resultdb.json`** (0600): the Result DB connection — `host`, `port`, `dbname`, `user`, `password`. This is the documented trusted-prototype assumption that a generated image contains Result DB credentials; the framework never prints or annotates these values.
 - **`Dockerfile`**: `FROM <digest-pinned BaseImage>`, `WORKDIR /runner`, `COPY --chown=1000:1000 runner/ /runner/`, `USER 1000:1000`, `ENTRYPOINT ["python3", "/runner/main.py"]`. It copies only the generated files and baked Result DB configuration and does not reinstall dependencies, which the runner base image already carries.
+
+The mode varies this layout (see [Artifact output modes](#artifact-output-modes)): `both` writes the same build context **without the baked `runner/scenario.json`** (the generated image reads the mounted `scenario.json` — no competing baked copy) plus the `scenario.json`-only map under `configmap/`; `configmap` writes no build context at all, only the six map files under `configmap/` (`main.py`, `model.py`, `result.py`, `resultdb.py`, `database_endpoint.py`, `scenario.json` — the entrypoint and its required local modules plus the scenario) and performs no Result DB connection material of any kind.
 
 The generated image is described in [simulation-runner.md](simulation-runner.md).
 

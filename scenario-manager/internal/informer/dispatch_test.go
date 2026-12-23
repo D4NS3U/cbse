@@ -26,6 +26,7 @@ import (
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,9 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	}
 	if err := batchv1.AddToScheme(s); err != nil {
 		t.Fatalf("add batch/v1: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core/v1: %v", err)
 	}
 	return s
 }

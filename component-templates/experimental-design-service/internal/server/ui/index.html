@@ -79,10 +79,15 @@
     <input name="service_rate_id" type="number" min="5" step="1" title="service_rate entry id">
     <input name="run_duration_id" type="number" min="5" step="1" title="run_duration entry id">
     <input name="scenario_seed_id" type="number" min="5" step="1" title="scenario_seed entry id">
+    <select name="artifact_mode" title="artifact output mode (image only, ConfigMap only, or both)">
+      <option value="image">image</option>
+      <option value="configmap">configmap</option>
+      <option value="both">both</option>
+    </select>
     <button type="submit">Add recipe</button>
   </form>
   <table id="recipes-table">
-    <thead><tr><th>parameterset_id</th><th>arrival_rate_id</th><th>service_rate_id</th><th>run_duration_id</th><th>scenario_seed_id</th></tr></thead>
+    <thead><tr><th>parameterset_id</th><th>arrival_rate_id</th><th>service_rate_id</th><th>run_duration_id</th><th>scenario_seed_id</th><th>artifact_mode</th></tr></thead>
     <tbody></tbody>
   </table>
 </section>
@@ -195,7 +200,7 @@ async function refresh() {
     ? "last publish: " + f.last_publish.status + (f.last_publish.reason ? " (" + f.last_publish.reason + ")" : "")
     : "last publish: -";
   fillTable("entries-table", null, d.entries, (e) => [e.id, e.parameter, e.value]);
-  fillTable("recipes-table", null, d.recipes, (r) => [r.parameterset_id, r.arrival_rate_id, r.service_rate_id, r.run_duration_id, r.scenario_seed_id]);
+  fillTable("recipes-table", null, d.recipes, (r) => [r.parameterset_id, r.arrival_rate_id, r.service_rate_id, r.run_duration_id, r.scenario_seed_id, r.artifact_mode]);
   fillTable("scenarios-table", null, d.scenarios, (s) => [
     s.index, s.priority, s.number_of_reps, s.confidence_metric, s.parameterset_id,
     s.published ? "yes" : "no",
@@ -234,6 +239,7 @@ document.getElementById("recipe-form").onsubmit = async (ev) => {
       service_rate_id: Number(f.service_rate_id.value),
       run_duration_id: Number(f.run_duration_id.value),
       scenario_seed_id: Number(f.scenario_seed_id.value),
+      artifact_mode: f.artifact_mode.value,
     });
     status("recipe parameterset_id " + r.parameterset_id + " assigned", "ok");
     await refresh();

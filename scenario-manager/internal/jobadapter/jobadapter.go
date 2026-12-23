@@ -32,12 +32,14 @@ import (
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/effectivejob"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/lifecycle"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/registry"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -61,6 +63,8 @@ type k8sClient interface {
 	GetExperiment(ctx context.Context, namespace, name string) (*experimentalpha4.SimulationExperiment, error)
 	GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error)
 	GetServiceAccount(ctx context.Context, namespace, name string) (*corev1.ServiceAccount, error)
+	CreateConfigMap(ctx context.Context, configMap *corev1.ConfigMap) (*corev1.ConfigMap, error)
+	GetConfigMap(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error)
 	CreateJob(ctx context.Context, job *batchv1.Job) (*batchv1.Job, error)
 	GetJob(ctx context.Context, namespace, name string) (*batchv1.Job, error)
 	DeleteJob(ctx context.Context, namespace, name string, uid types.UID) error
@@ -76,54 +80,72 @@ type Adapter struct {
 // used by tests; production wiring uses NewControllerRuntimeAdapter.
 func NewAdapter(k8s k8sClient) *Adapter { return &Adapter{k8s: k8s} }
 
-// Start validates the live experiment and projection, builds the effective Job,
-// and creates or confirms the deterministic runner Job. See the
+// Start validates the live experiment and projection, builds the effective
+// Job, ensures the runner artifact ConfigMap (file-bearing modes) before any
+// Job creation, and creates or confirms the deterministic runner Job. See the
 // scheduler.RunnerStartAdapter contract for the outcome taxonomy.
 func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) scheduler.RunnerStartResult {
 	exp, outcome := a.admitLiveExperiment(ctx, req.Namespace, req.ExperimentName)
 	if outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 
-	// Revalidate the persisted runner digest and require its normalized
-	// repository to equal the live experiment's translator repository.
+	// Revalidate the persisted runner digest. For the image-only and combined
+	// outcomes the normalized repository must equal the live experiment's
+	// translator repository; for the ConfigMap-only outcome the effective
+	// digest is the exact experiment base digest and the
+	// generated-repository check does not apply to it (A1 settled contract).
 	if err := registry.ValidateDigestImage(req.ContainerImage); err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner image: %w", err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner image: %w", err))
 	}
-	repo, err := registry.RepositoryFromDigest(req.ContainerImage)
-	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner repository: %w", err))
-	}
-	if repo != exp.Spec.Translator.Repository {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("runner repository %q does not equal spec.translator.repository %q", repo, exp.Spec.Translator.Repository))
+	if req.ArtifactMode != scheduler.ArtifactModeConfigMap {
+		repo, err := registry.RepositoryFromDigest(req.ContainerImage)
+		if err != nil {
+			return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner repository: %w", err))
+		}
+		if repo != exp.Spec.Translator.Repository {
+			return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageProjection, fmt.Errorf("runner repository %q does not equal spec.translator.repository %q", repo, exp.Spec.Translator.Repository))
+		}
 	}
 
 	// Direct named GET + validation for the registry Secret.
 	secret, outcome := a.getRegistrySecret(ctx, req.Namespace)
 	if outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 	dockerconfigjson, err := registry.ValidateRegistrySecret(secret)
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, err)
 	}
 	authority, err := registry.RegistryAuthority(req.ContainerImage)
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, err)
 	}
 	if _, _, err := registry.ResolveDockerAuth(dockerconfigjson, authority); err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("registry auth for %s: %w", authority, err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageAdmission, fmt.Errorf("registry auth for %s: %w", authority, err))
 	}
 
 	// Direct named GET for the deterministic runner ServiceAccount.
 	if outcome := a.confirmServiceAccount(ctx, exp.UID, req.Namespace); outcome != admitOK {
+		if outcome.IsPermanent() {
+			return permanentRunnerStartResult(outcome, "", eventlog.StageAdmission, nil)
+		}
 		return runnerStartResult(outcome, "", "", nil)
 	}
 
 	// Build the effective Job from the Operator-validated template. The
 	// persisted seed coordinates and the round's cumulative offset are passed
 	// through unchanged; Build validates them non-negative and fails closed
-	// (ProjectionInvalid, no create call) on invalid values.
+	// (ProjectionInvalid, no create call) on invalid values. The accepted
+	// configmap data and artifact mode select the runner artifact ConfigMap
+	// volume/mount, the restricted Result DB Secret mount, and the map-only
+	// entrypoint.
 	job, err := effectivejob.Build(effectivejob.BuildRequest{
 		Experiment:         exp,
 		ScenarioID:         req.ScenarioID,
@@ -134,11 +156,26 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		RootSeed:           req.RootSeed,
 		ScenarioSeed:       req.ScenarioSeed,
 		ReplicationOffset:  req.ReplicationOffset,
+		ConfigMap:          req.ConfigMap,
+		ArtifactMode:       req.ArtifactMode,
 	})
 	if err != nil {
-		return runnerStartResult(scheduler.RunnerStartProjectionInvalid, "", "", fmt.Errorf("effective job: %w", err))
+		return permanentRunnerStartResult(scheduler.RunnerStartProjectionInvalid, "", eventlog.StageJobBuild, fmt.Errorf("effective job: %w", err))
 	}
 	jobName := job.Name
+
+	// Ensure the runner artifact ConfigMap (file-bearing modes only) BEFORE
+	// any Job creation: the deterministic, immutable, experiment-owned map is
+	// created or ownership/identity/content-verified, and a collision fails
+	// the scenario without adopting, patching, or deleting the foreign
+	// object. A crash between the map and Job creations reconciles here on
+	// the next attempt (AlreadyExists verification) and completes the
+	// original Job.
+	if len(req.ConfigMap) != 0 {
+		if outcome, err := a.ensureRunnerConfigMap(ctx, exp, req); outcome != admitOK {
+			return permanentRunnerStartResult(outcome, jobName, eventlog.StageConfigMapEnsure, err)
+		}
+	}
 
 	// Create the Job. A successful create is authoritative: the adapter
 	// retains only the returned UID for possible gate-race cleanup.
@@ -150,7 +187,7 @@ func (a *Adapter) Start(ctx context.Context, req scheduler.RunnerStartRequest) s
 		return a.confirmAlreadyExists(ctx, exp, jobName)
 	}
 	if apierrors.IsForbidden(err) {
-		return runnerStartResult(scheduler.RunnerStartForbidden, jobName, "", err)
+		return permanentRunnerStartResult(scheduler.RunnerStartForbidden, jobName, eventlog.StageJobCreate, err)
 	}
 	return runnerStartResult(scheduler.RunnerStartTransient, jobName, "", err)
 }
@@ -162,14 +199,62 @@ func (a *Adapter) confirmAlreadyExists(ctx context.Context, exp *experimentalpha
 	job, err := a.getJob(ctx, exp.Namespace, jobName)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			return runnerStartResult(scheduler.RunnerStartForbidden, jobName, "", err)
+			return permanentRunnerStartResult(scheduler.RunnerStartForbidden, jobName, eventlog.StageJobCreate, err)
 		}
 		return runnerStartResult(scheduler.RunnerStartTransient, jobName, "", err)
 	}
 	if verr := lifecycle.VerifyRunnerJob(job, exp); verr != nil {
-		return runnerStartResult(scheduler.RunnerStartCollision, jobName, "", verr)
+		return permanentRunnerStartResult(scheduler.RunnerStartCollision, jobName, eventlog.StageJobCreate, verr)
 	}
 	return runnerStartResult(scheduler.RunnerStartConfirmed, jobName, "", nil)
+}
+
+// ensureRunnerConfigMap creates the deterministic, immutable, experiment-owned
+// runner artifact ConfigMap from the accepted A1 file data, before any Job
+// referencing it is created. The map's identity derives from the experiment
+// UID, scenario id, and translation attempt — never from a round (wave), Job
+// name, or Pod index — so every later wave and replacement Pod reuses the
+// same map. On AlreadyExists the existing map is verified for the immutable
+// flag, the owner identity (namespace, deterministic name, reserved labels,
+// exact alpha4 controller owner reference), and the exact contents before it
+// is used; a mismatch is a Collision that is rejected without adopting,
+// patching, or deleting the other object. It returns admitOK when the map is
+// ensured (created or verified), or the failure outcome with a diagnostic.
+func (a *Adapter) ensureRunnerConfigMap(ctx context.Context, exp *experimentalpha4.SimulationExperiment, req scheduler.RunnerStartRequest) (scheduler.RunnerStartOutcome, error) {
+	name := lifecycle.RunnerConfigMapName(exp.UID, req.ScenarioID, req.TranslationAttempt)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            name,
+			Namespace:       exp.Namespace,
+			Labels:          lifecycle.RunnerConfigMapLabels(exp.Name, exp.UID, req.ScenarioID, req.TranslationAttempt),
+			OwnerReferences: []metav1.OwnerReference{lifecycle.ControllerOwnerReference(exp)},
+		},
+		Immutable: boolPtr(true),
+		Data:      req.ConfigMap,
+	}
+	if _, err := a.createConfigMap(ctx, cm); err == nil {
+		return admitOK, nil
+	} else if apierrors.IsForbidden(err) {
+		return scheduler.RunnerStartForbidden, fmt.Errorf("create runner configmap %s/%s: %w", exp.Namespace, name, err)
+	} else if !apierrors.IsAlreadyExists(err) {
+		return scheduler.RunnerStartTransient, fmt.Errorf("create runner configmap %s/%s: %w", exp.Namespace, name, err)
+	}
+
+	// AlreadyExists: verify the immutable flag, owner identity, and exact
+	// contents before use. Never adopt, patch, or delete the existing object.
+	existing, err := a.getConfigMap(ctx, exp.Namespace, name)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return scheduler.RunnerStartForbidden, fmt.Errorf("verify runner configmap %s/%s: %w", exp.Namespace, name, err)
+		}
+		// A concurrent deletion between create and get is a race: retry
+		// re-runs the ensure (recreate) on the next attempt.
+		return scheduler.RunnerStartTransient, fmt.Errorf("verify runner configmap %s/%s: %w", exp.Namespace, name, err)
+	}
+	if verr := lifecycle.VerifyRunnerConfigMap(existing, exp, req.ScenarioID, req.TranslationAttempt, req.ConfigMap); verr != nil {
+		return scheduler.RunnerStartCollision, verr
+	}
+	return admitOK, nil
 }
 
 // DeleteCreated deletes the Job at the deterministic namespace/name using the
@@ -343,6 +428,18 @@ func (a *Adapter) getJob(ctx context.Context, namespace, name string) (*batchv1.
 	return a.k8s.GetJob(cctx, namespace, name)
 }
 
+func (a *Adapter) createConfigMap(ctx context.Context, configMap *corev1.ConfigMap) (*corev1.ConfigMap, error) {
+	cctx, cancel := context.WithTimeout(ctx, opDeadline)
+	defer cancel()
+	return a.k8s.CreateConfigMap(cctx, configMap)
+}
+
+func (a *Adapter) getConfigMap(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	cctx, cancel := context.WithTimeout(ctx, opDeadline)
+	defer cancel()
+	return a.k8s.GetConfigMap(cctx, namespace, name)
+}
+
 // jobHasCondition reports whether the Job has the given condition type with
 // status True.
 func jobHasCondition(job *batchv1.Job, ct batchv1.JobConditionType) bool {
@@ -439,6 +536,16 @@ func canonicalPositive(s string) (int, bool) {
 func runnerStartResult(o scheduler.RunnerStartOutcome, name, uid string, err error) scheduler.RunnerStartResult {
 	return scheduler.RunnerStartResult{Outcome: o, JobName: name, CreatedJobUID: uid, Err: err}
 }
+
+// permanentRunnerStartResult builds a permanent-failure result carrying the
+// allowlisted failing step. stage is one of the eventlog Stage* values chosen
+// at the failing branch; it is never derived from err, and it stays empty on
+// every non-permanent outcome.
+func permanentRunnerStartResult(o scheduler.RunnerStartOutcome, name, stage string, err error) scheduler.RunnerStartResult {
+	return scheduler.RunnerStartResult{Outcome: o, JobName: name, Stage: stage, Err: err}
+}
+
+func boolPtr(b bool) *bool { return &b }
 
 // observationResult is a small constructor for clarity at return sites.
 func observationResult(o scheduler.ObservationOutcome, count int, jobName string, err error) scheduler.ObservationResult {

@@ -28,6 +28,21 @@ import (
 	"context"
 )
 
+// Accepted recipe artifact output modes carried from the runner-start
+// projection to the workload adapter. They mirror the A1 wire domain values
+// (communication.ArtifactMode*); the scheduler package stays transport-neutral
+// and does not import the communication package.
+const (
+	// ArtifactModeImage is the image-only outcome: no artifact ConfigMap.
+	ArtifactModeImage = "image"
+	// ArtifactModeConfigMap is the ConfigMap-only outcome: the base image
+	// entrypoint executes the mounted entrypoint.
+	ArtifactModeConfigMap = "configmap"
+	// ArtifactModeBoth is the combined outcome: generated image entrypoint
+	// plus the mounted input files.
+	ArtifactModeBoth = "both"
+)
+
 // RunnerStartRequest is the resource-neutral input for starting one scenario
 // attempt's runner Job. Core orchestration loads and validates the runner-start
 // projection (round reps in 1..100000, non-negative seed coordinates) before
@@ -68,6 +83,21 @@ type RunnerStartRequest struct {
 	// CBSE_REPLICATION_OFFSET coordinate and is never inferred from the round
 	// number, requested reps, names, or Job status.
 	ReplicationOffset int
+	// ConfigMap is the accepted A1 artifact file map (the persisted
+	// scenario_status.configmap data). Empty means the image-only outcome:
+	// the adapter materializes no artifact ConfigMap and the Job keeps its
+	// existing command and mounts. For either file-bearing mode the adapter
+	// ensures the deterministic, immutable, experiment-owned ConfigMap before
+	// any Job creation.
+	ConfigMap map[string]string
+	// ArtifactMode is the accepted recipe artifact output mode
+	// (ArtifactModeImage, ArtifactModeConfigMap, or ArtifactModeBoth). It
+	// selects the entrypoint contract (map-only invokes the base image
+	// entrypoint on the mounted entrypoint) and the image checks (the
+	// generated-repository check does not apply to the map-only base digest).
+	// It is never inferred from the digests or from the presence of
+	// ConfigMap.
+	ArtifactMode string
 }
 
 // RunnerStartOutcome classifies the result of a runner-start attempt.
@@ -160,6 +190,12 @@ type RunnerStartResult struct {
 	// CreatedJobUID is the UID Kubernetes assigned to the created Job. Set only
 	// for the Created outcome; empty otherwise.
 	CreatedJobUID string
+	// Stage is the adapter-reported allowlisted failing step for a permanent
+	// failure outcome (Collision, Forbidden, or ProjectionInvalid): one of the
+	// eventlog Stage* values, chosen at the failing branch and never derived
+	// from Err. Empty on Created, Confirmed, ExperimentTerminal, and
+	// Transient outcomes.
+	Stage string
 	// Err is the underlying error for Transient, Forbidden, and
 	// ProjectionInvalid outcomes. It is for diagnostics only and may be nil.
 	Err error

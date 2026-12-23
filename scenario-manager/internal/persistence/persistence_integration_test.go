@@ -382,6 +382,27 @@ func scenarioAttempts(t *testing.T, ctx context.Context, db DB, id int) int {
 	return a
 }
 
+func scenarioConfigMap(t *testing.T, ctx context.Context, db DB, id int) []byte {
+	t.Helper()
+	var cm []byte
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT configmap FROM %s WHERE id = $1`, ScenarioStatusTable()), id).Scan(&cm); err != nil {
+		t.Fatalf("select configmap: %v", err)
+	}
+	return cm
+}
+
+// unmarshalConfigMap decodes a stored configmap JSONB value (Postgres
+// normalizes JSONB whitespace on storage, so comparisons are semantic, never
+// byte-level).
+func unmarshalConfigMap(t *testing.T, b []byte) map[string]string {
+	t.Helper()
+	var m map[string]string
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal stored configmap %s: %v", b, err)
+	}
+	return m
+}
+
 func scenarioContainerImage(t *testing.T, ctx context.Context, db DB, id int) string {
 	t.Helper()
 	var image sql.NullString
@@ -464,7 +485,14 @@ func TestMarkScenarioStartingRunners(t *testing.T) {
 		t.Fatalf("published: %v", err)
 	}
 
-	ok, err := MarkScenarioStartingRunners(ctx, db, sID, "registry.example.com/runner@sha256:abc")
+	// An old attempt (a not-yet-published retry attempt 2) cannot advance the
+	// row even though it is still Scheduled for attempt 1: the transition is
+	// guarded by the EXACT translation attempt.
+	if ok, err := MarkScenarioStartingRunners(ctx, db, sID, 2, "registry.example.com/runner@sha256:abc", nil); err != nil || ok {
+		t.Fatalf("old-attempt MarkScenarioStartingRunners: ok=%v err=%v; want false nil", ok, err)
+	}
+
+	ok, err := MarkScenarioStartingRunners(ctx, db, sID, 1, "registry.example.com/runner@sha256:abc", []byte(`{"run.sh":"#!/bin/sh\necho run"}`))
 	if err != nil || !ok {
 		t.Fatalf("MarkScenarioStartingRunners: ok=%v err=%v", ok, err)
 	}
@@ -474,15 +502,25 @@ func TestMarkScenarioStartingRunners(t *testing.T) {
 	if got := scenarioContainerImage(t, ctx, db, sID); got != "registry.example.com/runner@sha256:abc" {
 		t.Fatalf("container_image = %q; want the digest", got)
 	}
+	if got := scenarioConfigMap(t, ctx, db, sID); got == nil {
+		t.Fatal("configmap = nil; want the accepted file data")
+	} else if m := unmarshalConfigMap(t, got); m["run.sh"] != "#!/bin/sh\necho run" {
+		t.Fatalf("configmap = %s; want the accepted file data", got)
+	}
 
 	// A second ready for the same scenario is a stale no-op: the row is no
-	// longer Scheduled, so the transition is a handled false.
-	ok2, err := MarkScenarioStartingRunners(ctx, db, sID, "registry.example.com/runner@sha256:def")
+	// longer Scheduled, so the transition is a handled false and the first
+	// accepted outcome (digest and configmap) is never replaced.
+	ok2, err := MarkScenarioStartingRunners(ctx, db, sID, 1, "registry.example.com/runner@sha256:def", []byte(`{"run.sh":"stale"}`))
 	if err != nil || ok2 {
 		t.Fatalf("second MarkScenarioStartingRunners: ok=%v err=%v; want false nil", ok2, err)
 	}
 	if got := scenarioContainerImage(t, ctx, db, sID); got != "registry.example.com/runner@sha256:abc" {
 		t.Fatalf("container_image changed on stale ready: %q", got)
+	}
+	got := scenarioConfigMap(t, ctx, db, sID)
+	if m := unmarshalConfigMap(t, got); m["run.sh"] != "#!/bin/sh\necho run" {
+		t.Fatalf("configmap changed on stale ready: %s", got)
 	}
 
 	// A Scheduled-but-unpublished scenario is NOT eligible: the ready handler
@@ -492,7 +530,7 @@ func TestMarkScenarioStartingRunners(t *testing.T) {
 		t.Fatalf("claim unpub: %v", err)
 	}
 	// Intentionally do NOT call MarkScenarioTranslationRequestPublished.
-	ok3, err := MarkScenarioStartingRunners(ctx, db, sUnpub, "registry.example.com/runner@sha256:xyz")
+	ok3, err := MarkScenarioStartingRunners(ctx, db, sUnpub, 1, "registry.example.com/runner@sha256:xyz", nil)
 	if err != nil || ok3 {
 		t.Fatalf("unpublished MarkScenarioStartingRunners: ok=%v err=%v; want false nil", ok3, err)
 	}
@@ -746,6 +784,94 @@ func TestEnsureSchemaRejectsMissingRoundColumns(t *testing.T) {
 	}
 	if !errors.Is(err, ErrSchemaIncompatible) {
 		t.Fatalf("EnsureSchema err = %v; want ErrSchemaIncompatible", err)
+	}
+}
+
+// scenarioStatusWithAllButConfigMapDDL is the full alpha4 scenario_status
+// shape minus the configmap column: the pre-artifact-contract table that the
+// fresh-install parity check must reject.
+const scenarioStatusWithAllButConfigMapDDL = `CREATE TABLE %s (
+		id SERIAL PRIMARY KEY,
+		project_id INTEGER NOT NULL REFERENCES %s(id) ON DELETE CASCADE,
+		state TEXT NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		priority INTEGER NOT NULL DEFAULT 0,
+		number_of_reps INTEGER NOT NULL DEFAULT 0,
+		number_of_computed_reps INTEGER NOT NULL DEFAULT 0,
+		translation_attempts INTEGER NOT NULL DEFAULT 0,
+		translation_publish_started_at TIMESTAMPTZ,
+		translation_request_published_at TIMESTAMPTZ,
+		recipe_info JSONB,
+		container_image TEXT,
+		confidence_metric DOUBLE PRECISION,
+		runner_round INTEGER NOT NULL DEFAULT 1,
+		round_reps INTEGER NOT NULL,
+		scenario_seed BIGINT NOT NULL CHECK (scenario_seed >= 0),
+		round_computed_reps INTEGER NOT NULL DEFAULT 0,
+		evaluation_attempts INTEGER NOT NULL DEFAULT 0,
+		evaluation_publish_started_at TIMESTAMPTZ,
+		evaluation_request_published_at TIMESTAMPTZ
+	)`
+
+// TestEnsureSchemaRejectsMissingConfigMapColumn proves the artifact-contract
+// parity check: a scenario_status missing the nullable configmap JSONB column
+// (or mis-typing it as TEXT) is incompatible, EnsureSchema fails startup with
+// ErrSchemaIncompatible, issues no ALTER and no destructive reset, and leaves
+// existing rows untouched.
+func TestEnsureSchemaRejectsMissingConfigMapColumn(t *testing.T) {
+	db, schema := openTestDB(t)
+	ctx := context.Background()
+
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE project (
+		id SERIAL PRIMARY KEY,
+		project_namespace TEXT NOT NULL,
+		project_name TEXT NOT NULL,
+		root_seed BIGINT NOT NULL,
+		CONSTRAINT %s_namespace_name_key UNIQUE (project_namespace, project_name)
+	)`, schema)); err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	// Pre-existing data that a rejected startup must not mutate.
+	makeTable := func(ddl string) {
+		t.Helper()
+		if _, err := db.Exec(fmt.Sprintf(ddl, ScenarioStatusTable(), "project")); err != nil {
+			t.Fatalf("create scenario_status: %v", err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (project_id, state, priority, number_of_reps, round_reps, scenario_seed) VALUES (1, 'Created', 0, 1, 1, 1001)`, ScenarioStatusTable())); err != nil {
+			t.Fatalf("seed row (needs project row): %v", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO project (project_namespace, project_name, root_seed) VALUES ('default', 'parity', 123456789)`); err != nil {
+		t.Fatalf("insert project row: %v", err)
+	}
+	makeTable(scenarioStatusWithAllButConfigMapDDL)
+
+	err := EnsureSchema(ctx, db)
+	if !errors.Is(err, ErrSchemaIncompatible) {
+		t.Fatalf("EnsureSchema err = %v; want ErrSchemaIncompatible for missing configmap column", err)
+	}
+	// No data mutation: the pre-existing row survives the rejected startup.
+	var rows int
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, ScenarioStatusTable())).Scan(&rows); err != nil {
+		t.Fatalf("count after rejection: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("rows after rejection = %d; want 1 (no destructive reset)", rows)
+	}
+
+	// Mis-typed configmap (TEXT instead of JSONB): also incompatible.
+	if _, err := db.Exec(fmt.Sprintf(`DROP TABLE %s`, ScenarioStatusTable())); err != nil {
+		t.Fatalf("drop: %v", err)
+	}
+	mismatched := strings.Replace(scenarioStatusWithAllButConfigMapDDL,
+		"confidence_metric DOUBLE PRECISION,",
+		"confidence_metric DOUBLE PRECISION,\n\t\tconfigmap TEXT,", 1)
+	makeTable(mismatched)
+	err = EnsureSchema(ctx, db)
+	if !errors.Is(err, ErrSchemaIncompatible) {
+		t.Fatalf("EnsureSchema err = %v; want ErrSchemaIncompatible for mis-typed configmap", err)
 	}
 }
 
@@ -1189,5 +1315,84 @@ func TestFinalizationMarkerLifecycle(t *testing.T) {
 	finalized, err = IsFinalized(ctx, db, "default", "fin-other")
 	if err != nil || !finalized {
 		t.Fatalf("IsFinalized unrelated project = (%v, %v); want (true, nil)", finalized, err)
+	}
+}
+
+// TestRunnerStartProjectionCarriesConfigMap proves the runner-start reload/read
+// projection exposes the accepted configmap file data (nil for a row that
+// stored SQL NULL) alongside the effective runner digest, the round
+// bookkeeping, and the two replication seeds.
+func TestRunnerStartProjectionCarriesConfigMap(t *testing.T) {
+	db, _ := openTestDB(t)
+	ctx := context.Background()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	pid, _ := RegisterProject(ctx, db, "default", "rstart", 123456789)
+
+	// Drive the scenario to StartingRunners with accepted file data.
+	sID, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `{"parameterset_id":5,"artifact_mode":"configmap"}`)
+	if _, err := ClaimScenarioForTranslation(ctx, NewStore(db), sID); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if _, err := MarkTranslationPublishStarted(ctx, db, sID, 1); err != nil {
+		t.Fatalf("publish started: %v", err)
+	}
+	if _, err := MarkScenarioTranslationRequestPublished(ctx, db, sID, 1); err != nil {
+		t.Fatalf("published: %v", err)
+	}
+	base := "registry.example.com/base/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if ok, err := MarkScenarioStartingRunners(ctx, db, sID, 1, base, []byte(`{"run.sh":"#!/bin/sh\necho run"}`)); err != nil || !ok {
+		t.Fatalf("MarkScenarioStartingRunners: ok=%v err=%v", ok, err)
+	}
+
+	pr, err := LoadRunnerStartProjection(ctx, db, sID)
+	if err != nil || pr == nil {
+		t.Fatalf("LoadRunnerStartProjection: pr=%+v err=%v", pr, err)
+	}
+	if pr.ID != sID || pr.TranslationAttempt != 1 || pr.ContainerImage != base {
+		t.Fatalf("projection identity/image = %+v; want id=%d attempt=1 base=%s", pr, sID, base)
+	}
+	if m := unmarshalConfigMap(t, pr.ConfigMap); m["run.sh"] != "#!/bin/sh\necho run" {
+		t.Fatalf("projection configmap = %s; want the accepted file data", pr.ConfigMap)
+	}
+	if pr.ProjectNamespace != "default" || pr.ProjectName != "rstart" {
+		t.Fatalf("projection identity = %s/%s; want default/rstart", pr.ProjectNamespace, pr.ProjectName)
+	}
+	if pr.RootSeed != 123456789 || pr.ScenarioSeed != helperScenarioSeed {
+		t.Fatalf("projection seeds = root=%d scenario=%d; want %d/%d", pr.RootSeed, pr.ScenarioSeed, int64(123456789), helperScenarioSeed)
+	}
+
+	// An image-only scenario (SQL NULL configmap) projects a nil ConfigMap.
+	sImg, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
+	if _, err := ClaimScenarioForTranslation(ctx, NewStore(db), sImg); err != nil {
+		t.Fatalf("claim image: %v", err)
+	}
+	if _, err := MarkTranslationPublishStarted(ctx, db, sImg, 1); err != nil {
+		t.Fatalf("publish started image: %v", err)
+	}
+	if _, err := MarkScenarioTranslationRequestPublished(ctx, db, sImg, 1); err != nil {
+		t.Fatalf("published image: %v", err)
+	}
+	img := "registry.example.com/proj/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if ok, err := MarkScenarioStartingRunners(ctx, db, sImg, 1, img, nil); err != nil || !ok {
+		t.Fatalf("MarkScenarioStartingRunners image: ok=%v err=%v", ok, err)
+	}
+	pr2, err := LoadRunnerStartProjection(ctx, db, sImg)
+	if err != nil || pr2 == nil {
+		t.Fatalf("LoadRunnerStartProjection image: pr=%+v err=%v", pr2, err)
+	}
+	if pr2.ConfigMap != nil {
+		t.Fatalf("image-only projection configmap = %s; want nil (SQL NULL)", pr2.ConfigMap)
+	}
+
+	// A scenario not in StartingRunners is not projected (stale).
+	sCreated, _ := insertScenario(ctx, db, pid, ScenarioStateCreated, `null`)
+	pr3, err := LoadRunnerStartProjection(ctx, db, sCreated)
+	if err != nil {
+		t.Fatalf("stale LoadRunnerStartProjection: err=%v", err)
+	}
+	if pr3 != nil {
+		t.Fatalf("Created scenario projected %+v; want nil (stale)", pr3)
 	}
 }

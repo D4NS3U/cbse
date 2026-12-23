@@ -79,7 +79,7 @@ retries, PubAck loss) surfaces as a **502**.
 | `GET /` | — | the embedded `ui/index.html` (served with `Content-Type: text/html; charset=utf-8` from the `embed.FS`, no templating) | thin Facade over the API: every button maps to exactly one endpoint, and the e2e drives the same API |
 | `GET /api/state` | — | `{design:{entries,recipes,scenarios}, flow:{saved,started,finalized,last_handshake?,last_publish?}, db_rows}` | `db_rows` is the full `simulation_parameters` view projection (all rows, baseline included); `scenarios` carry a zero-based `index` and a `published` flag |
 | `POST /api/entries` | `{parameter, value}` | `{id}` | value-domain check (`ValueDomain`), then assigns the next EDS id (below) and appends the in-memory entry |
-| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id}` | `{parameterset_id}` | all four FKs must reference entries **assigned in this process** (per parameter); assigns the next `parameterset_id` |
+| `POST /api/recipes` | `{arrival_rate_id, service_rate_id, run_duration_id, scenario_seed_id, artifact_mode?}` | `{parameterset_id}` | all four FKs must reference entries **assigned in this process** (per parameter); `artifact_mode` is the optional explicit artifact output mode (`"image"`, `"configmap"`, or `"both"`) — an omitted value is the legacy `image` default, while an explicit null, a non-string value, and an unknown string are refused with 400 (an invalid value is never a default); assigns the next `parameterset_id` |
 | `POST /api/scenarios` | `{priority, number_of_reps, confidence_metric, parameterset_id}` | `{index}` | guards: `priority > 0`, `number_of_reps` in 1..100000 (`wire.MinReps`/`MaxReps`), `confidence_metric` finite and > 0, `parameterset_id` must reference a recipe in this process |
 | `DELETE /api/scenarios/<index>` | — | `204 No Content` | removes an **unpublished** scenario; a published one is refused with 409 (it already exists in the Scenario Manager); unknown index is 404 |
 | `POST /api/save` | — | `{saved_entries, saved_recipes}` | the single-transaction save into the Detail DB (below) |
@@ -195,7 +195,10 @@ The finalization batch carries the **present empty array** and `final: true`:
 
 Each `ScenarioRecord` carries the per-scenario subset the EDS provides —
 `priority`, `number_of_reps`, `recipe_info.parameterset_id` (the Detail DB
-locator), the required integer `scenario_seed` (resolved from the saved
+locator) plus the optional `recipe_info.artifact_mode` (present only for
+explicit non-default modes — the `omitempty` field keeps the image-mode wire
+byte-identical to the pre-map contract), the required integer
+`scenario_seed` (resolved from the saved
 `simulation_parameters` view before publishing; `0..9223372036854775807`), and
 `confidence_metric` — and the Scenario Manager fills the remaining
 `scenario_status` columns on insert. Batch ids are process-scoped:
@@ -205,7 +208,10 @@ publication: `project` must exactly equal the identity's project (a mismatch is
 poison), and every record must satisfy `priority > 0`, `number_of_reps` in
 1..100000, `parameterset_id > 0`, a present in-range integer `scenario_seed`
 (a missing, null, string, fractional, negative, or out-of-range value is
-permanent batch validation failure), and `confidence_metric` finite and > 0.
+permanent batch validation failure), a `recipe_info.artifact_mode` that is
+absent or one of the three mode strings (a present invalid value is a
+permanent batch validation failure; the EDS never publishes a defaulted or
+coerced mode), and `confidence_metric` finite and > 0.
 Reusing the same scenario seed across scenarios is the explicit
 common-random-number mechanism (equal effective seeds at equal replication
 indices); see the [reproducibility guide](../../REPRODUCIBILITY.md#the-scenario-seed).
@@ -263,7 +269,8 @@ CREATE TABLE IF NOT EXISTS public.recipes (
     arrival_rate_id INTEGER NOT NULL REFERENCES public.arrival_rate(id),
     service_rate_id INTEGER NOT NULL REFERENCES public.service_rate(id),
     run_duration_id INTEGER NOT NULL REFERENCES public.run_duration(id),
-    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id)
+    scenario_seed_id BIGINT NOT NULL REFERENCES public.scenario_seed(id),
+    artifact_mode TEXT NOT NULL DEFAULT 'image' CHECK (artifact_mode IN ('image', 'configmap', 'both'))
 );
 CREATE OR REPLACE VIEW public.simulation_parameters AS
     SELECT r.parameterset_id, a.value AS arrival_rate, s.value AS service_rate,
@@ -306,7 +313,9 @@ run_duration_id, scenario_seed_id)` = `(1,1,1,1,1)`, `(2,2,2,2,2)`, `(3,3,3,3,3)
 
 A **recipe** is one `recipes` locator row: `parameterset_id` plus one FK per
 parameter (`arrival_rate_id`, `service_rate_id`, `run_duration_id`,
-`scenario_seed_id`) locating the entry rows a scenario resolves against. An
+`scenario_seed_id`) locating the entry rows a scenario resolves against, and
+the `artifact_mode` column (`TEXT NOT NULL DEFAULT 'image'`, constrained to
+the three-value domain) recording the recipe's artifact output mode. An
 **entry** is one row in one of the four per-parameter tables, addressed by its
 EDS-assigned id.
 
@@ -327,6 +336,36 @@ a Save persists rows, the DB-derived next id re-seeds the ceiling upward.
 Any write targeting ids 1–4 is refused with `ErrReservedID` ("ids 1–4 are the
 read-only reference baseline; the EDS id-space starts at 5").
 
+### Recipe artifact output modes
+
+The `artifact_mode` column selects how the Scenario Manager's accepted
+translation outcome materializes for the recipe's scenarios:
+
+- `"image"` (the default) — the Translator builds and pushes the generated
+  runner image; the runner Job carries no artifact mount.
+- `"configmap"` — the Translator publishes the accepted file data only
+  (no build, no push); the runner runs on the exact experiment base digest
+  with the files mounted.
+- `"both"` — the generated runner image **and** the accepted file data;
+  the generated image carries no competing baked scenario copy.
+
+The API resolves an omitted `artifact_mode` to `image` at recipe creation
+(the legacy wire shape is preserved exactly — the published
+`recipe_info.artifact_mode` field is `omitempty`, so an image-mode recipe
+serializes byte-identically to the pre-map contract). An explicit null, a
+non-string value, and an unknown string are a clean 400 refusal: an invalid
+value is never a default and the recipe is never created. The store refuses
+anything outside the three-value domain on save as well (`upsertRecipe`
+validates the resolved mode), and the wire validation at the Scenario
+Manager applies the same rule to the persisted `recipe_info`.
+
+The column is born with the `recipes` table from the `canonicalDDL` above:
+there is deliberately **no** `ALTER TABLE` migration for a pre-existing
+`recipes` table missing it (a pre-artifact-mode schema is the canonical
+incompatible storage — `validateRecipesTable` reports the missing column and
+the EDS fails startup rather than upgrading it). Fresh development installs
+only: the Detail DB is reinstalled with fresh storage.
+
 ### Save semantics (one transaction)
 
 `Save` pre-validates every write (parameter table, `ValueDomain`, id ≥ 5)
@@ -336,9 +375,9 @@ before opening the transaction, then in one `BEGIN ... COMMIT`:
   (id, value)` for new ids or `UPDATE ... SET value` for ids this process
   assigned (the live-locators ruling: a saved design's resolved values track
   its entries until the next save);
-- recipes: `upsertRecipe` — `INSERT (parameterset_id, ...)` for new
-  `parameterset_id`s or `UPDATE` of the four FK columns for ids this process
-  assigned.
+- recipes: `upsertRecipe` — `INSERT (parameterset_id, ..., artifact_mode)`
+  for new `parameterset_id`s or `UPDATE` of the four FK columns **and the
+  `artifact_mode` column** for ids this process assigned.
 
 `ValueDomain` mirrors the DDL CHECKs at the API: `arrival_rate`, `service_rate`,
 `run_duration` are positive integers; `scenario_seed` is an integer in

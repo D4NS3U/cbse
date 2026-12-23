@@ -26,14 +26,20 @@ import (
 
 // TestPythonRunnerConformance runs the embedded Python runner test suites:
 //
-//   - database_endpoint.test_dispatcher: the S05-A3 cross-client endpoint
-//     conformance suite (the generated runner leg).
+//   - test_database_endpoint: the S05-A3 cross-client endpoint conformance
+//     suite (the generated runner leg, now on the flat database_endpoint
+//     module that ships both baked and as ConfigMap data).
 //   - test_main, test_result, test_resultdb: pure-logic runner unit tests
-//     (entrypoint stream consumption and exact provenance, result-record
-//     fields, append-only Result DB SQL/transaction structure and shape
-//     verification) that run without simpy or psycopg.
+//     (entrypoint stream consumption and exact provenance across all three
+//     entrypoint variants, result-record fields, append-only Result DB
+//     SQL/transaction structure and shape verification) that run without
+//     simpy or psycopg.
 //   - test_model: the SimPy queue-horizon, no-completion, and PRNG tests, which
 //     skip when simpy is not installed.
+//   - test_runner_modes: the three-mode acceptance — the actual reference
+//     model executed in image-only, both, and ConfigMap-only mode from
+//     read-only mounted files with non-root semantics, skipped when simpy
+//     or a non-root process is unavailable.
 //
 // The suites run against the shipped modules written from the embed.FS, with
 // the D3 runner-base cbse_random source directory on PYTHONPATH so the
@@ -44,13 +50,19 @@ func TestPythonRunnerConformance(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available; skipping Python runner conformance")
 	}
-	// Guard: the shipped package must declare the 10-second shared deadline.
-	data, err := runnerFS.ReadFile("runnermod/database_endpoint/__init__.py")
+	// Guard: the shipped flat endpoint module must declare the 10-second
+	// shared deadline.
+	data, err := runnerFS.ReadFile("runnermod/database_endpoint.py")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(data), "RESOLUTION_DEADLINE_SECONDS = 10.0") {
-		t.Fatalf("embedded database_endpoint/__init__.py must declare RESOLUTION_DEADLINE_SECONDS = 10.0")
+		t.Fatalf("embedded database_endpoint.py must declare RESOLUTION_DEADLINE_SECONDS = 10.0")
+	}
+	// The old package layout must be gone: the accepted file data is a flat
+	// map of filename to text and cannot express a package directory.
+	if _, err := runnerFS.ReadFile("runnermod/database_endpoint/__init__.py"); err == nil {
+		t.Fatal("the database_endpoint package layout must not ship in the generated runner (flat module only)")
 	}
 
 	// The D3 runner-base source directory (component-templates/translator/
@@ -74,30 +86,28 @@ func TestPythonRunnerConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Guard: the shipped entrypoint consumes the base-image facade and the
-	// shipped context carries no private derivation module.
-	mainSrc, err := runnerFS.ReadFile("runnermod/main.py")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(mainSrc), "cbse_random.derive_stream()") ||
-		!strings.Contains(string(mainSrc), "random.Random(stream.effective_seed)") {
-		t.Fatalf("embedded main.py must consume the base-image cbse_random facade:\n%s", mainSrc)
+	// Guard: every shipped entrypoint template consumes the base-image
+	// facade and the shipped context carries no private derivation module.
+	for _, template := range []string{"main_baked.py", "main_mounted.py", "main_map.py"} {
+		mainSrc, err := runnerFS.ReadFile("runnermod/" + template)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(mainSrc), "cbse_random.derive_stream()") ||
+			!strings.Contains(string(mainSrc), "random.Random(stream.effective_seed)") {
+			t.Fatalf("embedded %s must consume the base-image cbse_random facade:\n%s", template, mainSrc)
+		}
 	}
 	if _, err := runnerFS.ReadFile("runnermod/seed.py"); err == nil {
 		t.Fatal("the transitional seed.py must not ship in the generated runner")
 	}
 
-	// 1. Dispatcher conformance (relative imports -> run as a module).
-	if out, err := runPython(t, dir, "python3", "-m", "database_endpoint.test_dispatcher"); err != nil {
-		t.Fatalf("dispatcher conformance failed: %v\n%s", err, out)
-	} else if !strings.Contains(out, "OK") {
-		t.Fatalf("dispatcher conformance did not report OK:\n%s", out)
-	}
-
-	// 2. Pure-logic + SimPy runner unit tests. test_model skips without simpy.
+	// Runner unit suites: endpoint conformance (flat module), entrypoints for
+	// all three modes, pure-logic result/DB tests, the SimPy model (skips
+	// without simpy), and the three-mode actual-model acceptance (skips
+	// without simpy or under root).
 	if out, err := runPython(t, dir, "python3", "-m", "unittest",
-		"test_main", "test_result", "test_resultdb", "test_model"); err != nil {
+		"test_database_endpoint", "test_main", "test_result", "test_resultdb", "test_model", "test_runner_modes"); err != nil {
 		t.Fatalf("runner unit tests failed: %v\n%s", err, out)
 	} else if !strings.Contains(out, "OK") {
 		t.Fatalf("runner unit tests did not report OK:\n%s", out)

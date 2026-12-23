@@ -17,11 +17,13 @@ package jobadapter
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
 	experimentalpha4 "github.com/D4NS3U/cbse/experiment-operator/api/alpha4"
+	"github.com/D4NS3U/cbse/scenario-manager/internal/eventlog"
 	"github.com/D4NS3U/cbse/scenario-manager/internal/scheduler"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -41,6 +43,10 @@ const (
 )
 
 var validDigest = "registry.example.com/cbse/runner@sha256:" + strings.Repeat("a", 64)
+
+// validBaseDigest is a digest in a DIFFERENT repository than repo, standing in
+// for spec.translator.baseimage (the ConfigMap-only effective digest).
+var validBaseDigest = "registry.example.com/cbse/runner-base@sha256:" + strings.Repeat("b", 64)
 
 func validDockerConfig() []byte {
 	return []byte(`{"auths":{"registry.example.com":{"username":"u","password":"p","auth":"dTpw"}}}`)
@@ -145,6 +151,11 @@ type fakeK8s struct {
 	getJobErr     error                                     // overrides GetJob (Forbidden, transport)
 	deleteErr     error
 	deleted       []string // names of DeleteJob calls that attempted
+
+	configMaps  map[string]*corev1.ConfigMap // pre-populated for the ensure AlreadyExists path
+	cmCreateErr error                        // returned by CreateConfigMap (AlreadyExists, Forbidden, transport)
+	cmGetErr    error                        // overrides GetConfigMap (Forbidden, transport)
+	cmCreated   []*corev1.ConfigMap          // specs submitted to CreateConfigMap, in order
 }
 
 func (f *fakeK8s) GetExperiment(ctx context.Context, namespace, name string) (*experimentalpha4.SimulationExperiment, error) {
@@ -184,6 +195,9 @@ func (f *fakeK8s) CreateJob(ctx context.Context, job *batchv1.Job) (*batchv1.Job
 	if f.jobs == nil {
 		f.jobs = map[string]*batchv1.Job{}
 	}
+	if _, exists := f.jobs[key]; exists {
+		return nil, apierrors.NewAlreadyExists(batchv1.Resource("jobs"), job.Name)
+	}
 	stored := job.DeepCopy()
 	if f.createdUID != "" {
 		stored.UID = types.UID(f.createdUID)
@@ -194,6 +208,38 @@ func (f *fakeK8s) CreateJob(ctx context.Context, job *batchv1.Job) (*batchv1.Job
 		resp = f.createMutator(resp)
 	}
 	return resp, nil
+}
+
+func (f *fakeK8s) CreateConfigMap(ctx context.Context, configMap *corev1.ConfigMap) (*corev1.ConfigMap, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cmCreateErr != nil {
+		return nil, f.cmCreateErr
+	}
+	if f.configMaps == nil {
+		f.configMaps = map[string]*corev1.ConfigMap{}
+	}
+	key := configMap.Namespace + "/" + configMap.Name
+	if _, exists := f.configMaps[key]; exists {
+		return nil, apierrors.NewAlreadyExists(corev1.Resource("configmaps"), configMap.Name)
+	}
+	stored := configMap.DeepCopy()
+	stored.UID = types.UID("cm-uid-" + configMap.Name)
+	f.configMaps[key] = stored
+	f.cmCreated = append(f.cmCreated, configMap.DeepCopy())
+	return stored.DeepCopy(), nil
+}
+
+func (f *fakeK8s) GetConfigMap(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cmGetErr != nil {
+		return nil, f.cmGetErr
+	}
+	if cm, ok := f.configMaps[namespace+"/"+name]; ok {
+		return cm.DeepCopy(), nil
+	}
+	return nil, apierrors.NewNotFound(corev1.Resource("configmaps"), name)
 }
 
 func (f *fakeK8s) GetJob(ctx context.Context, namespace, name string) (*batchv1.Job, error) {
@@ -1052,5 +1098,489 @@ func TestObserveRoundTwoCompleted(t *testing.T) {
 	}
 	if res.CompletedReps != 5 {
 		t.Fatalf("CompletedReps = %d, want 5 (round-2 full count)", res.CompletedReps)
+	}
+}
+
+// ---- A2: runner artifact ConfigMap ensure, verify, and outcomes ----
+
+func cmName(scenarioID, attempt int) string {
+	return "simcfg-" + uidPrefix + "-s" + intToStr(scenarioID) + "-a" + intToStr(attempt)
+}
+
+func ownedCM(scenarioID, attempt int, data map[string]string, immutable bool) *corev1.ConfigMap {
+	immutablePtr := immutable
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cmName(scenarioID, attempt),
+			Namespace: ns,
+			Labels: map[string]string{
+				"experiment.cbse.terministic.de/project":             expName,
+				"experiment.cbse.terministic.de/experiment-uid":      expUID,
+				"experiment.cbse.terministic.de/scenario-id":         intToStr(scenarioID),
+				"experiment.cbse.terministic.de/translation-attempt": intToStr(attempt),
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef()},
+		},
+		Immutable: &immutablePtr,
+		Data:      data,
+	}
+}
+
+func startFileReq(scenarioID, attempt, round, reps int, image, mode string, files map[string]string) scheduler.RunnerStartRequest {
+	req := startReq(scenarioID, attempt, round, reps, image)
+	req.ConfigMap = files
+	req.ArtifactMode = mode
+	return req
+}
+
+var testFiles = map[string]string{"main.py": "print('sim')\n", "scenario.json": `{"reps": 4}`}
+
+// TestStartFileBearingCreatesConfigMapBeforeJob proves the map-only first
+// create: the deterministic, immutable, experiment-owned ConfigMap is
+// submitted before any Job create, and the created Job references the same
+// map.
+func TestStartFileBearingCreatesConfigMapBeforeJob(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("outcome = %s, want created", res.Outcome)
+	}
+	if len(f.cmCreated) != 1 {
+		t.Fatalf("configmap creates = %d, want exactly 1 before the Job", len(f.cmCreated))
+	}
+	cm := f.cmCreated[0]
+	if cm.Name != cmName(7, 1) || cm.Namespace != ns {
+		t.Fatalf("configmap identity = %s/%s, want %s/%s", cm.Namespace, cm.Name, ns, cmName(7, 1))
+	}
+	if cm.Immutable == nil || !*cm.Immutable {
+		t.Fatalf("configmap immutable = %v, want true", cm.Immutable)
+	}
+	if len(cm.OwnerReferences) != 1 {
+		t.Fatalf("configmap ownerReferences len = %d, want 1", len(cm.OwnerReferences))
+	}
+	or := cm.OwnerReferences[0]
+	if or.UID != types.UID(expUID) || or.Name != expName || or.Controller == nil || !*or.Controller {
+		t.Fatalf("configmap owner ref = %+v, want exact alpha4 controller reference", or)
+	}
+	if cm.Labels["experiment.cbse.terministic.de/scenario-id"] != "7" || cm.Labels["experiment.cbse.terministic.de/translation-attempt"] != "1" {
+		t.Fatalf("configmap labels = %+v, want scenario/attempt identity", cm.Labels)
+	}
+	if !reflect.DeepEqual(cm.Data, testFiles) {
+		t.Fatalf("configmap data = %v, want the accepted file map", cm.Data)
+	}
+
+	// The created Job references the same deterministic map.
+	created := f.jobs[ns+"/"+jobName(7, 1, 1)]
+	if created == nil {
+		t.Fatal("created Job missing")
+	}
+	found := false
+	for _, v := range created.Spec.Template.Spec.Volumes {
+		if v.Name == "cbse-runner-config" && v.ConfigMap != nil && v.ConfigMap.Name == cmName(7, 1) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("created Job volumes = %+v, want the cbse-runner-config volume sourced from %s", created.Spec.Template.Spec.Volumes, cmName(7, 1))
+	}
+}
+
+// TestStartImageOnlyCreatesNoConfigMap proves the image-only outcome performs
+// no ConfigMap create and keeps the existing Job shape.
+func TestStartImageOnlyCreatesNoConfigMap(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startReq(7, 1, 1, 4, validDigest))
+	if res.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("outcome = %s, want created", res.Outcome)
+	}
+	if len(f.cmCreated) != 0 {
+		t.Fatalf("configmap creates = %d, want none for image-only", len(f.cmCreated))
+	}
+}
+
+// TestStartConfigMapRestartReconcileCompletesOriginalJob is the crash-between-
+// creates regression: the map exists (owned, immutable, exact contents) and
+// the Job is missing; reconciliation verifies the map instead of allocating a
+// second one and completes the original Job.
+func TestStartConfigMapRestartReconcileCompletesOriginalJob(t *testing.T) {
+	f := happyFake()
+	f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): ownedCM(7, 1, testFiles, true)}
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("outcome = %s, want created (original Job completed)", res.Outcome)
+	}
+	if len(f.cmCreated) != 0 {
+		t.Fatalf("second configmap create attempted (%d); the existing owned map must be verified, not reallocated", len(f.cmCreated))
+	}
+	if len(f.configMaps) != 1 {
+		t.Fatalf("configmap count = %d, want the single pre-existing map", len(f.configMaps))
+	}
+}
+
+// TestStartConfigMapDuplicateDeliveryConfirmed proves a full redelivery (map
+// and Job both present and owned) confirms without mutation.
+func TestStartConfigMapDuplicateDeliveryConfirmed(t *testing.T) {
+	f := happyFake()
+	f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): ownedCM(7, 1, testFiles, true)}
+	f.jobs = map[string]*batchv1.Job{ns + "/" + jobName(7, 1, 1): ownedJob(7, 1, 1)}
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartConfirmed {
+		t.Fatalf("outcome = %s, want confirmed", res.Outcome)
+	}
+	if len(f.cmCreated) != 0 || len(f.jobs) != 1 {
+		t.Fatalf("duplicate delivery mutated resources: cmCreated=%d jobs=%d", len(f.cmCreated), len(f.jobs))
+	}
+}
+
+// TestStartConfigMapForeignOwnerCollision proves an AlreadyExists map owned by
+// another experiment is rejected without adoption, patch, or delete.
+func TestStartConfigMapForeignOwnerCollision(t *testing.T) {
+	f := happyFake()
+	foreign := ownedCM(7, 1, testFiles, true)
+	foreign.OwnerReferences[0].UID = "different-uid"
+	f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): foreign}
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCollision {
+		t.Fatalf("outcome = %s, want collision", res.Outcome)
+	}
+	if len(f.jobs) != 0 {
+		t.Fatalf("Job created after a map collision: %v", f.jobs)
+	}
+	// The foreign object is untouched: not patched, not deleted.
+	got := f.configMaps[ns+"/"+cmName(7, 1)]
+	if got.OwnerReferences[0].UID != "different-uid" || !reflect.DeepEqual(got.Data, testFiles) {
+		t.Fatalf("foreign configmap mutated: %+v", got)
+	}
+}
+
+// TestStartConfigMapSameOwnerDifferentContentsCollision proves same-owner maps
+// with different contents are rejected (exact contents are part of the
+// identity verification).
+func TestStartConfigMapSameOwnerDifferentContentsCollision(t *testing.T) {
+	f := happyFake()
+	f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): ownedCM(7, 1, map[string]string{"main.py": "other()\n"}, true)}
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCollision {
+		t.Fatalf("outcome = %s, want collision", res.Outcome)
+	}
+	if len(f.jobs) != 0 {
+		t.Fatalf("Job created after a content mismatch")
+	}
+}
+
+// TestStartConfigMapNotImmutableCollision proves an existing map missing the
+// immutable flag is rejected.
+func TestStartConfigMapNotImmutableCollision(t *testing.T) {
+	f := happyFake()
+	f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): ownedCM(7, 1, testFiles, false)}
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCollision {
+		t.Fatalf("outcome = %s, want collision (non-immutable existing map)", res.Outcome)
+	}
+}
+
+// TestStartConfigMapForbiddenIsPermanent proves a 403 on the map create is a
+// permanent Forbidden startup failure with no Job create.
+func TestStartConfigMapForbiddenIsPermanent(t *testing.T) {
+	f := happyFake()
+	f.cmCreateErr = apierrors.NewForbidden(corev1.Resource("configmaps"), cmName(7, 1), errors.New("rbac"))
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartForbidden {
+		t.Fatalf("outcome = %s, want forbidden", res.Outcome)
+	}
+	if len(f.jobs) != 0 {
+		t.Fatalf("Job created after a forbidden map create")
+	}
+}
+
+// TestStartConfigMapTransientRetries proves an ordinary transport failure on
+// the map create is transient (no state change by the caller).
+func TestStartConfigMapTransientRetries(t *testing.T) {
+	f := happyFake()
+	f.cmCreateErr = errors.New("apiserver timeout")
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartTransient {
+		t.Fatalf("outcome = %s, want transient", res.Outcome)
+	}
+}
+
+// TestStartConfigMapModeSkipsRepositoryCheck proves the ConfigMap-only
+// effective digest (the exact base digest) is not subject to the
+// generated-repository check, while registry auth for its authority still
+// applies.
+func TestStartConfigMapModeSkipsRepositoryCheck(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	// validBaseDigest's repository (registry.example.com/cbse/runner-base)
+	// differs from spec.translator.repository; image/both modes would reject
+	// it, map-only must accept it.
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("outcome = %s (err %v), want created with the base digest", res.Outcome, res.Err)
+	}
+}
+
+// TestStartConfigMapModeRejectsInvalidDigest proves map-only still requires a
+// digest-shaped effective image.
+func TestStartConfigMapModeRejectsInvalidDigest(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, "registry.example.com/base:latest", scheduler.ArtifactModeConfigMap, testFiles))
+	if res.Outcome != scheduler.RunnerStartProjectionInvalid {
+		t.Fatalf("outcome = %s, want projection-invalid", res.Outcome)
+	}
+	if len(f.cmCreated) != 0 {
+		t.Fatalf("configmap created before digest validation")
+	}
+}
+
+// TestStartBothModeKeepsRepositoryCheck proves the combined outcome still
+// applies the generated-repository check to its digest.
+func TestStartBothModeKeepsRepositoryCheck(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	// validBaseDigest is not in spec.translator.repository: both mode must
+	// reject it exactly like image mode.
+	res := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeBoth, testFiles))
+	if res.Outcome != scheduler.RunnerStartProjectionInvalid {
+		t.Fatalf("outcome = %s, want projection-invalid (repository mismatch in both mode)", res.Outcome)
+	}
+}
+
+// TestStartConfigMapLaterWaveReusesSameMap proves a later round (wave) of the
+// same scenario/attempt reuses the single experiment-owned ConfigMap while
+// the Job identity (name) is round-scoped.
+func TestStartConfigMapLaterWaveReusesSameMap(t *testing.T) {
+	f := happyFake()
+	a := NewAdapter(f)
+
+	round1 := a.Start(context.Background(), startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if round1.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("round 1 outcome = %s, want created", round1.Outcome)
+	}
+	round2 := a.Start(context.Background(), startFileReq(7, 1, 2, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles))
+	if round2.Outcome != scheduler.RunnerStartCreated {
+		t.Fatalf("round 2 outcome = %s, want created (map verified, Job created)", round2.Outcome)
+	}
+	if len(f.cmCreated) != 1 {
+		t.Fatalf("configmap creates = %d, want exactly one across both waves", len(f.cmCreated))
+	}
+	j1 := f.jobs[ns+"/"+jobName(7, 1, 1)]
+	j2 := f.jobs[ns+"/"+jobName(7, 1, 2)]
+	if j1 == nil || j2 == nil {
+		t.Fatalf("expected both round Jobs, have %+v", f.jobs)
+	}
+	if j1.Name == j2.Name {
+		t.Fatalf("Job names collide across rounds: %q", j1.Name)
+	}
+	vol1 := configMapVolumeName(t, j1)
+	vol2 := configMapVolumeName(t, j2)
+	if vol1 != vol2 || vol1 != cmName(7, 1) {
+		t.Fatalf("wave ConfigMap sources = %q/%q, want the single %q", vol1, vol2, cmName(7, 1))
+	}
+}
+
+func configMapVolumeName(t *testing.T, job *batchv1.Job) string {
+	t.Helper()
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.Name == "cbse-runner-config" {
+			if v.ConfigMap == nil {
+				t.Fatalf("cbse-runner-config volume has no configmap source: %+v", v)
+			}
+			return v.ConfigMap.Name
+		}
+	}
+	t.Fatalf("created Job carries no cbse-runner-config volume: %+v", job.Spec.Template.Spec.Volumes)
+	return ""
+}
+
+// ---- sanitized failing-step diagnostics ----
+
+// TestStartPermanentOutcomeCarriesFailingStage proves each permanent adapter
+// failure branch reports its allowlisted failing step in the result's Stage:
+// the structured, fixed-vocabulary diagnostic the terminal fail record
+// carries, chosen at the failing branch and never derived from the error.
+func TestStartPermanentOutcomeCarriesFailingStage(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*fakeK8s)
+		req     scheduler.RunnerStartRequest
+		outcome scheduler.RunnerStartOutcome
+		stage   string
+	}{
+		{
+			name: "experiment forbidden",
+			mutate: func(f *fakeK8s) {
+				f.expErr = apierrors.NewForbidden(alpha4GR("simulationexperiments"), expName, errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "experiment missing",
+			mutate:  func(f *fakeK8s) { f.exp = nil },
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "registry secret missing",
+			mutate:  func(f *fakeK8s) { f.secret = nil },
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name: "registry secret forbidden",
+			mutate: func(f *fakeK8s) {
+				f.secretErr = apierrors.NewForbidden(corev1.Resource("secrets"), "cbse-registry-auth", errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name: "service account missing",
+			mutate: func(f *fakeK8s) {
+				f.saErr = apierrors.NewNotFound(corev1.Resource("serviceaccounts"), saName)
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageAdmission,
+		},
+		{
+			name:    "invalid digest",
+			req:     startReq(7, 1, 1, 4, "registry.example.com/runner:latest"),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageProjection,
+		},
+		{
+			name: "repository mismatch",
+			mutate: func(f *fakeK8s) {
+				f.exp = newExperiment("InProgress")
+				f.exp.Spec.Translator.Repository = "other.example.com/runner"
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageProjection,
+		},
+		{
+			name:    "reps out of range (effective job build)",
+			req:     startReq(7, 1, 1, 100001, ""),
+			outcome: scheduler.RunnerStartProjectionInvalid,
+			stage:   eventlog.StageJobBuild,
+		},
+		{
+			name: "configmap create forbidden",
+			mutate: func(f *fakeK8s) {
+				f.cmCreateErr = apierrors.NewForbidden(corev1.Resource("configmaps"), cmName(7, 1), errors.New("rbac"))
+			},
+			req:     startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageConfigMapEnsure,
+		},
+		{
+			name: "configmap verification collision",
+			mutate: func(f *fakeK8s) {
+				foreign := ownedCM(7, 1, testFiles, true)
+				foreign.OwnerReferences[0].UID = "different-uid"
+				f.configMaps = map[string]*corev1.ConfigMap{ns + "/" + cmName(7, 1): foreign}
+			},
+			req:     startFileReq(7, 1, 1, 4, validBaseDigest, scheduler.ArtifactModeConfigMap, testFiles),
+			outcome: scheduler.RunnerStartCollision,
+			stage:   eventlog.StageConfigMapEnsure,
+		},
+		{
+			name: "job create forbidden",
+			mutate: func(f *fakeK8s) {
+				f.createErr = apierrors.NewForbidden(batchv1.Resource("jobs"), jobName(7, 1, 1), errors.New("rbac"))
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartForbidden,
+			stage:   eventlog.StageJobCreate,
+		},
+		{
+			name: "job verification collision",
+			mutate: func(f *fakeK8s) {
+				wrong := ownedJob(7, 1, 1)
+				wrong.OwnerReferences[0].UID = "different-uid"
+				f.jobs = map[string]*batchv1.Job{ns + "/" + jobName(7, 1, 1): wrong}
+			},
+			req:     startReq(7, 1, 1, 4, ""),
+			outcome: scheduler.RunnerStartCollision,
+			stage:   eventlog.StageJobCreate,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := happyFake()
+			if tc.mutate != nil {
+				tc.mutate(f)
+			}
+			res := NewAdapter(f).Start(context.Background(), tc.req)
+			if res.Outcome != tc.outcome {
+				t.Fatalf("outcome = %s, want %s", res.Outcome, tc.outcome)
+			}
+			if res.Stage != tc.stage {
+				t.Fatalf("stage = %q, want %q", res.Stage, tc.stage)
+			}
+		})
+	}
+}
+
+// TestStartNonPermanentOutcomeCarriesNoStage proves the failing step is a
+// terminal-failure diagnostic only: success, transient, and experiment-terminal
+// outcomes carry an empty Stage.
+func TestStartNonPermanentOutcomeCarriesNoStage(t *testing.T) {
+	// Created.
+	f := happyFake()
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("created stage = %q, want empty", res.Stage)
+	}
+	// Confirmed (AlreadyExists recovery).
+	f = happyFake()
+	f.jobs = map[string]*batchv1.Job{ns + "/" + jobName(7, 1, 1): ownedJob(7, 1, 1)}
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("confirmed stage = %q, want empty", res.Stage)
+	}
+	// Transient: ordinary transport failure on the Job create.
+	f = happyFake()
+	f.createErr = errors.New("apiserver timeout")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("transient stage = %q, want empty", res.Stage)
+	}
+	// Transient admission: an unavailable (Pending) experiment.
+	f = happyFake()
+	f.exp = newExperiment("Pending")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("transient admission stage = %q, want empty", res.Stage)
+	}
+	// Experiment terminal.
+	f = happyFake()
+	f.exp = newExperiment("Finished")
+	if res := NewAdapter(f).Start(context.Background(), startReq(7, 1, 1, 4, "")); res.Stage != "" {
+		t.Fatalf("experiment-terminal stage = %q, want empty", res.Stage)
 	}
 }

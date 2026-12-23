@@ -16,6 +16,7 @@ package wire
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -324,5 +325,99 @@ func TestStrictDecodeRejections(t *testing.T) {
 	badStatus := []byte(`{"status":"wat"}`)
 	if _, err := DecodeBatchAck(badStatus); err == nil {
 		t.Fatalf("non-enum ack status must be rejected")
+	}
+}
+
+// TestRecipeInfoArtifactModeWire is the golden-JSON wire test for the recipe
+// locator: the legacy shape (parameterset_id only) decodes and re-marshals
+// byte-for-byte without the artifact_mode field, and a new EDS recipe emits
+// the mode explicitly.
+func TestRecipeInfoArtifactModeWire(t *testing.T) {
+	// Legacy (omitted) re-marshals without the field.
+	legacy, err := DecodeScenarioBatch([]byte(`{"batch_id":"b1","project":"exp","scenarios":[{"priority":1,"number_of_reps":10,"recipe_info":{"parameterset_id":5},"scenario_seed":7001,"confidence_metric":0.9}]}`))
+	if err != nil {
+		t.Fatalf("decode legacy: %v", err)
+	}
+	if legacy.Scenarios[0].RecipeInfo.ArtifactMode != "" {
+		t.Fatalf("legacy artifact_mode = %q, want absent", legacy.Scenarios[0].RecipeInfo.ArtifactMode)
+	}
+
+	// A new EDS recipe emits the mode explicitly for every value.
+	for _, mode := range []string{ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth} {
+		ri := RecipeInfo{ParametersetID: 5, ArtifactMode: mode}
+		data, err := json.Marshal(ri)
+		if err != nil {
+			t.Fatalf("marshal %q: %v", mode, err)
+		}
+		want := fmt.Sprintf(`{"parameterset_id":5,"artifact_mode":%q}`, mode)
+		if string(data) != want {
+			t.Fatalf("marshal %q = %s; want %s", mode, data, want)
+		}
+	}
+	// An empty mode marshals the legacy shape (the omitempty behavior).
+	data, err := json.Marshal(RecipeInfo{ParametersetID: 5})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(data) != `{"parameterset_id":5}` {
+		t.Fatalf("omitted-mode marshal = %s", data)
+	}
+}
+
+// TestNormalizeArtifactMode pins the mode-resolution contract: omission means
+// image; every explicit value must be in the three-value domain.
+func TestNormalizeArtifactMode(t *testing.T) {
+	got, err := NormalizeArtifactMode("")
+	if err != nil || got != ArtifactModeImage {
+		t.Fatalf("empty mode = %q err=%v; want image", got, err)
+	}
+	for _, mode := range []string{ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth} {
+		got, err := NormalizeArtifactMode(mode)
+		if err != nil || got != mode {
+			t.Fatalf("mode %q = %q err=%v", mode, got, err)
+		}
+	}
+	for _, bad := range []string{"banana", "IMAGE", "Image", "config-map", " ", "both "} {
+		if _, err := NormalizeArtifactMode(bad); err == nil {
+			t.Fatalf("mode %q must be rejected", bad)
+		}
+	}
+}
+
+// TestScenarioRecordArtifactModeValidation covers the publish-side record
+// guard: a record carrying an invalid explicit mode is refused by Validate.
+func TestScenarioRecordArtifactModeValidation(t *testing.T) {
+	rec := ScenarioRecord{Priority: 1, NumberOfReps: 10, RecipeInfo: RecipeInfo{ParametersetID: 5}, ScenarioSeed: 1001, ConfidenceMetric: 0.9}
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("valid record fails: %v", err)
+	}
+	rec.RecipeInfo.ArtifactMode = "banana"
+	if err := rec.Validate(); err == nil {
+		t.Fatal("invalid artifact_mode must fail validation")
+	}
+}
+
+// TestDecodeRecipeArtifactMode pins the strict wire resolution of the
+// artifact_mode field: absent means image; an explicit null, a non-string,
+// and an unknown string are rejected (an invalid value is never a default).
+func TestDecodeRecipeArtifactMode(t *testing.T) {
+	got, err := DecodeRecipeArtifactMode(nil)
+	if err != nil || got != ArtifactModeImage {
+		t.Fatalf("absent = %q err=%v; want image", got, err)
+	}
+	for _, mode := range []string{ArtifactModeImage, ArtifactModeConfigMap, ArtifactModeBoth} {
+		got, err := DecodeRecipeArtifactMode(json.RawMessage(fmt.Sprintf("%q", mode)))
+		if err != nil || got != mode {
+			t.Fatalf("mode %q = %q err=%v", mode, got, err)
+		}
+	}
+	if _, err := DecodeRecipeArtifactMode(json.RawMessage("null")); err == nil {
+		t.Fatal("explicit null must be rejected")
+	}
+	if _, err := DecodeRecipeArtifactMode(json.RawMessage("42")); err == nil {
+		t.Fatal("non-string value must be rejected")
+	}
+	if _, err := DecodeRecipeArtifactMode(json.RawMessage(`"banana"`)); err == nil {
+		t.Fatal("unknown string must be rejected")
 	}
 }

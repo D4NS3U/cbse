@@ -37,6 +37,9 @@ func validateVolumes(volumes []corev1.Volume, path *field.Path) field.ErrorList 
 			errs = append(errs, required(volumePath.Child("name"), "name is required"))
 		} else {
 			errs = append(errs, messagesAsErrors(volumePath.Child("name"), utilvalidation.IsDNS1123Label(volume.Name))...)
+			if _, reserved := reservedRunnerVolumeNames[volume.Name]; reserved {
+				errs = append(errs, forbidden(volumePath.Child("name"), "volume name is reserved by the CBSE runner artifact ConfigMap or Result DB connection mount"))
+			}
 			if _, duplicate := seen[volume.Name]; duplicate {
 				errs = append(errs, invalid(volumePath.Child("name"), "volume name must be unique"))
 			} else {
@@ -46,6 +49,19 @@ func validateVolumes(volumes []corev1.Volume, path *field.Path) field.ErrorList 
 		errs = append(errs, validateVolumeSource(&volume.VolumeSource, volumePath)...)
 	}
 	return errs
+}
+
+// reservedRunnerVolumeNames are the exact Pod-level volume names the Scenario
+// Manager injects for either file-bearing runner outcome: the runner artifact
+// ConfigMap volume (cbse-runner-config) and the restricted Result DB
+// connection Secret volume (resultdb-connection). A template claiming either
+// name would collide with the SM-injected volume, so the policy rejects it in
+// every Pod spec (mirrors the reservedEnvNames rule). The names mirror the
+// Scenario Manager's effective-Job builder constants without a cross-module
+// import.
+var reservedRunnerVolumeNames = map[string]struct{}{
+	"cbse-runner-config":  {},
+	"resultdb-connection": {},
 }
 
 // validateVolumeSource validates a single volume source. Only EmptyDir,

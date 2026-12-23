@@ -58,13 +58,17 @@ type translationRequestPayload struct {
 	ConfidenceMetric   *float64        `json:"confidence_metric"`
 }
 
-// translatorReadyPayload is the two-field ready-message payload the Translator
+// translatorReadyPayload is the ready-message payload the Translator
 // publishes on cbse.<namespace>.<project>.trans.<scenario-id>.ready. It
 // matches the Translator's wire.ReadyPayload (translation_attempt,
-// container_image).
+// container_image) plus the optional flat configmap object of UTF-8 filename
+// to text (absent on the legacy and image-only ready shapes). The configmap
+// must be a flat object of strings: a nested value, a null, or any non-string
+// fails the strict decode before any handler runs.
 type translatorReadyPayload struct {
-	TranslationAttempt int    `json:"translation_attempt"`
-	ContainerImage     string `json:"container_image"`
+	TranslationAttempt int               `json:"translation_attempt"`
+	ContainerImage     string            `json:"container_image"`
+	ConfigMap          map[string]string `json:"configmap,omitempty"`
 }
 
 // deliveryDecision is the transport ACK/NAK decision a JetStream handler

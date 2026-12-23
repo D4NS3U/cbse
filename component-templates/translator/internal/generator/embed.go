@@ -13,58 +13,67 @@
 // limitations under the License.
 
 // embed.go ships the runner runtime modules (the SimPy model, result sink,
-// entrypoint, and the database_endpoint contract package) as embedded files
-// the generator copies into every generated runner. The modules contain no
-// credentials and are shipped code, not separately deployed services.
-
+// Result DB client, flat database_endpoint contract module, and the three
+// entrypoint templates) as embedded files the generator copies into the
+// generated runners and map data. The modules contain no credentials and are
+// shipped code, not separately deployed services.
+//
+// The entrypoint templates are selected per artifact mode and written under
+// the fixed file name main.py:
+//
+//   - main_baked.py    — image-only mode: baked scenario.json and resultdb.json.
+//   - main_mounted.py  — both mode: mounted scenario.json, baked resultdb.json.
+//   - main_map.py      — ConfigMap-only mode: mounted scenario.json and the
+//     Result DB connection from the mounted experiment Secret.
 package generator
 
 import (
 	"embed"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 //go:embed all:runnermod
 var runnerFS embed.FS
 
-// writeEmbeddedRunner copies the embedded runner modules into runnerDir,
-// preserving the directory layout. Test files (test_*) and __pycache__ entries
-// are skipped so they never ship in a generated runner image.
-func writeEmbeddedRunner(runnerDir string) error {
-	return fs.WalkDir(runnerFS, "runnermod", func(path string, d fs.DirEntry, err error) error {
+// sharedRunnerModules are the flat runner modules shipped beside every
+// generated entrypoint (baked in the image for image and both modes, and as
+// flat ConfigMap data entries for ConfigMap-only mode). They are identical in
+// every mode so the reference model behaves the same wherever it runs.
+var sharedRunnerModules = []string{
+	"model.py",
+	"result.py",
+	"resultdb.py",
+	"database_endpoint.py",
+}
+
+// copySharedRunnerModules copies the shared runner modules into destDir
+// (0644). Test files (test_*) and __pycache__ entries never ship.
+func copySharedRunnerModules(destDir string) error {
+	for _, name := range sharedRunnerModules {
+		data, err := runnerFS.ReadFile("runnermod/" + name)
 		if err != nil {
-			return err
+			return fmt.Errorf("generator: read embedded %s: %w", name, err)
 		}
-		base := filepath.Base(path)
-		if strings.HasPrefix(base, "test_") || strings.Contains(path, "__pycache__") {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
+		if err := os.WriteFile(filepath.Join(destDir, name), data, 0o644); err != nil {
+			return fmt.Errorf("generator: write %s: %w", name, err)
 		}
-		if d.IsDir() {
-			return nil
-		}
-		rel := strings.TrimPrefix(path, "runnermod/")
-		dest := filepath.Join(runnerDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return fmt.Errorf("generator: create %s: %w", filepath.Dir(dest), err)
-		}
-		data, err := runnerFS.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("generator: read embedded %s: %w", path, err)
-		}
-		mode := os.FileMode(0o644)
-		if base == "resultdb.json" {
-			mode = 0o600
-		}
-		if err := os.WriteFile(dest, data, mode); err != nil {
-			return fmt.Errorf("generator: write %s: %w", dest, err)
-		}
-		return nil
-	})
+	}
+	return nil
+}
+
+// copyMainTemplate writes the selected entrypoint template (main_baked.py,
+// main_mounted.py, or main_map.py) into destDir under the fixed file name
+// main.py. The template content is trusted shipped code; the generator never
+// interpolates recipe strings into it.
+func copyMainTemplate(destDir, template string) error {
+	data, err := runnerFS.ReadFile("runnermod/" + template)
+	if err != nil {
+		return fmt.Errorf("generator: read embedded entrypoint template %s: %w", template, err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "main.py"), data, 0o644); err != nil {
+		return fmt.Errorf("generator: write main.py: %w", err)
+	}
+	return nil
 }
