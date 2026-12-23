@@ -56,7 +56,7 @@ H6 remains blocked on H5 and must document only behavior proven by the settled i
 1. Switch to `D4NS3U/helm-control-plane-installation` and confirm a clean tree.
 2. Re-read `FEATURE.md`, `IMPLEMENTATION_HANDOFF.md`, this checkpoint, and the H5 slice/prompt.
 3. Create a dedicated H5 Orca child worktree from the latest feature-branch HEAD.
-4. Use `ai.forge/qwen3.8-27b-nvfp4` for implementation and independent `ai.forge/glm` review.
+4. Use `<provider>/qwen3.8-27b-nvfp4` for implementation and independent `<provider>/glm` review.
 5. Land approved work only into the feature branch. Do not merge into `main` before final settlement and explicit user approval.
 
 ## Operational evidence

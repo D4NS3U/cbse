@@ -13,7 +13,7 @@ The `SimulationExperiment` CR gained its terminal phases via the field-level-own
 | [P3 — Operator derive](slices/P3-operator-derive.md) | `e1f6000` | `task_f5581981eb14` / `ctx_b59b214e0734` → review `task_8ff639f8ca94` / `ctx_0b2a23a68345` | **approve** |
 | [P4 — e2e spec](slices/P4-e2e-spec.md) | `02c15cb` | `task_cb698665311a` / `ctx_bbd30e68d10c` (died: provider 400 pre-work) → replacement `ctx_b9f0f816aa13` → review `task_1d6e0e2bff2c` / `ctx_dd14825fd7c5` | **approve** |
 
-Every implementer attested `ai.forge/qwen3.8-27b-nvfp4`; every reviewer attested `ai.forge/glm` (lane-separated error distributions). All dispatches carried the `[orchestration: task … dispatch …]` trailer; workers committed only to the branch; `main` was never touched by workers.
+Every implementer attested `<provider>/qwen3.8-27b-nvfp4`; every reviewer attested `<provider>/glm` (lane-separated error distributions). All dispatches carried the `[orchestration: task … dispatch …]` trailer; workers committed only to the branch; `main` was never touched by workers.
 
 ## Verification
 

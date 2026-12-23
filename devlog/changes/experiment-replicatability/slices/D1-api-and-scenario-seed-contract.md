@@ -185,7 +185,7 @@ stop and ask rather than caching it process-locally.
 
 1. First checkpoint attestation:
    `printf '%s/%s thinking=%s\n' "$PI_PROVIDER" "$PI_MODEL" "${PI_REASONING_LEVEL:-unset}"`
-   reports provider/model `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking
+   reports provider/model `<provider>/qwen3.8-27b-nvfp4`; implementation thinking
    level is recorded but not constrained.
 2. Diff contains only Target paths.
 3. API tests prove requiredness, range, zero/MaxInt64 acceptance, and

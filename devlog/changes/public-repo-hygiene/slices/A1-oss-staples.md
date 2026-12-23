@@ -17,7 +17,7 @@ Exactly: `README.md` (rewrite), `CONTRIBUTING.md` (create), `CHANGELOG.md` (crea
 ## Constraints
 
 - P1/P3/P6/P7 bind hardest here: never weaken tests; attribution survives; no commits; product-first.
-- **No private values anywhere** in your files: no `registry.unibw.de`, no `i31bdase`, no `192.168.*`, no `/home/*/.kube*`, no self-hosted runner references, no `ai.forge` (P5/P3 distinction verbatim is in the umbrella §5).
+- **No private values anywhere** in your files: no `<registry>`, no `<project>`, no `<private-ip-prefix>`, no `/home/*/.kube*`, no self-hosted runner references, no `<provider>` (P5/P3 distinction verbatim is in the umbrella §5).
 - **No fabricated contacts/URLs**: every link either resolves in-repo or shows a documented placeholder.
 - Read-only: this spec, the umbrella, `AGENTS.md`, `docs/**` (you may link them, not change them), everything outside your Target. Discovered gaps (e.g., a broken `docs/*` link you don't own) go into your report, not your edits.
 - No cluster operations; no network operations beyond none at all — this slice requires no network.
@@ -30,9 +30,9 @@ Sole owner of the five paths in Target. The parallel worker owns A2's partition 
 
 Run and echo all of these in `worker_done` (manager re-runs each one independently from a fresh shell):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; on mismatch — stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; on mismatch — stop, change nothing, `--outcome failed`).
 2. Containment: `git status --short` shows only `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md` — and, co-resident but not yours, A2's in-flight tree if it happens to be running (your proof is: **zero** entries outside your four files that are not ` D`-deletions under `experiment-operator/api/alpha[23]/` or single-line changes inside `docs/COMPONENT_DESIGN_GOALS.md`).
-3. Private-string scan on your files: `LC_ALL=C grep -rnE '192\.168\.|registry\.unibw\.de|i31bdase|cbse-k3s|/home/[^ )`]*\.kube|ai\.forge' -- README.md CONTRIBUTING.md CHANGELOG.md SECURITY.md` → rc=1, no output.
+3. Private-string scan on your files: `LC_ALL=C grep -rnE '<private-ip-prefix>|<registry>|<project>|<runner-label>|/home/[^ )`]*\.kube|<provider>' -- README.md CONTRIBUTING.md CHANGELOG.md SECURITY.md` → rc=1, no output.
 4. Link check (umbrella §7 recipe with `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, `README.md` in scope) → no `BROKEN:` lines.
 5. Content spot-proofs (echo the greps): READ ME contains a quickstart and an architecture section (`grep -n "Quickstart\|Architecture" README.md` style check), no `trans-mock` (`grep -n "trans-mock" README.md` → rc=1), no claim that alpha3-or-earlier is the current API (`grep -n "alpha3" README.md` finds nothing, or only deliberate historical wording — if uncertain, verify against `devlog/changes/README.md` index); `CHANGELOG.md` contains `Keep a Changelog` and `[Unreleased]`; `SECURITY.md` contains a clearly-marked placeholder disclosure contact.
 6. `make test-fast` rc=0 recorded in your final checkpoint (mandatory evidence; you made no Go/CRD changes — this is the charter-required no-collateral proof that the repo-wide build/remedy tiers are green in the tree you leave behind). Echo the trailing `rc=0` line of your run.

@@ -55,7 +55,7 @@ Sole owner of `experiment-operator/internal/controller/**` (the EDS provisioning
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` — your controller files only, plus expected co-resident wave-mate files; zero files outside `experiment-operator/internal/controller/**`.
 3. `cd experiment-operator && go build ./... && go vet ./...` → rc=0.
 4. `make test-fast` rc=0 final receipt (mandatory — includes the envtest tier and the byte-stable `verify-generated`).

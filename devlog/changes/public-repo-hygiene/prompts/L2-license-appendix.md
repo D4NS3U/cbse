@@ -35,7 +35,7 @@ Rationale you may rely on: the existing applied notice that follows the insertio
 
 ## Observable acceptance (all echoed in your worker_done; the manager re-runs each)
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Structure proof: `grep -n "APPENDIX\|END OF TERMS\|Copyright 2026" LICENSE` shows APPENDIX present exactly once, positioned after END OF TERMS and before Copyright 2026.
 3. Diff discipline: `git diff LICENSE` shows exactly one additive hunk — +8 lines (`+9` `+10` if you preserved an extra spacing blank — one blank line before and after the block is the expectation), zero deletions, byte-for-byte the block text above.
 4. Attribution preservation: the tail applied-notice block is unchanged (`git diff LICENSE | grep -c "^-"` → 0).

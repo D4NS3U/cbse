@@ -53,7 +53,7 @@ Sole owner of the new module + `go.work` + the three licensed Makefile line-cont
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` — your new module (untracked dir), `go.work`/`go.work.sum`, the Makefile, plus expected co-resident wave-mate files; zero files outside the three partitions.
 3. `cd component-templates/post-processing-service && go build ./... && go vet ./...` → rc=0.
 4. `cd scenario-manager && go build ./...` → rc=0 (proof your go.work edits left the SM byte-stable) — also echo `git diff --stat go.work` and the three Makefile diff lines.

@@ -20,7 +20,7 @@ feature is not merged into `main`.
 ## A1 — complete
 
 - Implementation Task/Dispatch: `task_759d5bd360e4` / `ctx_44caf3089879`;
-  runtime `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  runtime `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Implementation commit `662f13337e35bc301d739b860d95e9d54c38c3e8` with the
   required trailer: EDS recipe `artifact_mode` (API/UI/storage/publication,
   omitted = image, invalid refused), Detail DB recipe parity, SM strict intake,
@@ -77,7 +77,7 @@ feature is not merged into `main`.
 ## A2 — complete
 
 - Implementation Task/Dispatch: `task_e0057d792446` / `ctx_ca1a95ad302c`;
-  runtime `ai.forge/qwen3.8-27b-nvfp4 thinking=off`; commit
+  runtime `<provider>/qwen3.8-27b-nvfp4 thinking=off`; commit
   `6a319f3cae50fb82dd6803b3ec031b578e8b015e` with the required trailer.
   Deterministic immutable artifact ConfigMap (`simcfg-<uid-prefix>-s<scenario>
   -a<attempt>`), exact-content verification, ensure-before-Job ordering with
@@ -104,9 +104,9 @@ feature is not merged into `main`.
   `ctx_bed333d6d822`; **APPROVE**, zero blocking findings, four non-blocking
   observations (JobName doc drift, exact-match reserved-path policy, test
   helper comment nit, LoadProjection glue-test depth). Attestation recorded
-  unaltered as `ai.forge/glm thinking=off`, a coordinator-authorized deviation
+  unaltered as `<provider>/glm thinking=off`, a coordinator-authorized deviation
   (`msg_27f7debdd936`) from the review contract's thinking=high, because
-  ai.forge/glm exposes no working reasoning parameter; reviewer independence
+  <provider>/glm exposes no working reasoning parameter; reviewer independence
   from the qwen implementer is preserved by model family.
 - Feature-branch landing: `c695f5f`; landed-tree `make test-fast` passed.
 
@@ -117,7 +117,7 @@ the OpenWebUI upstream returned intermittent `engine-core reported fatal
 failure` and repeated `500 Server Connection Error`, and one A2 session also
 retained the pre-fix alias in memory. Three review generations died before any
 verdict. The user then explicitly authorized switching the reviewer lane to
-`ai.forge/glm` (different model family from the implementer, shared provider);
+`<provider>/glm` (different model family from the implementer, shared provider);
 the lane test passed and both reviews restarted on it. The thinking=high
 requirement is not achievable on this lane (no working reasoning parameter in
 the provider configuration), so reviews run at thinking=off with the deviation
@@ -127,7 +127,7 @@ history as evidence.
 ## A3 — complete
 
 - Implementation Task/Dispatch: `task_28b3c3ba792c` / `ctx_3816feb6fc2a`;
-  runtime `ai.forge/qwen3.8-27b-nvfp4 thinking=off`; commit
+  runtime `<provider>/qwen3.8-27b-nvfp4 thinking=off`; commit
   `cfdc5ba3876d13f067ad02d9bfb5c129e46c45b3` with the required trailer. All
   three artifact modes (image-only unchanged; map-only with zero build/push and
   flat trusted-template file layout; both with external `scenario.json` and no
@@ -147,7 +147,7 @@ history as evidence.
   (`task_7a5f014a432c` / `ctx_3f8d10f85e45`, attestation ruling
   `msg_4e3894eed348`).
 
-- Round 1 requested changes for transient envelope-limit lookup handling and missing byte-exact boundary tests. Fix `24abfcc` passed `a3-envelope-fix-r1` (15/15, zero skips, clean teardown; only Translator rebuilt). Round 2 `task_fdd4c3b91d7b` / `ctx_5f11ecea40d8` approved that exact HEAD on `ai.forge/glm thinking=off`. Landed `e29c50a` and `ffdbe85`; landed-tree `make test-fast` passed.
+- Round 1 requested changes for transient envelope-limit lookup handling and missing byte-exact boundary tests. Fix `24abfcc` passed `a3-envelope-fix-r1` (15/15, zero skips, clean teardown; only Translator rebuilt). Round 2 `task_fdd4c3b91d7b` / `ctx_5f11ecea40d8` approved that exact HEAD on `<provider>/glm thinking=off`. Landed `e29c50a` and `ffdbe85`; landed-tree `make test-fast` passed.
 
 ## A4 — complete
 
@@ -169,7 +169,7 @@ history as evidence.
 
 ## Lane policy
 
-- Implementation: `ai.forge/qwen3.8-27b-nvfp4` (thinking level recorded).
+- Implementation: `<provider>/qwen3.8-27b-nvfp4` (thinking level recorded).
 - Independent review through A3: GLM under the recorded dispatch-specific
   lane and attestation rules. A3's corrected-HEAD re-review stays on that lane.
 - Starting with A4, spawn a separate Vibe reviewer for every review round,

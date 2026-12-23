@@ -2,7 +2,7 @@
 
 > **Audience:** the repository Manager (the Orca coordinator role defined in the repository-root [`MANAGER.md`](../../../MANAGER.md)).
 > **Purpose:** this document is the intake and problem description for a multi-milestone program. The Manager reads it, asks the user the open decision questions, then authors the required `FEATURE.md` specifications (one per package, under `devlog/changes/<package>/FEATURE.md`) and dispatches worker agents on them per the `MANAGER.md` worker model policy.
-> **Status:** **Consolidated back into the single repository (user decision 2026-09-25; D2 superseded).** All governance (charter, specs, handoffs, prompts, MANAGER.md, agent docs) has returned to this repository from the short-lived private cbse-labs; the private cbse-labs repository was frozen and deleted (its local clone remains as archive). The public tree carries the sharpened docs surface of Package A (product README, OSS staples, alpha4-only docs, headers) beside the returned process records — an accepted position for a development-stage research repo, matched by CONTRIBUTING's stage notice. Program state: Package A complete + M0 passed (deviations documented); Package B parked by the user (images stay private); Package C parked with it. The self-hosted cluster-smoke workflow is restored to `.github/workflows/` (runner registration on the K3s box pending, user-external). Governance updates live in `devlog/changes/public-repo-hygiene/IMPLEMENTATION_HANDOFF.md`.
+> **Status:** **Consolidated back into the single repository (user decision 2026-09-25; D2 superseded).** All governance (charter, specs, handoffs, prompts, MANAGER.md, agent docs) has returned to this repository from the short-lived private <private-labs-repo>; the private <private-labs-repo> repository was frozen and deleted (its local clone remains as archive). The public tree carries the sharpened docs surface of Package A (product README, OSS staples, alpha4-only docs, headers) beside the returned process records — an accepted position for a development-stage research repo, matched by CONTRIBUTING's stage notice. Program state: Package A complete + M0 passed (deviations documented); Package B parked by the user (images stay private); Package C parked with it. The self-hosted cluster-smoke workflow is restored to `.github/workflows/` (runner registration on the K3s box pending, user-external). Governance updates live in `devlog/changes/public-repo-hygiene/IMPLEMENTATION_HANDOFF.md`.
 
 ## 1. Vision
 
@@ -24,11 +24,11 @@ For that audience, the repository is the **product surface**: readable, installa
 The repository is **dev-heavy**: it mirrors the unfinished, institution-internal development process rather than a product. Concretely (all verified in the working tree):
 
 1. **Private platform baked into tracked files.** Anyone cloning the repo sees infrastructure that works only on the maintainers' machines:
-   - `Makefile`: `CBSE_REGISTRY ?= registry.unibw.de/i31bdase/cbse-test` as a default value.
-   - `AGENTS.md`: smoke cluster endpoint `https://192.168.101.245:6443` and the Linux-agent kubeconfig path `/home/d4ns3u/.kube/config`.
-   - `.github/workflows/cluster-smoke.yml`: `runs-on: [self-hosted, linux, x64, cbse-k3s]` — a private self-hosted runner against the private K3s dev box.
+   - `Makefile`: `CBSE_REGISTRY ?= <registry>/<project>/cbse-test` as a default value.
+   - `AGENTS.md`: smoke cluster endpoint `https://<cluster-endpoint>:6443` and the Linux-agent kubeconfig path `~/.kube/config`.
+   - `.github/workflows/cluster-smoke.yml`: `runs-on: [self-hosted, linux, x64, <runner-label>]` — a private self-hosted runner against the private K3s dev box.
    - Shared-cluster contention choreography in `test/harness/` (`acquire-lock.sh`, lease handling, `cbse-e2e-<run-id>` namespace retention flags, `registry-cleanup.sh` binding to the private Harbor).
-2. **Internal process artifacts at the product surface.** `devlog/` (feature specs, slice prompts, implementation handoffs with internal evidence strings), `MANAGER.md` (Orca coordinator contract with the internal `ai.forge` model policy), `agents/` (worker role prompts and orchestration notes), `docs/project-status.md` (internal roadmap), and a git-ignored `artifacts/` output directory all sit beside the code.
+2. **Internal process artifacts at the product surface.** `devlog/` (feature specs, slice prompts, implementation handoffs with internal evidence strings), `MANAGER.md` (Orca coordinator contract with the internal `<provider>` model policy), `agents/` (worker role prompts and orchestration notes), `docs/project-status.md` (internal roadmap), and a git-ignored `artifacts/` output directory all sit beside the code.
 3. **Retired code still present.** `experiment-operator/api/alpha2/` and `api/alpha3/` remain on disk although alpha2/alpha3 are fully retired and unreconciled; `test/compat/eds-sm/` documents a manual alpha-era test flow; an empty `hack/` directory exists.
 4. **Open-source staples missing.** No `CONTRIBUTING.md`, no `CHANGELOG.md`, no `SECURITY.md`; the README is oriented to the current repository, not to installation and use; the only tag is the paper-linked `v0.1-jos-paper`; images are published only to the private Harbor registry; no release process exists.
 5. **The test tiers are professional content, not clutter — the private parts of them are not.** `make test-fast` (module tests, race suites, envtest, CRD `verify-generated`) already runs on public `ubuntu-latest` CI (`verify.yml`) and must never be weakened or removed. What is unprofessional is only: the private cluster tier's requirement for the K3s dev box, the private registry default, and the self-hosted runner leg. Removing tests because the platform is private would damage the product; removing the private platform while re-pointing the tests to public, ephemeral infrastructure is the actual goal (see [Milestone gates](#9-milestone-gates-and-user-decision-gates), Package B/C).
@@ -52,10 +52,10 @@ The Manager's specs must turn this inventory into `grep`-able observable accepta
 
 | Class | Artifact | Location |
 |---|---|---|
-| Private default | `registry.unibw.de/i31bdase/cbse-test` | `Makefile` (`CBSE_REGISTRY ?=`) |
-| Private endpoint | `https://192.168.101.245:6443` | `AGENTS.md` |
-| Private host path | `/home/d4ns3u/.kube/config` | `AGENTS.md` |
-| Private runner | `runs-on: [self-hosted, linux, x64, cbse-k3s]` | `.github/workflows/cluster-smoke.yml` |
+| Private default | `<registry>/<project>/cbse-test` | `Makefile` (`CBSE_REGISTRY ?=`) |
+| Private endpoint | `https://<cluster-endpoint>:6443` | `AGENTS.md` |
+| Private host path | `~/.kube/config` | `AGENTS.md` |
+| Private runner | `runs-on: [self-hosted, linux, x64, <runner-label>]` | `.github/workflows/cluster-smoke.yml` |
 | Shared-cluster glue | `test/harness/acquire-lock.sh`, `registry-cleanup.sh`, lease/retention flags in `smoke.sh`/`clean.sh` | `test/harness/` |
 | Internal process docs | `docs/project-status.md`, `devlog/**` | tracked |
 | Agent process docs | `MANAGER.md`, `agents/CODEDOCUMENTATION_AGENT.md`, `agents/ORCHESTRATION_NOTES.md` | root, `agents/` |
@@ -82,7 +82,7 @@ cbse/                                  (public product repository)
 ├── docs/                # CLUSTER_REQUIREMENTS, TESTING_GUIDE, COMPONENT_DESIGN_GOALS (refreshed), release guide
 └── .github/workflows/   # verify.yml (public, hosted); public cluster-validation; no self-hosted leg
 
-cbse-labs/  (private repository, user-created — D2)   # the maintainers' world, not the community's:
+<private-labs-repo>/  (private repository, user-created — D2)   # the maintainers' world, not the community's:
 ├── k3s dev-box manifests & feature-gate config, Harbor/registry conventions, env-value provider (CBSE_REGISTRY, ...),
 │   self-hosted runner definition + relocated cluster-smoke workflow copy
 ├── devlog/ history, MANAGER.md, agents/ docs, program governance for this charter, project-status
@@ -96,12 +96,12 @@ cbse-labs/  (private repository, user-created — D2)   # the maintainers' world
 | Module tests, envtest, race suites, `verify-generated`, `test-fast` | Keep, mandatory, public forever | — |
 | `test/e2e` Ginkgo suite | Keep; re-target to chart-installed systems in M2 | B3 |
 | `test/harness/build-images.sh`, `image-lock.sh` | Keep, genericized → public image pipeline (ghcr.io) | B1 |
-| `test/harness/{smoke,preflight,clean,diagnose}.sh` private-cluster specifics | Extract generic checks; private specifics move to cbse-labs or die at M3 | A3, C1 |
-| `test/harness/{acquire-lock.sh, registry-cleanup.sh, install-kubectl.sh}` + lock/lease/retention flags | Move to cbse-labs or delete (they solve shared-private-cluster contention) | D1, C1 |
-| `Makefile` private registry default | Default removed; `CBSE_REGISTRY` becomes required-but-unset, supplied by the user's environment/cbse-labs provider | A3 |
+| `test/harness/{smoke,preflight,clean,diagnose}.sh` private-cluster specifics | Extract generic checks; private specifics move to <private-labs-repo> or die at M3 | A3, C1 |
+| `test/harness/{acquire-lock.sh, registry-cleanup.sh, install-kubectl.sh}` + lock/lease/retention flags | Move to <private-labs-repo> or delete (they solve shared-private-cluster contention) | D1, C1 |
+| `Makefile` private registry default | Default removed; `CBSE_REGISTRY` becomes required-but-unset, supplied by the user's environment/<private-labs-repo> provider | A3 |
 | `AGENTS.md` private endpoint/path lines; overall tone | Rewrite public-tone, keep the tier contract and cluster-safety rules generic | A3 |
-| `.github/workflows/cluster-smoke.yml` (self-hosted leg) | Relocate to cbse-labs; public repo keeps `verify.yml` until B2/B3 public cluster validation exists | D3 |
-| `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md`, `artifacts/doc/**` | Move to cbse-labs (user-executed), after Manager prepares the target content | D2, R1 |
+| `.github/workflows/cluster-smoke.yml` (self-hosted leg) | Relocate to <private-labs-repo>; public repo keeps `verify.yml` until B2/B3 public cluster validation exists | D3 |
+| `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md`, `artifacts/doc/**` | Move to <private-labs-repo> (user-executed), after Manager prepares the target content | D2, R1 |
 | `experiment-operator/api/alpha2/`, `api/alpha3/` | Delete (retired, unreconciled); fix the `COMPONENT_DESIGN_GOALS.md` reference that still points into `api/alpha3` | D1 |
 | `test/compat/eds-sm/` | Delete (alpha-era manual flow) | D1 |
 | Empty `hack/` | Delete | D1 |
@@ -121,7 +121,7 @@ The Manager authors **one `FEATURE.md` per package** at the moment its gate open
 - A1 OSS staples: `CONTRIBUTING.md` (module-tier participation rules, dev setup, cluster-safety generic, no private infrastructure assumptions), `CHANGELOG.md` (Keep-a-Changelog format seeded from `git log` history), `SECURITY.md` (private disclosure contact, supported-versions pointer), README product rewrite, LICENSE verification.
 - A2 Dead trees: delete `api/alpha2/`, `api/alpha3/`, `test/compat/eds-sm/`, `hack/`; regenerate/verify nothing else — `verify-generated` + `test-fast` must stay green; fix the `COMPONENT_DESIGN_GOALS.md` alpha3 link appropriately at deletion time (point at the retired-API notice instead of the deleted file).
 - A3 Private-infrastructure scrub: `Makefile` default removal (env-required with documented variables), `AGENTS.md` public rewrite (P3/P4 constraints verbatim in the spec), `docs/CBSE_TESTING_GUIDE.md` tone/anchor updates, CI leg separation (delete the private workflow file from the public repo only after D3 decides relocate-vs-delete).
-- A4 cbse-labs preparation (documentation-only, in-repo): content inventory, move-list, env-provider script template (`CBSE_REGISTRY`, `CBSE_REGISTRY_AUTH_FILE`, `KUBECONFIG`), runbook for relocating `cluster-smoke.yml`, MANAGER/agents/devlog handover guidance. The actual relocation is user-executed (D2).
+- A4 <private-labs-repo> preparation (documentation-only, in-repo): content inventory, move-list, env-provider script template (`CBSE_REGISTRY`, `CBSE_REGISTRY_AUTH_FILE`, `KUBECONFIG`), runbook for relocating `cluster-smoke.yml`, MANAGER/agents/devlog handover guidance. The actual relocation is user-executed (D2).
 
 **Package B — `public-release-pipeline`** (gate: M1 stable framework + D4 repo public + D5 ghcr naming)
 - B1 Genericized image build/publish workflow to the public registry (reuse `build-images.sh`/`image-lock.sh`; digest-locked; semver-tagged pushes).
@@ -131,14 +131,14 @@ The Manager authors **one `FEATURE.md` per package** at the moment its gate open
 
 **Package C — `dev-box-sunset`** (gate: B3 chart validation green)
 - C1 Remove the remaining private-tier teachings from the public repo: private-specific harness scripts and flags, self-hosted references, `AGENTS.md` tier rewrite (module tier mandatory; product tier = chart validation on releases), `CBSE_TESTING_GUIDE.md` re-anchored, harness self-test scope reduced to the public-runnable set.
-- C2 Private box decommission runbook (user-executed; cbse-labs decides the K3s box's fate; not this repo's concern beyond the runbook).
+- C2 Private box decommission runbook (user-executed; <private-labs-repo> decides the K3s box's fate; not this repo's concern beyond the runbook).
 
 ## 8. Cross-package sequencing rules
 
 - A1–A4 may run in parallel after the Manager reads the open gates; A2 and A3 both touch verified behavior — schedule A2's deletions and A3's AGENTS.md rewrite as mutually exclusive worker waves or serialize them.
 - Each A-slice's observable acceptance includes: the grep recipes of §4 (for A3), `make test-fast` rc=0, and the documentation-link check (dead relative links across `README`, `docs/`, `devlog/changes/README.md`) — the Manager runs the checks itself as evidence reviewer before accepting `worker_done`.
 - B and C specs are authored only when their gates open; the Manager must poll gate state at each user interaction, not assume it.
-- Workers on this program are documentation/repo-tidy capable, code-literate for A2; every task spec carries the model attestation requirement per the Worker model policy (`ai.forge/qwen3.8-27b-nvfp4`) and the collective-safety rules until C1 rewrites them.
+- Workers on this program are documentation/repo-tidy capable, code-literate for A2; every task spec carries the model attestation requirement per the Worker model policy (`<provider>/qwen3.8-27b-nvfp4`) and the collective-safety rules until C1 rewrites them.
 
 ## 9. Milestone gates and user decision gates
 
@@ -150,15 +150,15 @@ The Manager authors **one `FEATURE.md` per package** at the moment its gate open
 
 **User decision gates** (the Manager must ask, never decide):
 - **D1** Delete confirmations for `api/alpha2`, `api/alpha3`, `test/compat/eds-sm/`, `hack/`, and shared-cluster scripts at M3 (per-item confirmation is fine — must confirm before any worker deletes retired code/history).
-- **D2** Create the private `cbse-labs` repository (user action: new private repo, external to this repository) and approve the prepared relocation manifest A4 produced for `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md`, and program governance.
-- **D3** Decide the fate of `.github/workflows/cluster-smoke.yml` before the private leg disappears from the public workflow surface (relocate to cbse-labs now vs. keep interim self-hosted).
+- **D2** Create the private `<private-labs-repo>` repository (user action: new private repo, external to this repository) and approve the prepared relocation manifest A4 produced for `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md`, and program governance.
+- **D3** Decide the fate of `.github/workflows/cluster-smoke.yml` before the private leg disappears from the public workflow surface (relocate to <private-labs-repo> now vs. keep interim self-hosted).
 - **D4** Confirm the GitHub repository is (or when it becomes) public; ghcr publication and `pkg.go.dev` visibility depend on this.
 - **D5** Fix the public image namespace under ghcr (e.g. `ghcr.io/d4ns3u/...`) and the chart publication channel (ghcr OCI charts vs. GitHub Pages helm repo).
 - **D6** Adopt semver/release cadence and whether a Code-of-Conduct file is added.
 
 ## 10. Risk register (Manager must design slices so these cannot fire)
 
-- **R1 — Self-referential contract loss.** `MANAGER.md` and this charter move to cbse-labs at D2; while any part of the program runs, those documents remain in this repository unmodified. The Manager must not dispatch a slice that deletes/moves `MANAGER.md` or `devlog/` (including this charter) — relocation is user-executed (P6), after which the Manager works from the cbse-labs copies per its own operating instructions.
+- **R1 — Self-referential contract loss.** `MANAGER.md` and this charter move to <private-labs-repo> at D2; while any part of the program runs, those documents remain in this repository unmodified. The Manager must not dispatch a slice that deletes/moves `MANAGER.md` or `devlog/` (including this charter) — relocation is user-executed (P6), after which the Manager works from the <private-labs-repo> copies per its own operating instructions.
 - **R2 — Contract drift during rewrite.** Rewriting `AGENTS.md` while it governs active workers: the rewrite slice is a single atomic wave; its handoff states the new contract; immediately following worker runs must be observed to still satisfy it (their `test-fast` evidence proves it).
 - **R3 — Link breakage on doc moves.** Known cross-references: `README.md → docs/*`, `docs/COMPONENT_DESIGN_GOALS.md → ../AGENTS.md, CBSE_TESTING_GUIDE.md, project-status.md, alpha3 api file`, `docs/CBSE_TESTING_GUIDE.md → ../Makefile, ../AGENTS.md`, `devlog/changes/README.md → ../../MANAGER.md, ../../AGENTS.md`. Every move/rewrite slice includes an explicit link-check task in its acceptance recipe.
 - **R4 — Harness self-tests as false blocker.** `test-harness.sh` self-tests inside `test-fast` currently exercise private-cluster scripts; A3 must not remove scripts (they die at C1) — only config/docs/defaults. The sequence keeps `test-fast` green throughout M0/M1.
@@ -170,7 +170,7 @@ The Manager authors **one `FEATURE.md` per package** at the moment its gate open
 Executed by a review worker on a fresh clone in a default environment (recommended gate: CI green locally with only public Go toolchain requirements):
 
 1. `git clone` succeeds; `make test-fast` green with only public prerequisites.
-2. Grep recipes clean: no `192.168.`, `registry.unibw.de`, `i31bdase`, `cbse-k3s`, self-hosted runner references, `/home/...kubeconfig`, or `ai.forge` in tracked files; LICENSE/copyright attribution remains (P3 distinction).
+2. Grep recipes clean: no `<private-ip-prefix>`, `<registry>`, `<project>`, `<runner-label>`, self-hosted runner references, `<path-to-kubeconfig>`, or `<provider>` in tracked files; LICENSE/copyright attribution remains (P3 distinction).
 3. A contributor can follow `CONTRIBUTING.md` alone to set up and run the module tier; no internal knowledge is needed.
 4. A simulation expert reading only the README, `docs/`, and `component-templates/` can state: what CBSE is, how it is installed, what their own EDS/Translator must fulfil, and what their cluster admin must enable.
 5. All markdown links resolve; `CHANGELOG.md` exists with a seeded history; every settled slice's handoff names its evidence.

@@ -5,7 +5,7 @@
 
 ## 1. Title and mission
 
-Package A converts the dev-heavy repository into a professional, public-ready product surface in four ownership-disjoint slices, **without changing runtime behavior, module boundaries, or test tiers** (charter P8/P1): A1 — OSS staples (README product rewrite, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, LICENSE verification); A2 — dead-tree deletion (`experiment-operator/api/alpha2/`, `api/alpha3/`, plus the one doc reference those deletions force); A3 — private-infrastructure scrub of tracked defaults and agent-facing prose (`Makefile` registry default, `AGENTS.md`, `docs/CBSE_TESTING_GUIDE.md`); A4 — cbse-labs preparation manifest (new files under `../repo-professionalization/labs/` only; the moves themselves are D2, user-executed). The manager is the evidence reviewer, never the implementer; the user owns every git operation (P6). Future work (out of this package): Package B release pipeline, Package C dev-box sunset, the `COMPONENT_DESIGN_GOALS.md` content refresh (charter §6 note) — all gate-locked and untouched here.
+Package A converts the dev-heavy repository into a professional, public-ready product surface in four ownership-disjoint slices, **without changing runtime behavior, module boundaries, or test tiers** (charter P8/P1): A1 — OSS staples (README product rewrite, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, LICENSE verification); A2 — dead-tree deletion (`experiment-operator/api/alpha2/`, `api/alpha3/`, plus the one doc reference those deletions force); A3 — private-infrastructure scrub of tracked defaults and agent-facing prose (`Makefile` registry default, `AGENTS.md`, `docs/CBSE_TESTING_GUIDE.md`); A4 — <private-labs-repo> preparation manifest (new files under `../repo-professionalization/labs/` only; the moves themselves are D2, user-executed). The manager is the evidence reviewer, never the implementer; the user owns every git operation (P6). Future work (out of this package): Package B release pipeline, Package C dev-box sunset, the `COMPONENT_DESIGN_GOALS.md` content refresh (charter §6 note) — all gate-locked and untouched here.
 
 ## 2. Scope
 
@@ -30,7 +30,7 @@ Package A converts the dev-heavy repository into a professional, public-ready pr
 | `AGENTS.md` | Public-tone rewrite preserving the tier contract and cluster-safety rules genericized (R2 atomicity: land in one wave, handoff records the new contract, the next dispatch is observed under it) | A3 |
 | `docs/CBSE_TESTING_GUIDE.md` | Re-anchored, public tone, links resolve (R3) | A3 |
 | `.github/workflows/cluster-smoke.yml` | **D3 = relocate.** A4 stages the byte-identical preserved copy in its labs deliverables; the public file is deleted only after the user confirms the preservation — a **blocked sub-step of A3** pending that confirmation, executed by a follow-up dispatch | A3 (blocked) + A4 (staging) + user gate |
-| `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md` | Move to cbse-labs — **user-executed at D2**; A4 prepares the manifest only (R1) | A4 |
+| `MANAGER.md`, `agents/**`, `devlog/**`, `docs/project-status.md` | Move to <private-labs-repo> — **user-executed at D2**; A4 prepares the manifest only (R1) | A4 |
 | Harness scripts (`smoke.sh`, `acquire-lock.sh`, `registry-cleanup.sh`, lease/retention flags) | Keep, untouched, until C1 (R4) — the private cluster tier keeps working all through Package A | nobody |
 | `.github/workflows/verify.yml` | Public CI running `make test-fast` on `ubuntu-latest` — keep, never weaken (P1) | nobody |
 
@@ -60,8 +60,8 @@ Operating rules for every Package-A worker:
 - **Scope discipline:** implement exactly your partition; no unrelated cleanup, no speculative abstractions, no edits to "nearby" files. A discovered gap becomes a report line in your `worker_done`, never an ownership handwave.
 - **Verification honesty:** a slice is complete only after its verification gate passed; report unavailable mandatory verification as `verification-blocked`, not as success. Status vocabulary: `complete` / `incomplete` / `verification-blocked`.
 - **No commits (P6):** leave every change in the working tree; the user commits.
-- **Runtime attestation (mandatory):** at your first checkpoint run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` and repeat the verbatim output line in your `worker_done` executive summary. If the line is not `ai.forge/qwen3.8-27b-nvfp4`, stop immediately, change nothing, and report `--outcome failed` with the observed line.
-- **Denied content (P3/P5 exact strings):** the private-operations scrub targets `192.168.101.245:6443`, `/home/d4ns3u/.kube/config`, `registry.unibw.de/i31bdase/cbse-test` (as a baked-in default), `runs-on: [self-hosted, linux, x64, cbse-k3s]` — never institution attribution (LICENSE, copyright headers, paper references) and never anything in the harness scripts (R4).
+- **Runtime attestation (mandatory):** at your first checkpoint run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` and repeat the verbatim output line in your `worker_done` executive summary. If the line is not `<provider>/qwen3.8-27b-nvfp4`, stop immediately, change nothing, and report `--outcome failed` with the observed line.
+- **Denied content (P3/P5 exact strings):** the private-operations scrub targets `<cluster-endpoint>:6443`, `~/.kube/config`, `<registry>/<project>/cbse-test` (as a baked-in default), `runs-on: [self-hosted, linux, x64, <runner-label>]` — never institution attribution (LICENSE, copyright headers, paper references) and never anything in the harness scripts (R4).
 
 ## 6. Slices and the file-ownership partition (canonical)
 
@@ -93,7 +93,7 @@ Every slice's acceptance recipe, plus the manager's own reviewer evidence, uses 
 **Private-string scan** (charter §4/§11 items; scope = the slice's owned paths):
 
 ```sh
-LC_ALL=C grep -rnE '192\.168\.|registry\.unibw\.de|i31bdase|cbse-k3s|/home/[^ )`]*\.kube|ai\.forge' -- <paths...>
+LC_ALL=C grep -rnE '<private-ip-prefix>|<registry>|<project>|<runner-label>|/home/[^ )`]*\.kube|<provider>' -- <paths...>
 ```
 
 Clean state: grep exits 1 with no output. A hit is a finding the slice must remove (or, in A4's preserved-copy case only, explicitly declare and justify as D2-bound content).
@@ -130,5 +130,5 @@ Status vocabulary per slice: `complete` / `incomplete` / `verification-blocked`,
 |---|---|
 | D1 | **alpha2 / alpha3 confirmed** (deletions licensed, including the `COMPONENT_DESIGN_GOALS.md` fix); `test/compat/eds-sm/` + root `hack/` **pending** — sub-steps blocked |
 | D3 | **relocate** — A4 stages the preserved copy; public `cluster-smoke.yml` deletion blocked on the user's preservation confirmation (follow-up dispatch) |
-| D2 | informational — user creates cbse-labs when accepting A4's manifest; user-executed relocation |
+| D2 | informational — user creates <private-labs-repo> when accepting A4's manifest; user-executed relocation |
 | D4 / D5 / D6 | informational (B-package milestones); untouched |

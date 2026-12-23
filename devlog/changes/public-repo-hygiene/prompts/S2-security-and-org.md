@@ -29,7 +29,7 @@ Exactly two files: `README.md` and `SECURITY.md`. Untouchable: everything else �
 
 ## Observable acceptance (all echoed in your worker_done; the manager re-runs each)
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Resolution proof: `grep -rn "<your-org>" README.md SECURITY.md` → rc=1 (no placeholders remain); `grep -n "D4NS3U" README.md` shows the badge and clone URLs resolved; `grep -n "PLACEHOLDER" SECURITY.md` → rc=1.
 3. Channel proof: `grep -n -i "report a vulnerability\|private vulnerability" SECURITY.md` shows the channel wording; the file contains no fabricated email/address.
 4. Containment: `git status --short` shows your edits as modifications of exactly `README.md` and `SECURITY.md` (plus the parallel L1 worker's expected in-flight header edits across source files and its CDG section — recognized co-residents, outside your two files but never yours to touch or revert).

@@ -12,7 +12,7 @@ The experiment's terminal branches are now live-proven on the cluster: **three `
 | [T2 — the readiness watchdog](slices/T2-readiness-watchdog.md) | `50bc0f5` | `task_b2748273b7ac` / `ctx_ead6261c54a9` → review `task_41c7206f8826` / `ctx_a844caa23d0a` | **approve** |
 | [T3 — the F-crash chain](slices/T3-fcrash-chain-spec.md) | `3a25de6` + `5524e4e` + `a962c4e` + `1d2c8ee` | `task_2a303d0c9e60` / `ctx_40d8b7540c9b` (one stop-and-ask: the result-sink trigger's empirical invalidation) → review `task_1ce78f8cbe6e` / `ctx_878affc8dac7` | **approve** |
 
-Every implementer attested `ai.forge/qwen3.8-27b-nvfp4`; every reviewer attested `ai.forge/glm`. All dispatches carried the orchestration trailer; workers never touched `main`.
+Every implementer attested `<provider>/qwen3.8-27b-nvfp4`; every reviewer attested `<provider>/glm`. All dispatches carried the orchestration trailer; workers never touched `main`.
 
 ## The settlement story (the gate earned its keep — three catches)
 

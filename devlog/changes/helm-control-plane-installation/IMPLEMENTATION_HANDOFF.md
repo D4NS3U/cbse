@@ -16,8 +16,8 @@ This is the durable routing ledger for [FEATURE.md](FEATURE.md). Slice states us
 ## H1 settlement (2026-11-02)
 
 - **Run:** `run_019967646d6d`
-- **Implementation:** task `task_863c88586e8e`, dispatch `ctx_5e875c8442d6`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`.
-- **Independent review:** task `task_538e39970502`, dispatch `ctx_f364b232c6d2`, runtime attestation `ai.forge/glm`, verdict **approve** on exact HEAD `2ac80718fa87208c562b7d8d49dd2987806c5af0`.
+- **Implementation:** task `task_863c88586e8e`, dispatch `ctx_5e875c8442d6`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`.
+- **Independent review:** task `task_538e39970502`, dispatch `ctx_f364b232c6d2`, runtime attestation `<provider>/glm`, verdict **approve** on exact HEAD `2ac80718fa87208c562b7d8d49dd2987806c5af0`.
 - **Landing:** feature-branch merge commit `bcc6d87`; the H1 child worktree and slice branch were removed after evidence preservation. `main` remains untouched until final settlement and explicit user approval.
 - **Reports (untracked, main repo):** `artifacts/orchestration/helm-H1-implementation-report.md`, `artifacts/orchestration/helm-H1-review.md`.
 
@@ -44,8 +44,8 @@ H1 additionally owns one `.gitignore` line: `/bin/helm-*`, directly mirroring th
 ## H2 settlement (2026-11-03)
 
 - **Run:** `run_0439c86c2523`
-- **Implementation:** task `task_51a6a19ef90d`, dispatch `ctx_c8db95681449`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`.
-- **Independent review:** task `task_3f447409283b`, dispatch `ctx_5075b3aa1cd6`, runtime attestation `ai.forge/glm`, verdict **approve** on exact HEAD `c0d06668a1bf984a23906e75123c24f6ae6e1036`.
+- **Implementation:** task `task_51a6a19ef90d`, dispatch `ctx_c8db95681449`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`.
+- **Independent review:** task `task_3f447409283b`, dispatch `ctx_5075b3aa1cd6`, runtime attestation `<provider>/glm`, verdict **approve** on exact HEAD `c0d06668a1bf984a23906e75123c24f6ae6e1036`.
 - **Landing:** feature-branch merge commit `6969513`; `main` was not touched.
 - **Reports (untracked, feature checkout):** `artifacts/orchestration/helm-H2-implementation-report.md`, `artifacts/orchestration/helm-H2-review.md`.
 
@@ -71,8 +71,8 @@ H2 review finding **F-R1** is non-blocking for the H2-only render but blocking f
 ## H3 and W2 settlement (2026-11-04)
 
 - **Run:** `run_0fc1d77cedef`
-- **Implementation:** task `task_7542d62a9b39`, dispatch `ctx_f073ca1b2b80`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`.
-- **Independent review:** task `task_ebc4071edf5a`, dispatch `ctx_d058ce75be58`, runtime attestation `ai.forge/glm`, verdict **approve** on exact HEAD `60b9a3efdf000df6ea8f4b0e25cdf39fa593573a`.
+- **Implementation:** task `task_7542d62a9b39`, dispatch `ctx_f073ca1b2b80`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`.
+- **Independent review:** task `task_ebc4071edf5a`, dispatch `ctx_d058ce75be58`, runtime attestation `<provider>/glm`, verdict **approve** on exact HEAD `60b9a3efdf000df6ea8f4b0e25cdf39fa593573a`.
 - **Landing:** feature-branch merge commit `e465775`; `main` was not touched.
 - **Reports (untracked, feature checkout):** `artifacts/orchestration/helm-H3-implementation-report.md`, `artifacts/orchestration/helm-H3-review.md`.
 
@@ -107,8 +107,8 @@ The W2 run proves manifest-path compatibility of the H2 application/image change
 ## H4 settlement (2026-11-04)
 
 - **Run:** `run_027bd9caedc7`
-- **Implementation:** task `task_10c941a7c8ae`, dispatch `ctx_c610b8a40a7c`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`; whitespace-only correction task `task_1bb82b4e9a5c`, dispatch `ctx_9dfd83e19d89`, corrected HEAD `0d4800c2edc72554b5869e5d771e07b1778bb150`.
-- **Independent review:** task `task_d94fe39521f9`, dispatch `ctx_e30bf75255fd`, runtime attestation `ai.forge/glm`, verdict **approve** on exact corrected HEAD.
+- **Implementation:** task `task_10c941a7c8ae`, dispatch `ctx_c610b8a40a7c`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`; whitespace-only correction task `task_1bb82b4e9a5c`, dispatch `ctx_9dfd83e19d89`, corrected HEAD `0d4800c2edc72554b5869e5d771e07b1778bb150`.
+- **Independent review:** task `task_d94fe39521f9`, dispatch `ctx_e30bf75255fd`, runtime attestation `<provider>/glm`, verdict **approve** on exact corrected HEAD.
 - **Landing:** feature-branch merge commit `b453fff`; `main` was not touched.
 - **Reports (untracked, feature checkout):** `artifacts/orchestration/helm-H4-implementation-report.md`, `artifacts/orchestration/helm-H4-review.md`.
 
@@ -142,9 +142,9 @@ The ruled distroless source cannot execute the required validation and recovery 
 ## H5 settlement (2026-11-25)
 
 - **Run:** `run_5f3031d1e91d`
-- **Implementation:** task `task_9298dfd646fc`, dispatch `ctx_4f76fb314ca2`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`, commit `f27eb5d`.
+- **Implementation:** task `task_9298dfd646fc`, dispatch `ctx_4f76fb314ca2`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`, commit `f27eb5d`.
 - **Licensed blocker fix:** task `task_aefabc05d011`, dispatch `ctx_a1ec5ff5b407`, corrected HEAD `abe40ff`; the Scenario Manager aggregate pass now lists only the validated watch namespace rather than requiring forbidden cluster-wide access.
-- **Independent review:** task `task_70e21d3bf134`, dispatch `ctx_8535acddab64`, runtime attestation `ai.forge/glm`, verdict **approve** on exact HEAD `abe40ff`.
+- **Independent review:** task `task_70e21d3bf134`, dispatch `ctx_8535acddab64`, runtime attestation `<provider>/glm`, verdict **approve** on exact HEAD `abe40ff`.
 - **Landing:** feature-branch merge commit `8267460`; `main` remains untouched.
 - **Reports (untracked):** `artifacts/orchestration/helm-H5-implementation-report.md`, `artifacts/orchestration/helm-H5-review.md`.
 
@@ -167,9 +167,9 @@ Independent review recorded non-blocking observations for later maintenance: a c
 
 ## H6 settlement (2026-11-25)
 
-- **Implementation:** task `task_61f0462a36de`, dispatch `ctx_e466eed45d70`, runtime attestation `ai.forge/qwen3.8-27b-nvfp4`, implementation commit `32d2856`.
+- **Implementation:** task `task_61f0462a36de`, dispatch `ctx_e466eed45d70`, runtime attestation `<provider>/qwen3.8-27b-nvfp4`, implementation commit `32d2856`.
 - **Review-fix round:** task `task_ddc088b582a5`, dispatch `ctx_98423aaedeb2`, corrected HEAD `5c75b87`.
-- **Independent review:** task `task_87955da87dbc`, dispatch `ctx_7f69a86795fd`, initial `request-fixes`; re-review task `task_e4621c06ac61`, dispatch `ctx_f0920b45296b`, runtime attestation `ai.forge/glm`, verdict **approve** on exact corrected HEAD `5c75b87`.
+- **Independent review:** task `task_87955da87dbc`, dispatch `ctx_7f69a86795fd`, initial `request-fixes`; re-review task `task_e4621c06ac61`, dispatch `ctx_f0920b45296b`, runtime attestation `<provider>/glm`, verdict **approve** on exact corrected HEAD `5c75b87`.
 - **Landing:** feature-branch merge commit `6796c8a`; `main` remains untouched.
 - **Reports (untracked):** `artifacts/orchestration/helm-H6-implementation-report.md`, `artifacts/orchestration/helm-H6-review.md`.
 

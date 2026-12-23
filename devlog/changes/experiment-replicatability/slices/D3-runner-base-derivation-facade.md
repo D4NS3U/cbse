@@ -130,7 +130,7 @@ slice, that is a normative-spec question, not a D3 extension.
 ## Observable acceptance
 
 1. The MANAGER.md runtime attestation command reports provider/model
-   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
+   `<provider>/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff is limited to Target paths.
 3. Direct runner-base unit suite passes all six literal golden vectors.
 4. Negative matrix covers every malformed category, all four missing fields,

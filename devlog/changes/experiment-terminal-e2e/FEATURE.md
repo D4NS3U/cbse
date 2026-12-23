@@ -41,7 +41,7 @@ The landed terminal phase machine is proven live only for the `Finished` chain (
 - **Scope discipline:** exactly the slice's ownership partition; the green experiment's profile and every landed contract stay untouched; discovered gaps stop-and-ask.
 - **Test integrity:** never weaken, delete, skip, or rewrite a test to conceal a failure; the green specs stay byte-identical.
 - **Branch discipline:** implementation lands on the dedicated feature branch (Orca-managed worktree off `main`); workers commit only to that branch with the `[orchestration: task <id> dispatch <id>]` trailer; the merge to `main` is one user-approved event at settlement. Independent review lane (`glm`) per `MANAGER.md`.
-- **Secrets hygiene; verification honesty; runtime attestation** (`printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`, expected `ai.forge/qwen3.8-27b-nvfp4` for implementers, `ai.forge/glm` for reviewers).
+- **Secrets hygiene; verification honesty; runtime attestation** (`printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`, expected `<provider>/qwen3.8-27b-nvfp4` for implementers, `<provider>/glm` for reviewers).
 
 ## 6. Slices (task specs are authored per slice at its dispatch wave)
 

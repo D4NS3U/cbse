@@ -16,8 +16,8 @@ tip; all commits trailed per the orchestration discipline).
 | E5 — the documentation | **complete** | CDG (the per-experiment EDS architecture, the SBO wire, the reference-EDS section), the detail-DB README rework; glm review request-changes → resolved at settlement |
 
 All five waves ran under the ruled parallel discipline (W1 = E1 ∥ E2 ∥ E3),
-each implementer on `ai.forge/qwen3.8-27b-nvfp4` with an independent
-`ai.forge/glm` review lane (lane separation attested per report; reports under
+each implementer on `<provider>/qwen3.8-27b-nvfp4` with an independent
+`<provider>/glm` review lane (lane separation attested per report; reports under
 `artifacts/orchestration/`).
 
 ## The settlement gates

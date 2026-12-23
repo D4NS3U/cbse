@@ -32,12 +32,12 @@ Everything else is out of bounds — this slice changes **no code** (no Go, no S
 
 ## Observable acceptance (run and echo all in `worker_done`; the manager re-runs each from a fresh shell)
 
-1. **Attestation first:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (mismatch → stop, `--outcome failed`).
+1. **Attestation first:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (mismatch → stop, `--outcome failed`).
 2. **Containment:** `git status --short` shows exactly the two files; nothing else.
 3. **Fact receipts:** for each new/changed technical claim, the code anchor it was verified against (a table: claim → file:line) — at minimum: the operator's EDS child naming + gate membership + image validation; the API endpoint list; the DDL six objects + the view form; the id floor 5; the mock's `EDS_FINALIZE` + `experiment_type` behavior; the SBO wire JSON (each example byte-compared against the §5 pin); the readiness-gate sentence.
 4. **Wire examples:** each JSON example in the updated EDS section echoed next to its §5 canonical form (identical, or the documented legacy-absent variant).
 5. **Link check:** every relative link in both files resolves (the repo link-check convention); the stale "(Slice 05)" reference is gone.
-6. **C1 scan:** `grep -nE 'registry\.unibw\.de|i31bdase|192\.168\.|/home/[^ ]*\.kube' docs/COMPONENT_DESIGN_GOALS.md component-templates/scenario-detail-database/README.md` → no output.
+6. **C1 scan:** `grep -nE '<registry>|<project>|<private-ip-prefix>|/home/[^ ]*\.kube' docs/COMPONENT_DESIGN_GOALS.md component-templates/scenario-detail-database/README.md` → no output.
 7. **Commit receipts:** HEAD on `D4NS3U/experimental-design-service`, the trailer present, clean final `git status`.
 
 ## Completion protocol

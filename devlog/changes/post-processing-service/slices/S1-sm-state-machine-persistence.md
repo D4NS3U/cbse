@@ -55,7 +55,7 @@ Sole owner of the six listed packages in this wave. No parallel wave-mate is act
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently from a fresh shell):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Containment: `git status --short` shows only files inside your six packages.
 3. `cd scenario-manager && go build ./... && go vet ./...` → rc=0 receipts.
 4. `make test-fast` rc=0 final receipt (mandatory — echo the tail line with the rc).

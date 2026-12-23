@@ -47,7 +47,7 @@ Sole owner of the operator controller surfaces + the one licensed e2e assert. Di
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` — your files plus expected co-resident wave-mate files; zero files outside the three partitions.
 3. `cd experiment-operator && go build ./... && go vet ./...` → rc=0.
 4. `make test-fast` rc=0 final receipt (mandatory — includes the operator envtest suite and the e2e compile pass over your licensed smoke_test.go edit).

@@ -11,7 +11,7 @@
 **Parallel wave (binding):** E1 (`component-templates/experimental-design-service/**` + `go.work` + three Makefile line-contacts) and E2 (`experiment-operator/**`) run alongside you in this same worktree — their uncommitted files are expected co-residency; never touch them; stage only your own partition (explicit `git add <paths>`, never bare `git add .`).
 
 **Mandatory protocol (no exceptions):**
-- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `ai.forge/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
+- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `<provider>/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
 - **Session hygiene (binding):** keep tool outputs small (`head`/`tail`/`grep -n`); gather evidence incrementally per completed requirement — never batch everything into one giant end-session run.
 - **Read-only specs:** FEATURE.md, slices, MANAGER.md, devlog/**, AGENTS.md — never edit them.
 - **Commits:** to the feature branch only (never `main`), every commit carrying `[orchestration: task <task-id> dispatch <dispatch-id>]` (IDs from your preamble); leave the branch test-green at completion.
