@@ -141,7 +141,7 @@ func validExperiment(name string) *experimentalpha4.SimulationExperiment {
 		Spec: experimentalpha4.SimulationExperimentSpec{
 			Randomness: experimentalpha4.RandomnessSpec{RootSeed: &rootSeed},
 			DetailDatabase: experimentalpha4.DatabaseSpec{
-				Image:    "registry.unibw.de/i31bdase/cbse-test/detaildb@sha256:" + shaA,
+				Image:    "registry.example.com/i31bdase/cbse-test/detaildb@sha256:" + shaA,
 				DBName:   "detail",
 				User:     "du",
 				Password: "dp",
@@ -155,15 +155,15 @@ func validExperiment(name string) *experimentalpha4.SimulationExperiment {
 				Port:     5432,
 			},
 			Translator: experimentalpha4.TranslatorSpec{
-				Image:                 "registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + shaA,
-				Repository:            "registry.unibw.de/i31bdase/cbse-test-runner",
-				BaseImage:             "registry.unibw.de/i31bdase/cbse-test/base@sha256:" + shaA,
-				BuilderImage:          "registry.unibw.de/i31bdase/cbse-test/buildkit@sha256:" + shaA,
+				Image:                 "registry.example.com/i31bdase/cbse-test/translator@sha256:" + shaA,
+				Repository:            "registry.example.com/i31bdase/cbse-test-runner",
+				BaseImage:             "registry.example.com/i31bdase/cbse-test/base@sha256:" + shaA,
+				BuilderImage:          "registry.example.com/i31bdase/cbse-test/buildkit@sha256:" + shaA,
 				RegistryAuthSecretRef: corev1.LocalObjectReference{Name: "cbse-registry-auth"},
 				Port:                  8080,
 			},
 			PostProcessingService: experimentalpha4.PostProcessingSpec{
-				Image:       "registry.unibw.de/i31bdase/cbse-test/pps@sha256:" + shaA,
+				Image:       "registry.example.com/i31bdase/cbse-test/pps@sha256:" + shaA,
 				ServiceType: experimentalpha4.ServiceTypeClusterIP,
 				Port:        8081,
 				Command:     []string{"/usr/local/bin/pps"},
@@ -171,7 +171,7 @@ func validExperiment(name string) *experimentalpha4.SimulationExperiment {
 			},
 			ExperimentalDesignService: experimentalpha4.ExperimentalDesignServiceSpec{
 				Design:      "reference alpha4 design",
-				Image:       "registry.unibw.de/i31bdase/cbse-test/eds@sha256:" + shaA,
+				Image:       "registry.example.com/i31bdase/cbse-test/eds@sha256:" + shaA,
 				ServiceType: experimentalpha4.ServiceTypeClusterIP,
 				Port:        8082,
 				Command:     []string{"/usr/local/bin/eds"},
@@ -182,9 +182,9 @@ func validExperiment(name string) *experimentalpha4.SimulationExperiment {
 }
 
 // goodRegistrySecret is the valid cbse-registry-auth Secret with basic auth for
-// registry.unibw.de.
+// registry.example.com.
 func goodRegistrySecret() *corev1.Secret {
-	return dockerConfigSecret(map[string]string{"registry.unibw.de": "robot:secret"}, nil, "")
+	return dockerConfigSecret(map[string]string{"registry.example.com": "robot:secret"}, nil, "")
 }
 
 // dockerConfigSecret builds a cbse-registry-auth Secret from raw auths, optional
@@ -691,10 +691,10 @@ func TestAlpha4HappyPathProvisioning(t *testing.T) {
 	// Translator ConfigMap with REPOSITORY and BASEIMAGE.
 	cm := &corev1.ConfigMap{}
 	mustExist(t, cm, "exp-happy-translator-cfg")
-	if cm.Data["REPOSITORY"] != "registry.unibw.de/i31bdase/cbse-test-runner" {
+	if cm.Data["REPOSITORY"] != "registry.example.com/i31bdase/cbse-test-runner" {
 		t.Fatalf("configmap REPOSITORY = %q", cm.Data["REPOSITORY"])
 	}
-	if !strings.HasPrefix(cm.Data["BASEIMAGE"], "registry.unibw.de/") {
+	if !strings.HasPrefix(cm.Data["BASEIMAGE"], "registry.example.com/") {
 		t.Fatalf("configmap BASEIMAGE = %q", cm.Data["BASEIMAGE"])
 	}
 
@@ -738,7 +738,7 @@ func TestAlpha4HappyPathProvisioning(t *testing.T) {
 
 	ppsCtr := containerByName(t, ppsDep, "pps")
 	// Verbatim image/port/command/args pass-through from spec.postProcessingService.
-	if got := ppsCtr.Image; got != "registry.unibw.de/i31bdase/cbse-test/pps@sha256:"+shaA {
+	if got := ppsCtr.Image; got != "registry.example.com/i31bdase/cbse-test/pps@sha256:"+shaA {
 		t.Fatalf("pps image = %q", got)
 	}
 	if len(ppsCtr.Ports) != 1 || ppsCtr.Ports[0].ContainerPort != 8081 {
@@ -917,14 +917,14 @@ func TestAlpha4RegistrySecretValidation(t *testing.T) {
 		}()},
 		{"missing creds", dockerConfigSecret(map[string]string{"registry.example.test": "u:p"}, nil, "")},
 		{"token only", func() *corev1.Secret {
-			raw, _ := json.Marshal(map[string]any{"auths": map[string]any{"registry.unibw.de": map[string]any{"identitytoken": "tok"}}})
+			raw, _ := json.Marshal(map[string]any{"auths": map[string]any{"registry.example.com": map[string]any{"identitytoken": "tok"}}})
 			return &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "cbse-registry-auth", Namespace: alpha4TestNamespace},
 				Type:       corev1.SecretType("kubernetes.io/dockerconfigjson"),
 				Data:       map[string][]byte{".dockerconfigjson": raw},
 			}
 		}()},
-		{"helper only", dockerConfigSecret(nil, map[string]string{"registry.unibw.de": "desktop"}, "")},
+		{"helper only", dockerConfigSecret(nil, map[string]string{"registry.example.com": "desktop"}, "")},
 		{"creds store only", dockerConfigSecret(nil, nil, "desktop")},
 	}
 	for _, c := range cases {
@@ -1084,7 +1084,7 @@ func TestAlpha4ImmutableUpdateRejected(t *testing.T) {
 
 	// Attempt an immutable update: change translator.image (CRD XValidation rejects).
 	inst := getExperiment(t, key)
-	inst.Spec.Translator.Image = "registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("b", 64)
+	inst.Spec.Translator.Image = "registry.example.com/i31bdase/cbse-test/translator@sha256:" + strings.Repeat("b", 64)
 	if err := alpha4Client.Update(ctx, inst); err == nil {
 		t.Fatalf("immutable translator.image update was accepted by the CRD; want rejection")
 	}
@@ -1396,7 +1396,7 @@ func TestAlpha4EDSProvisioningContract(t *testing.T) {
 	ctr := containerByName(t, dep, "eds")
 	// Verbatim image/port/command/args pass-through from
 	// spec.experimentalDesignService.
-	if got := ctr.Image; got != "registry.unibw.de/i31bdase/cbse-test/eds@sha256:"+shaA {
+	if got := ctr.Image; got != "registry.example.com/i31bdase/cbse-test/eds@sha256:"+shaA {
 		t.Fatalf("eds image = %q", got)
 	}
 	if len(ctr.Ports) != 1 || ctr.Ports[0].ContainerPort != 8082 {
@@ -1520,7 +1520,7 @@ func TestAlpha4EDSImageValidationRejected(t *testing.T) {
 	key := types.NamespacedName{Name: "exp-eds-badimg", Namespace: alpha4TestNamespace}
 	ensureRegistrySecret(t, goodRegistrySecret())
 	exp := validExperiment("exp-eds-badimg")
-	exp.Spec.ExperimentalDesignService.Image = "registry.unibw.de/i31bdase/cbse-test/eds:v1" // tagged, not digested
+	exp.Spec.ExperimentalDesignService.Image = "registry.example.com/i31bdase/cbse-test/eds:v1" // tagged, not digested
 	key = createExperiment(t, exp)
 
 	r := newReconciler(func(_ context.Context, _ dbendpoint.Endpoint) error { return nil })

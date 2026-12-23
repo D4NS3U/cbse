@@ -50,7 +50,7 @@ func TestValidateDigestImage(t *testing.T) {
 
 func TestValidateRepository(t *testing.T) {
 	valid := []string{
-		"registry.unibw.de/i31bdase/cbse-test-runner",
+		"registry.example.com/i31bdase/cbse-test-runner",
 		"registry.example.com:5000/team/image",
 		"image",
 	}
