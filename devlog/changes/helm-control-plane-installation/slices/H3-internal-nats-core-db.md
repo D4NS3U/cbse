@@ -97,7 +97,7 @@ Only Target paths. Report any NATS health-endpoint incompatibility with the sele
 
 ## Observable acceptance
 
-1. Attestation → `ai.forge/qwen3.8-27b-nvfp4`.
+1. Attestation → `<provider>/qwen3.8-27b-nvfp4`.
 2. Containment: Target paths only.
 3. `make helm-lint` and `make helm-render` → rc=0.
 4. `make test-helm-chart` → rc=0; data-plane assertion script runs.

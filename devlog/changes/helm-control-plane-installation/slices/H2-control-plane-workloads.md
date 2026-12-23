@@ -118,7 +118,7 @@ Own only Target paths. H3 may add `test/helm/assert-data-plane.sh` concurrently.
 
 ## Observable acceptance
 
-1. Runtime attestation → `ai.forge/qwen3.8-27b-nvfp4`.
+1. Runtime attestation → `<provider>/qwen3.8-27b-nvfp4`.
 2. Containment: only Target paths changed.
 3. `cd scenario-manager && go test -race ./internal/health ./internal/core/... && go vet ./...` → rc=0.
 4. `cd experiment-operator && go test ./internal/controller/...` with envtest assets → rc=0; named cases prove EDS/PPS pull Secrets.

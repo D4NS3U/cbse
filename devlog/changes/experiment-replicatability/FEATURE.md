@@ -169,7 +169,7 @@ Workers may not introduce additional named patterns without a manager amendment.
 14. Result provenance contains no database credentials or Secret material.
 15. Every implementation commit stays on its dispatched child branch and
     carries `[orchestration: task … dispatch …]` trailers.
-16. Implementation uses `ai.forge/qwen3.8-27b-nvfp4`; independent review uses
+16. Implementation uses `<provider>/qwen3.8-27b-nvfp4`; independent review uses
     `simaicloud1/zai-org/GLM-5.3-Flash` with Pi thinking level `high`; both
     attest with `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL`. Historical D1–D4
     reviews used `mistral/mistral-large-4`; D5 onward uses the GLM review lane.

@@ -39,7 +39,7 @@ Sole owner of `test/e2e/smoke_test.go` in this solo wave. Discovered gaps → re
 
 Run and echo all of these in `worker_done` (the manager re-runs each, then runs the settlement smoke):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` shows only `test/e2e/smoke_test.go`.
 3. `make test-fast` rc=0 final receipt (mandatory — includes the e2e compile/vet over your spec).
 4. `cd test/e2e && go vet -tags=e2e ./... && go test -tags=e2e -run '^$' ./...` (compile-only) → rc=0.

@@ -2,7 +2,7 @@
 
 **Status: complete** (Wave 3, settled 2026-10-01 after the settlement gate's three findings; approved on the first review round).
 
-- **Task/Dispatch:** `task_2a303d0c9e60` / `ctx_40d8b7540c9b` (implementer, attested `ai.forge/qwen3.8-27b-nvfp4`); review `task_1ce78f8cbe6e` / `ctx_878affc8dac7` (reviewer `ai.forge/glm`, verdict **approve**).
+- **Task/Dispatch:** `task_2a303d0c9e60` / `ctx_40d8b7540c9b` (implementer, attested `<provider>/qwen3.8-27b-nvfp4`); review `task_1ce78f8cbe6e` / `ctx_878affc8dac7` (reviewer `<provider>/glm`, verdict **approve**).
 - **Branch commits:** `3a25de6` (the spec, +306 pure insertions) + the settlement fixes `5524e4e` (the operator's events RBAC), `a962c4e` (the harness timeout), `1d2c8ee` (the triage correction) on `D4NS3U/experiment-terminal-e2e`.
 - **The trigger's design history (all recorded in the design note):** the crashing recipe required reference-DB CHECK surgery (abandoned); the misdirected result sink was **empirically disproven by the implementer's stop-and-ask** (the runner self-provisions its result table via `CREATE TABLE IF NOT EXISTS` with owner credentials — every runner exits 0 and the experiment lands `Finished`); re-ruled to the **job-deadline delta** — `runner.jobTemplate.spec.activeDeadlineSeconds: 1`, a validated allow-listed CR field the SM's effective-Job builder passes through: the runner Job is killed at one second → `JobFailed` (`DeadlineExceeded`) → `ObservationFailed` → the guarded `InProcessing → Failed` → verdict `Failed` (fail-fast) → phase `Failed` (+ Event, sticky). The eds-mock is unchanged; the spec launches it one-shot (`PROJECT_NAME` = the red project).
 - **The settlement gate's three findings (all manager-fixed with full recording, all invisible to the review lanes):**

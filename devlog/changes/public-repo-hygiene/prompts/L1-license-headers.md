@@ -45,7 +45,7 @@
 
 ## Observable acceptance (all echoed in your worker_done; the manager re-runs each)
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Completeness: for each class, `git ls-files -- '*.go'` / `'*.sh'` / `'*.py'` (minus worktree-absent paths) | xargs grep -L -F "Copyright 2025-2026 Daniel Seufferth" → empty list each.
 3. Normalization: `grep -rn "Copyright 2025\."` over tracked `*.go` → rc=1 (the canonical form contains none with bare dot); old `/*` boilerplate gone from `hack/boilerplate.go.txt`.
 4. Generation idempotence: a second `make -C experiment-operator generate` run produces a zero-byte diff; `License` untouched: empty `git status --short -- LICENSE`.

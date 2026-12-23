@@ -129,7 +129,7 @@ the Pod is D3.
 ## Observable acceptance
 
 1. The MANAGER.md runtime attestation command reports provider/model
-   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
+   `<provider>/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff containment is Target paths only.
 3. Operator targeted tests reject all four names in runner, sidecar, ordinary
    init, and native-sidecar containers while accepting unrelated names.

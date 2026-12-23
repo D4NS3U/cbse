@@ -49,7 +49,7 @@ This feature completes the scenario end-state: a **reference PostProcessingServi
 - **Test integrity.** Never weaken, delete, skip, or rewrite a test to conceal a failure; harness invariants that this feature legitimately outgrows (the 6-component set) are updated *with the feature*, never around it.
 - **Secrets hygiene.** No credential material in commands, logs, specs, or artifacts; environment only.
 - **Verification honesty.** `complete` / `incomplete` / `verification-blocked` vocabulary; every change maps to a numbered requirement; every requirement verifies in a named tier.
-- **Runtime attestation.** Pi workers run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` at the first checkpoint and repeat the verbatim output in their `worker_done` summary; expected line `ai.forge/qwen3.8-27b-nvfp4`; mismatch → stop, change nothing, report failed.
+- **Runtime attestation.** Pi workers run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` at the first checkpoint and repeat the verbatim output in their `worker_done` summary; expected line `<provider>/qwen3.8-27b-nvfp4`; mismatch → stop, change nothing, report failed.
 - **Normative spec.** This FEATURE.md + the assigned slice + `AGENTS.md` are read-only for workers; slice specs cite this file.
 - **Idempotency across restarts.** Every new externally-visible effect (evaluation publication, round Jobs, verdict application, PPS consumer lifecycle) survives an SM/PPS restart exactly once per its guard.
 - **No commits** (workers leave the tree reviewable; the user or the delegated manager commits).

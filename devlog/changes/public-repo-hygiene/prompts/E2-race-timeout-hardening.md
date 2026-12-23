@@ -26,7 +26,7 @@ Exactly two files: the repository-root `Makefile` (one invocation line) and `CHA
 
 ## Observable acceptance (all echoed in your `worker_done`; the manager re-runs each)
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Diff discipline: `git diff Makefile` shows exactly one changed line (`-timeout 30m` added to the translator race invocation; zero other hunks); `git diff CHANGELOG.md` shows exactly one added bullet.
 3. Grep proof: `grep -n "timeout 30m" Makefile` shows the line; `grep -c "go test -race" Makefile` unchanged (2); `grep -n "go test -race ./..." Makefile` shows the scenario-manager line still default-timeout.
 4. Tier proof: `make test-fast` rc=0 — echo the command's final rc line.

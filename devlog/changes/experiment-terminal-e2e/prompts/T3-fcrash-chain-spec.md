@@ -45,7 +45,7 @@ Exactly: `test/e2e/smoke_test.go` (one `It` block + local helpers). Any discover
    ```bash
    printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"
    ```
-   Expected exactly `ai.forge/qwen3.8-27b-nvfp4`. On mismatch: stop, report `failed`.
+   Expected exactly `<provider>/qwen3.8-27b-nvfp4`. On mismatch: stop, report `failed`.
 2. `make test-fast` from the repo root: rc=0 (includes the e2e compile for `test/e2e`).
 3. Greps for the report: the new `It(...)` present; the host-form `resultDatabase` delta (host = the red detaildb service, the reused credentials); the mock launch with `PROJECT_NAME` and its teardown; `git diff --numstat` shows one file, insertions only.
 4. `worker_done` from the dispatched terminal, exactly once, with: a three-sentence executive summary, both lifecycle IDs, `--outcome succeeded|failed`, the branch HEAD SHA, a one-line diff summary, `--files-modified`, `--report-path` (`artifacts/orchestration/<task-id>-report.md`), and the attestation line. Then idle.

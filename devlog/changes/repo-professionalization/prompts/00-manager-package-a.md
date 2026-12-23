@@ -18,7 +18,7 @@ Author nothing for Packages B and C: their gates are closed. Write no B/C specs,
 Ask the user, in ONE batched message, exactly these two charter gates (§9) and stop until answered:
 
 - **D1** — deletion confirmation, itemized: `experiment-operator/api/alpha2/`, `experiment-operator/api/alpha3/`, `test/compat/eds-sm/`, `hack/`. No A2 dispatch before every listed item is explicitly confirmed.
-- **D3** — the fate of `.github/workflows/cluster-smoke.yml`: relocate (preserve a copy for the future cbse-labs repo) or keep as an interim self-hosted leg until Package C. If relocation is chosen but cbse-labs does not yet exist (D2 open), the preserved copy is staged inside the A4 deliverables and the public file is deleted only after the user confirms the preservation.
+- **D3** — the fate of `.github/workflows/cluster-smoke.yml`: relocate (preserve a copy for the future <private-labs-repo> repo) or keep as an interim self-hosted leg until Package C. If relocation is chosen but <private-labs-repo> does not yet exist (D2 open), the preserved copy is staged inside the A4 deliverables and the public file is deleted only after the user confirms the preservation.
 
 Note in the same message: D2/D4/D5/D6 remain informational for this run, and the user performs all git operations (P6) — workers leave everything uncommitted.
 
@@ -48,7 +48,7 @@ public-repo-hygiene/
 - **A1** — owns `README.md` (product rewrite), `CONTRIBUTING.md`, `CHANGELOG.md` (Keep-a-Changelog format seeded from `git log`), `SECURITY.md`, and LICENSE text *verification* (a LICENSE deviation is reported to the user, never edited).
 - **A2** — owns only its D1-confirmed deletions plus the single `docs/COMPONENT_DESIGN_GOALS.md` reference fix that deletion forces; its acceptance recipe is scoped to its own deletions and must NOT be judged on private strings that A3 owns (charter §8, R4); mandatory `make test-fast` rc=0 (includes `verify-generated`) evidence; documentation-cluster smoke is not required.
 - **A3** — owns `Makefile` (private default removed; `CBSE_REGISTRY` documented as required, environment-provided, never embedded private values), `AGENTS.md` (public-tone rewrite that keeps the tier contract and cluster-safety rules generic — the user-facing line sets stay truthful for the very next runs, R2), `docs/CBSE_TESTING_GUIDE.md` (re-anchored, public tone), and the D3-decided workflow-file sub-step; mandatory `make test-fast` rc=0 evidence after landing.
-- **A4** — owns only new files it creates under a new `devlog/changes/repo-professionalization/labs/` subdirectory (never `PROBLEM.md`, never `prompts/`): the cbse-labs content inventory, the move-list for `MANAGER.md` / `agents/**` / `devlog/**` / `docs/project-status.md`, the env-provider script template (`CBSE_REGISTRY`, `CBSE_REGISTRY_AUTH_FILE`, `KUBECONFIG` — template only, no private values), and the relocation runbook for the user to execute at D2.
+- **A4** — owns only new files it creates under a new `devlog/changes/repo-professionalization/labs/` subdirectory (never `PROBLEM.md`, never `prompts/`): the <private-labs-repo> content inventory, the move-list for `MANAGER.md` / `agents/**` / `devlog/**` / `docs/project-status.md`, the env-provider script template (`CBSE_REGISTRY`, `CBSE_REGISTRY_AUTH_FILE`, `KUBECONFIG` — template only, no private values), and the relocation runbook for the user to execute at D2.
 
 ## Step 3 — dispatch as parallel-safe waves
 
@@ -58,13 +58,13 @@ Open one Run (`run-create`), create the four Tasks with only their real ordering
 - **Wave 2 — after Wave 1 fully settles, intentionally serialized behind it (R2):** A3 ∥ A4. A3 rewrites the contract under which all workers work; A4 is pure new-file creation beneath the charter directory, so the two are ownership-disjoint.
 - After A3 lands, confirm at least one subsequent dispatch's normal `make test-fast` evidence shows workers still satisfy the rewritten `AGENTS.md`; record that confirmation in the handoff.
 
-Launch every pi worker per the Worker model policy — no `--model` flag on `worker-start`: `terminal create --worktree current --command "pi --model ai.forge/qwen3.8-27b-nvfp4"`, `terminal wait --for tui-idle`, then `worker-start --task <task_id> --terminal <handle> --worktree current`. Every dispatch spec (the `prompts/<slice>.md` you write) must include: the read order, the read-only treatment of all specs, `no commits` (P6), and the runtime attestation requirement — the worker runs `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` at its first checkpoint and repeats the verbatim output in its `worker_done` executive summary.
+Launch every pi worker per the Worker model policy — no `--model` flag on `worker-start`: `terminal create --worktree current --command "pi --model <provider>/qwen3.8-27b-nvfp4"`, `terminal wait --for tui-idle`, then `worker-start --task <task_id> --terminal <handle> --worktree current`. Every dispatch spec (the `prompts/<slice>.md` you write) must include: the read order, the read-only treatment of all specs, `no commits` (P6), and the runtime attestation requirement — the worker runs `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` at its first checkpoint and repeats the verbatim output in its `worker_done` executive summary.
 
 ## Step 4 — settle and verify (you are the evidence reviewer, not the implementer)
 
 Run the standard supervised loop: `check --wait` on `worker_done,escalation,question`, FIFO order, every message processed before its ack, questions escalated to the user, never answered by typing into a worker's terminal. Accept a settlement only when **all** hold:
 
-1. the attestation line reads `ai.forge/qwen3.8-27b-nvfp4`;
+1. the attestation line reads `<provider>/qwen3.8-27b-nvfp4`;
 2. the slice's scoped acceptance recipe passes **and you re-ran it yourself** from a fresh shell (grep recipe, R3 link check; for A2/A3 additionally the recorded `make test-fast` rc=0);
 3. `git status --short` shows changes exactly inside the slice's ownership partition — nothing outside it;
 4. the handoff records the slice state with its evidence.
@@ -81,7 +81,7 @@ End with the MANAGER.md per-Task report (Outcome / Evidence / Terminals / Blocke
 2. **Deliverables** — the paths: umbrella `FEATURE.md`, four slice specs, the dispatch prompts, and the handoff.
 3. **Fresh-clone checklist (§11)** — item by item: passes now (with evidence), improved but partial, blocked for later packages (expect item 2's grep-clean state to pass only after Wave 2).
 4. **Commit plan** — a suggested logical commit breakdown for the user to execute (example: one commit per slice, ordered staples-first, deletions isolated in a clearly labeled commit).
-5. **Next user actions** — commit decision; review of A4's labs prep; D2 (create cbse-labs) whenever the user accepts the prepared content; confirmations for any preserved-copy deletion in A3/D3; B/C gates unchanged and untouched.
+5. **Next user actions** — commit decision; review of A4's labs prep; D2 (create <private-labs-repo>) whenever the user accepts the prepared content; confirmations for any preserved-copy deletion in A3/D3; B/C gates unchanged and untouched.
 
 ## Hard prohibitions
 

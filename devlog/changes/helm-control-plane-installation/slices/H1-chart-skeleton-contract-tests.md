@@ -153,7 +153,7 @@ Sole owner of the Target paths. H2/H3 add their own templates and `test/helm/ass
 
 ## Observable acceptance
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → `ai.forge/qwen3.8-27b-nvfp4`.
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → `<provider>/qwen3.8-27b-nvfp4`.
 2. `git status --short` contains only Target paths.
 3. `bash -n test/harness/install-helm.sh test/harness/test-helm-chart.sh test/helm/assert-helpers.sh test/helm/assert-skeleton.sh` → rc=0.
 4. `make helm-lint` → rc=0 using the pinned Helm binary.

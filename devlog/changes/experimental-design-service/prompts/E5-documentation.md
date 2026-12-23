@@ -7,7 +7,7 @@
 **Target (summarized — the slice file is normative):** you own exactly two files — `docs/COMPONENT_DESIGN_GOALS.md` and `component-templates/scenario-detail-database/README.md`. **Documentation-only: no code, no SQL, no manifests, no Makefile.** Every technical statement must be true against the branch HEAD (your evidence receipts prove it); every relative link must resolve; no private strings anywhere (image references use placeholders).
 
 **Mandatory protocol (no exceptions):**
-- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `ai.forge/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
+- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `<provider>/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
 - **Session hygiene (binding):** keep tool outputs small (`head`/`tail`/`grep -n`); gather evidence incrementally per completed requirement.
 - **Read-only specs:** FEATURE.md, slices, MANAGER.md, AGENTS.md, devlog/** — never edit them.
 - **Commits:** to the feature branch only (never `main`), every commit carrying `[orchestration: task <task-id> dispatch <dispatch-id>]` (IDs from your preamble); leave the branch clean at completion.

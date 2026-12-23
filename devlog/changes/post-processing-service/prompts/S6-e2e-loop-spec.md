@@ -9,7 +9,7 @@
 **Change/Constraints (binding):** surgical — one new `It`; helpers unchanged; the other five specs byte-identical. `make test-fast` rc=0 mandatory (e2e compile runs inside it). No cluster operations, no `make test-smoke` — the settlement smoke (also re-verifying the S4R image) is the manager's gate. No commits (P6).
 
 **Mandatory protocol (no exceptions):**
-- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `ai.forge/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
+- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `<provider>/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
 - **Session hygiene (binding):** small outputs, incremental evidence — never a giant end-session batch.
 - **Read-only specs:** FEATURE.md, slices, MANAGER.md, devlog/**, AGENTS.md — never edit them.
 - **Completion:** `worker_done` exactly once: three-sentence executive summary; both lifecycle IDs (task + dispatch from your preamble); `--outcome succeeded|failed`; verbatim attestation line; the six evidence blocks; `--files-modified`. Read coordinator follow-ups at each natural checkpoint via `orchestration check --terminal <your_handle> --json`, and once more immediately before `worker_done`.

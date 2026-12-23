@@ -40,7 +40,7 @@ Exactly three committed files: the types file (status struct, markers, doc comme
    ```bash
    printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"
    ```
-   Expected exactly `ai.forge/qwen3.8-27b-nvfp4`. On mismatch: stop, report `failed`.
+   Expected exactly `<provider>/qwen3.8-27b-nvfp4`. On mismatch: stop, report `failed`.
 2. `make verify-generated` from the repo root: rc=0, byte-stable.
 3. `make test-fast` from the repo root: rc=0.
 4. Greps for the report: `scenarioManagerVerdict` with `omitempty` + enum marker in the types file; `scenarioManagerVerdict` present under `status.properties` in the CRD yaml with `enum: [Finished, Failed]`-equivalent schema; `Finished` present in the `phase` enum in the same yaml; `git diff --stat main...HEAD` shows exactly the three files.

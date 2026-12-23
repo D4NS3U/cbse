@@ -11,18 +11,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: cbse-k3s-smoke
+  group: <runner-label>-smoke
   cancel-in-progress: false
 
 jobs:
   smoke:
     if: github.event_name != 'pull_request'
-    runs-on: [self-hosted, linux, x64, cbse-k3s]
-    environment: cbse-k3s
+    runs-on: [self-hosted, linux, x64, <runner-label>]
+    environment: <runner-label>
     timeout-minutes: 45
     env:
-      KUBECONFIG: /home/d4ns3u/.kube/config
-      CBSE_REGISTRY: registry.unibw.de/i31bdase/cbse-test
+      KUBECONFIG: ~/.kube/config
+      CBSE_REGISTRY: <registry>/<project>/cbse-test
       TEST_IMAGE_VERSION: "26.7.16"
     steps:
       - uses: actions/checkout@v4

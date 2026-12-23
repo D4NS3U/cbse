@@ -31,7 +31,7 @@ Sole owner of `experiment-operator/api/alpha2/**`, `experiment-operator/api/alph
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently from a fresh shell):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Containment: `git status --short` shows exactly: deletions under `experiment-operator/api/alpha2/…` and `experiment-operator/api/alpha3/…` (` D` lines), plus the single ` M docs/COMPONENT_DESIGN_GOALS.md` line — and, co-resident but not yours, only A1's four staple files if it happens to be in flight. Zero other entries. `test/compat/eds-sm/` and root `hack/` untouched (echo `ls test/compat/ hack/` proving presence).
 3. Deletion proof: `ls experiment-operator/api` → only `alpha4`. Reference scan: `LC_ALL=C grep -rnE 'api/alpha[23]' -- experiment-operator scenario-manager component-templates test docs devlog/changes/README.md` → no output except devlog **historical** mentions under `devlog/changes/**` (feature history is allowed and expected there — devlog entries are process history, not live references; `docs/COMPONENT_DESIGN_GOALS.md` must be among the clean).
 4. Doc fix proof: `grep -n "alpha3\` component fields" docs/COMPONENT_DESIGN_GOALS.md` → line shows the new target `../devlog/changes/README.md`; the R3 link-check recipe (umbrella §7) over `docs/*.md` → no `BROKEN:` lines pointing into `api/alpha[23]`.

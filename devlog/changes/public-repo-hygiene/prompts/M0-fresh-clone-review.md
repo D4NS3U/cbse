@@ -32,7 +32,7 @@ Run `make test-fast` in the fresh clone (this is a cold run: module downloads, c
 Over the **tracked files** of the clone (`git grep`, not raw filesystem scans):
 
 ```bash
-git grep -nE '192\.168\.|registry\.unibw\.de|i31bdase|cbse-k3s|/home/[^ )`]*\.kube|ai\.forge|self-hosted'
+git grep -nE '<private-ip-prefix>|<registry>|<project>|<runner-label>|/home/[^ )`]*\.kube|<provider>|self-hosted'
 ```
 
 Record every hit. Legitimate attribution is exempt by policy: LICENSE text, copyright headers, paper references (the exception is about attribution, not infrastructure). Every hit that is NOT pure attribution is a finding — copy each hit line into the report with the file, line, and your one-line classification of what the reference appears to be (but do not edit anything).
@@ -73,4 +73,4 @@ done
 
 ## Observable acceptance
 
-Your `worker_done` must carry: a three-sentence executive summary (overall verdict language: which checklist items passed, which carried findings); both lifecycle IDs (your task id and dispatch id); an explicit `--outcome succeeded|failed` (succeeded = the review executed completely and honestly, regardless of how many findings it records — findings do not make the review fail; only your inability to execute an item does); the runtime attestation line (first checkpoint: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; on the target `ai.forge/qwen3.8-27b-nvfp4` — mismatch → stop, `--outcome failed` with the observed line); and your verdict table (item 1-5 → PASS / PASS-with-findings / BLOCKED + one line each). The full evidence lives in the clone's `M0-REVIEW.md` — quote its path in the report.
+Your `worker_done` must carry: a three-sentence executive summary (overall verdict language: which checklist items passed, which carried findings); both lifecycle IDs (your task id and dispatch id); an explicit `--outcome succeeded|failed` (succeeded = the review executed completely and honestly, regardless of how many findings it records — findings do not make the review fail; only your inability to execute an item does); the runtime attestation line (first checkpoint: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; on the target `<provider>/qwen3.8-27b-nvfp4` — mismatch → stop, `--outcome failed` with the observed line); and your verdict table (item 1-5 → PASS / PASS-with-findings / BLOCKED + one line each). The full evidence lives in the clone's `M0-REVIEW.md` — quote its path in the report.

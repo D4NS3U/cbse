@@ -11,7 +11,7 @@
 **Constraints:** no cluster operations, no kubectl, no registry/network actions, no commits (P6 — leave everything in the working tree for user review); scope discipline — nothing beyond the named paths; discovered gaps → report lines, never ownership handwaves; secrets hygiene as umbrella §5. The current (rewritten) `AGENTS.md` does not require the cluster tier for this change — run nothing cluster-side.
 
 **Observable acceptance (all echoed in your worker_done; the manager re-runs each):**
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. Containment: `git status --short` shows only ` D` deletions under `test/compat/eds-sm/` (plus expected co-resident entries of the in-flight A3R wave-mate under `.github/`, and the settled-but-uncommitted Package-A change set already in the tree — zero entries attributable to you outside your paths).
 3. Deletion proof: `ls test/compat` and `ls hack` report "No such file or directory" (both dirs gone, incl. the emptied parent).
 4. Reference proof: `git grep -n "compat/eds-sm"` → empty (rc=1) after deletion; `git grep -n "eds-sm"` → only devlog historical mentions under `devlog/changes/**` are acceptable.

@@ -15,7 +15,7 @@
 **Observable acceptance:** the five evidence blocks in the slice file, all echoed in your report — the manager re-runs each independently, including re-running `make test-fast` itself from a fresh shell.
 
 **Mandatory protocol for this worker (no exceptions):**
-- **Runtime attestation, first checkpoint:** run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; repeat verbatim in your `worker_done` executive summary; if it is not `ai.forge/qwen3.8-27b-nvfp4`: stop immediately, report `--outcome failed` with the observed line.
+- **Runtime attestation, first checkpoint:** run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; repeat verbatim in your `worker_done` executive summary; if it is not `<provider>/qwen3.8-27b-nvfp4`: stop immediately, report `--outcome failed` with the observed line.
 - **No commits (P6):** deletions and the doc fix stay in the working tree; the user commits.
 - **Read-only specs:** `FEATURE.md`, slice files, `AGENTS.md`, `MANAGER.md`, `devlog/**` (including the devlog target-line you will fix — you change the `docs/` side, never devlog content) — you never edit them.
 - **Completion:** report `worker_done` with: three-sentence executive summary; both lifecycle IDs (task id and dispatch id); explicit `--outcome succeeded|failed`; the verbatim attestation line; all evidence-block outputs per the slice file.

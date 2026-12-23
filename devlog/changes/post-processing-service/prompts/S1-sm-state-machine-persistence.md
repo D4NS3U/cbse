@@ -13,7 +13,7 @@
 **Observable acceptance:** the nine evidence blocks in the slice file, all echoed in your report — the manager re-runs each independently from a fresh shell before accepting settlement (including re-running `make test-fast` and the targeted package tests).
 
 **Mandatory protocol for this worker (no exceptions):**
-- **Runtime attestation, first checkpoint:** run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; repeat verbatim in your `worker_done` executive summary; if it is not `ai.forge/qwen3.8-27b-nvfp4`: stop immediately, report `--outcome failed` with the observed line.
+- **Runtime attestation, first checkpoint:** run `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"`; repeat verbatim in your `worker_done` executive summary; if it is not `<provider>/qwen3.8-27b-nvfp4`: stop immediately, report `--outcome failed` with the observed line.
 - **No commits (P6):** all changes stay in the working tree; the user commits.
 - **Read-only specs:** `FEATURE.md`, slice files, `MANAGER.md`, all `devlog/**`, `AGENTS.md` — you never edit them.
 - **Heartbeats and follow-ups:** read coordinator follow-ups at each natural checkpoint and once more immediately before `worker_done` via `orchestration check --terminal <your_handle> --json`.

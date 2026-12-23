@@ -1,14 +1,14 @@
-# cbse-labs content inventory
+# <private-labs-repo> content inventory
 
-> **Superseded 2026-09-25:** the consolidation decision returned all relocated content to the public cbse repository and retired the private cbse-labs repository; this runbook is kept as the historical record of the D2 relocation it executed.
+> **Superseded 2026-09-25:** the consolidation decision returned all relocated content to the public cbse repository and retired the private <private-labs-repo> repository; this runbook is kept as the historical record of the D2 relocation it executed.
 
-**Manifest only — no relocations were executed by this slice.** The user performs the moves at D2 (charter §9); P6/R1 bind. This slice (A4 of [`public-repo-hygiene`](../../public-repo-hygiene/FEATURE.md)) only lists the content destined for the private `cbse-labs` repository; the executable, ordered steps live in [move-list.md](move-list.md).
+**Manifest only — no relocations were executed by this slice.** The user performs the moves at D2 (charter §9); P6/R1 bind. This slice (A4 of [`public-repo-hygiene`](../../public-repo-hygiene/FEATURE.md)) only lists the content destined for the private `<private-labs-repo>` repository; the executable, ordered steps live in [move-list.md](move-list.md).
 
 Scope: every tracked item the program charter ([`PROBLEM.md`](../PROBLEM.md), §2/§5/§6) classifies as the maintainers' world — development-process documentation, internal status, and private-infrastructure content — that must not remain in the public product repository.
 
-## Items destined for cbse-labs
+## Items destined for <private-labs-repo>
 
-| Source path (this repo) | Proposed `cbse-labs/` target | Rationale (one line) |
+| Source path (this repo) | Proposed `<private-labs-repo>/` target | Rationale (one line) |
 |---|---|---|
 | `MANAGER.md` | `MANAGER.md` | The manager/orchestration contract (dispatch rules, internal worker-model policy) — development process, not product surface. |
 | `agents/CODEDOCUMENTATION_AGENT.md` | `agents/CODEDOCUMENTATION_AGENT.md` | Role prompt for the parallel documentation agent — internal development tooling. |

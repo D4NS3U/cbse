@@ -33,11 +33,11 @@ Untouchable: everything else — in particular `README.md`, `CONTRIBUTING.md`, `
 
 ## Observable acceptance (all echoed in your `worker_done`; the manager re-runs each independently)
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat in your executive summary; mismatch → stop, change nothing, `--outcome failed`).
 2. CDG refresh proof: `grep -n "alpha3" docs/COMPONENT_DESIGN_GOALS.md` output echoed — every remaining mention is an explicit retirement statement, zero "current alpha3 contract"-class framing; `grep -n "Licensing your components" docs/COMPONENT_DESIGN_GOALS.md` shows the section intact; the documented subject grammar matches the code (echo one example from `scenario-manager/internal/subject/` next to your documented grammar line).
 3. Operator README proof: `grep -nE "TODO\(user\)|kubebuilder|v1\.11\.3|17\.03|config/samples" experiment-operator/README.md` → rc=1; the README names the alpha4 API, the envtest path, and `make verify-generated`.
 4. Layout truth proof: `grep -nE "\.test\.\$?|:translator\.test\.|:runner-base\.test\.|:eds-mock\.test\." component-templates/translator/README.md test/e2e/README.md` → no flat-layout claims remain (echo output); nested form present in both; `test/e2e/README.md` diff shows changes ONLY in the layout-contradiction hunks (`git diff --stat` + hunk count echoed; every non-layout line byte-identical).
-5. SM README proof: file exists; `grep -nE '192\.168\.|registry\.unibw|ai\.forge|/home/' scenario-manager/README.md` → rc=1; its package map lines correspond one-to-one with `ls scenario-manager/internal/`.
+5. SM README proof: file exists; `grep -nE '<private-ip-prefix>|<registry>|<provider>|/home/' scenario-manager/README.md` → rc=1; its package map lines correspond one-to-one with `ls scenario-manager/internal/`.
 6. Containment: `git status --short` shows exactly ` M docs/COMPONENT_DESIGN_GOALS.md`, ` M experiment-operator/README.md`, ` M component-templates/translator/README.md`, ` M test/e2e/README.md`, `?? scenario-manager/README.md` — nothing else (the tree was clean at `9e3cddc` when you started).
 7. R3 link check: every relative markdown link in your four files resolves (run the tree-wide recipe: README.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md, AGENTS.md, docs/*.md, test/README.md, test/e2e/README.md, experiment-operator/README.md, scenario-manager/README.md, component-templates/*/README.md): zero `BROKEN:` lines.
 8. `make test-fast` rc=0 recorded — echo the trailing rc line.

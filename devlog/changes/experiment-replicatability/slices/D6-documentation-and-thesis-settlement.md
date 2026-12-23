@@ -131,7 +131,7 @@ settlement. Findings of code/document mismatch are escalated; do not fix code.
 ## Observable acceptance
 
 1. The MANAGER.md runtime attestation command reports provider/model
-   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
+   `<provider>/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff contains only Target documentation paths.
 3. All relative Markdown links resolve.
 4. Search confirms every required concept in D6.1 is present and no forbidden

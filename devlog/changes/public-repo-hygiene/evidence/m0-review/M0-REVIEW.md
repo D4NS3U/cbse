@@ -4,7 +4,7 @@
 - **Clone:** `git clone https://github.com/D4NS3U/cbse.git` into `/tmp/cbse-m0-review/cbse` (fresh; pre-existing scratch dir removed first).
 - **Clone head:** `3b5dc63` ("docs: re-anchor surviving public links after the D2 relocation"), branch `main`.
 - **Reviewer host toolchain:** Go 1.27.1 (`darwin/amd64`; workspace pins `go 1.26.3`), GNU-make at `/usr/bin/make`, python3 present (needed by nothing in the fast tier; noted for the embedded runner conformance suite, which skips gracefully per `component-templates/translator/README.md`).
-- **Runtime attestation:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → `ai.forge/qwen3.8-27b-nvfp4` (matches the required target; review proceeded).
+- **Runtime attestation:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → `<provider>/qwen3.8-27b-nvfp4` (matches the required target; review proceeded).
 - **Discipline:** reviewer-only — no code edits, no commits, no pushes, no kubectl/KUBECONFIG, no docker/registry operations, no cluster contact. Only this untracked file was created in the clone.
 
 ---
@@ -95,126 +95,126 @@ Logs: `/tmp/cbse-m0-review/test-fast.log` (run 1), `/tmp/cbse-m0-review/test-fas
 Command run over **tracked files** of the clone:
 
 ```bash
-git grep -nE '192\.168\.|registry\.unibw\.de|i31bdase|cbse-k3s|/home/[^ )`]*\.kube|ai\.forge|self-hosted'
+git grep -nE '<private-ip-prefix>|<registry>|<project>|<runner-label>|/home/[^ )`]*\.kube|<provider>|self-hosted'
 ```
 
-Result: **86 hit lines** across **13 tracked files** (full verbatim capture: `/tmp/cbse-m0-review/item2-hits.txt`). No hits for `cbse-k3s` or `self-hosted`. None of the hits is pure attribution (no LICENSE/copyright/paper content matched); every hit is therefore a finding. Classification per file (credential-like values are redacted per reviewer policy):
+Result: **86 hit lines** across **13 tracked files** (full verbatim capture: `/tmp/cbse-m0-review/item2-hits.txt`). No hits for `<runner-label>` or `self-hosted`. None of the hits is pure attribution (no LICENSE/copyright/paper content matched); every hit is therefore a finding. Classification per file (credential-like values are redacted per reviewer policy):
 
 ### 2.1 `.pi/settings.json` (1 hit) — tracked coding-agent settings
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `.pi/settings.json:2` | `"defaultProvider": "ai.forge",` | Internal AI-API provider name (plus `defaultModel: "qwen3.8-27b-nvfp4"` on line 3) shipped in tracked agent settings — operational infrastructure, not attribution. |
+| `.pi/settings.json:2` | `"defaultProvider": "<provider>",` | Internal AI-API provider name (plus `defaultModel: "qwen3.8-27b-nvfp4"` on line 3) shipped in tracked agent settings — operational infrastructure, not attribution. |
 
 ### 2.2 `docs/CLUSTER_REQUIREMENTS.md` (1 hit) — public cluster-requirements doc
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `docs/CLUSTER_REQUIREMENTS.md:86` | "A reachable `registry.unibw.de` Docker configuration (`CBSE_REGISTRY_AUTH_FILE`) authorizing pull/push and artifact list/read/delete in the Harbor project `i31bdase`…" | Specific private registry + Harbor project named in a public doc. Directly contradicts the README/CONTRIBUTING/Makefile/test-guide statement that `CBSE_REGISTRY` is "required, environment-provided, never defaulted in this repository" and that "no repository default exists for any of them". |
+| `docs/CLUSTER_REQUIREMENTS.md:86` | "A reachable `<registry>` Docker configuration (`CBSE_REGISTRY_AUTH_FILE`) authorizing pull/push and artifact list/read/delete in the Harbor project `<project>`…" | Specific private registry + Harbor project named in a public doc. Directly contradicts the README/CONTRIBUTING/Makefile/test-guide statement that `CBSE_REGISTRY` is "required, environment-provided, never defaulted in this repository" and that "no repository default exists for any of them". |
 
 ### 2.3 `experiment-operator/config/samples/experiment_alpha1_simulationexperiment_hostbased_db.yaml` (2 hits) — tracked sample CR
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `…hostbased_db.yaml:13` | `host: 192.168.101.248` | Private RFC-1918 IP address of a database host in a committed sample manifest. |
-| `…hostbased_db.yaml:19` | `host: 192.168.101.248` | Same private IP, second occurrence in the same sample. |
+| `…hostbased_db.yaml:13` | `host: <db-host>` | Private RFC-1918 IP address of a database host in a committed sample manifest. |
+| `…hostbased_db.yaml:19` | `host: <db-host>` | Same private IP, second occurrence in the same sample. |
 
 ### 2.4 `experiment-operator/internal/controller/alpha4/alpha4_controller_test.go` (10 hits) — test fixtures
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `alpha4_controller_test.go:139` | `Image: "registry.unibw.de/i31bdase/cbse-test/detaildb@sha256:" + shaA,` | Private registry/repo path baked into test fixture data. |
-| `alpha4_controller_test.go:153` | `Image: "registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + shaA,` | Same — private registry fixture. |
-| `alpha4_controller_test.go:154` | `Repository: "registry.unibw.de/i31bdase/cbse-test-runner",` | Same — private registry fixture. |
-| `alpha4_controller_test.go:155` | `BaseImage: "registry.unibw.de/i31bdase/cbse-test/base@sha256:" + shaA,` | Same. |
-| `alpha4_controller_test.go:156` | `BuilderImage: "registry.unibw.de/i31bdase/cbse-test/buildkit@sha256:" + shaA,` | Same. |
-| `alpha4_controller_test.go:165` | `// registry.unibw.de.` | Private registry named in a test comment. |
-| `alpha4_controller_test.go:167` | `return dockerConfigSecret(map[string]string{"registry.unibw.de": "***REDACTED***"}, nil, "")` | **Credential-shaped value (user:pass test fixture) — REDACTED.** Test-fixture docker-config auth entry for the private registry. |
-| `alpha4_controller_test.go:570` | `if cm.Data["REPOSITORY"] != "registry.unibw.de/i31bdase/cbse-test-runner" {` | Hard-coded assertion against the private registry path. |
-| `alpha4_controller_test.go:573` | `if !strings.HasPrefix(cm.Data["BASEIMAGE"], "registry.unibw.de/") {` | Hard-coded prefix assertion against the private registry. |
-| `alpha4_controller_test.go:667` | `…map[string]any{"registry.unibw.de": map[string]any{"identitytoken": "***REDACTED***"}}…` | **Token-shaped value (test fixture) — REDACTED.** |
-| `alpha4_controller_test.go:674` | `{"helper only", dockerConfigSecret(nil, map[string]string{"registry.unibw.de": "desktop"}, "")},` | Registry named in a fixture label. |
-| `alpha4_controller_test.go:834` | `inst.Spec.Translator.Image = "registry.unibw.de/i31bdase/cbse-test/translator@sha256:" + …` | Same — private registry fixture. |
+| `alpha4_controller_test.go:139` | `Image: "<registry>/<project>/cbse-test/detaildb@sha256:" + shaA,` | Private registry/repo path baked into test fixture data. |
+| `alpha4_controller_test.go:153` | `Image: "<registry>/<project>/cbse-test/translator@sha256:" + shaA,` | Same — private registry fixture. |
+| `alpha4_controller_test.go:154` | `Repository: "<registry>/<project>/cbse-test-runner",` | Same — private registry fixture. |
+| `alpha4_controller_test.go:155` | `BaseImage: "<registry>/<project>/cbse-test/base@sha256:" + shaA,` | Same. |
+| `alpha4_controller_test.go:156` | `BuilderImage: "<registry>/<project>/cbse-test/buildkit@sha256:" + shaA,` | Same. |
+| `alpha4_controller_test.go:165` | `// <registry>.` | Private registry named in a test comment. |
+| `alpha4_controller_test.go:167` | `return dockerConfigSecret(map[string]string{"<registry>": "***REDACTED***"}, nil, "")` | **Credential-shaped value (user:pass test fixture) — REDACTED.** Test-fixture docker-config auth entry for the private registry. |
+| `alpha4_controller_test.go:570` | `if cm.Data["REPOSITORY"] != "<registry>/<project>/cbse-test-runner" {` | Hard-coded assertion against the private registry path. |
+| `alpha4_controller_test.go:573` | `if !strings.HasPrefix(cm.Data["BASEIMAGE"], "<registry>/") {` | Hard-coded prefix assertion against the private registry. |
+| `alpha4_controller_test.go:667` | `…map[string]any{"<registry>": map[string]any{"identitytoken": "***REDACTED***"}}…` | **Token-shaped value (test fixture) — REDACTED.** |
+| `alpha4_controller_test.go:674` | `{"helper only", dockerConfigSecret(nil, map[string]string{"<registry>": "desktop"}, "")},` | Registry named in a fixture label. |
+| `alpha4_controller_test.go:834` | `inst.Spec.Translator.Image = "<registry>/<project>/cbse-test/translator@sha256:" + …` | Same — private registry fixture. |
 
 ### 2.5 `experiment-operator/internal/controller/helpers_test.go` (19 hits) — test fixtures
 
-All 19 hits are `registry.unibw.de[...]/i31bdase/cbse-test[-runner]` strings inside unit-test fixtures/assertions (lines 30, 35, 36, 37, 38, 49, 53, 54, 67, 68, 93, 101, 102, 126, 127, 132, 138, 148, 255). Classification: private registry + Harbor project hard-coded in unit tests instead of neutral test-domain values (e.g. `registry.example`). No credential literal on these lines (the auth strings on lines 93/148 are constructed at runtime via `b64Auth("u","p")` / `b64Auth("dock","hub")` from visible fake inputs).
+All 19 hits are `<registry>[...]/<project>/cbse-test[-runner]` strings inside unit-test fixtures/assertions (lines 30, 35, 36, 37, 38, 49, 53, 54, 67, 68, 93, 101, 102, 126, 127, 132, 138, 148, 255). Classification: private registry + Harbor project hard-coded in unit tests instead of neutral test-domain values (e.g. `registry.example`). No credential literal on these lines (the auth strings on lines 93/148 are constructed at runtime via `b64Auth("u","p")` / `b64Auth("dock","hub")` from visible fake inputs).
 
 ### 2.6 `experiment-operator/internal/controller/images.go` (1 hit) — production code comment
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `images.go:41` | `// registry.unibw.de/i31bdase/cbse-test-runner; a trailing :tag or @digest is a` | Private registry named in a doc comment of non-test production source. |
+| `images.go:41` | `// <registry>/<project>/cbse-test-runner; a trailing :tag or @digest is a` | Private registry named in a doc comment of non-test production source. |
 
 ### 2.7 `scenario-manager/internal/registry/registry_test.go` (1 hit) — test fixture
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `registry_test.go:53` | `"registry.unibw.de/i31bdase/cbse-test-runner",` | Private registry fixture in unit test. |
+| `registry_test.go:53` | `"<registry>/<project>/cbse-test-runner",` | Private registry fixture in unit test. |
 
 ### 2.8 `test/e2e/README.md` (10 hits) — public smoke-test README
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `test/e2e/README.md:17` | "…Linux agents normally use `/home/d4ns3u/.kube/config`" | Personal home-directory kubeconfig path (username-scoped) in public docs. |
-| `test/e2e/README.md:19` | "Access to the K3s API server at `https://192.168.101.245:6443`." | Private cluster API-server endpoint (RFC-1918 IP) in public docs. |
-| `test/e2e/README.md:21` | "`registry.unibw.de/i31bdase/cbse-test` from both the agent and the K3s node." | Private registry prerequisite stated as fact in public docs (contradicts the env-provided contract). |
-| `test/e2e/README.md:42` | `KUBECONFIG=/home/d4ns3u/.kube/config \` | Personal kubeconfig path in an example command. |
-| `test/e2e/README.md:64–69` | `OPERATOR_IMAGE=registry.unibw.de/i31bdase/cbse-test@sha256:...` (×5 vars) + `DETAIL_DB_IMAGE=registry.unibw.de/i31bdase/cbse-test/scenario-detail-database@sha256:...` | Six example `*_IMAGE` references hard-coded to the private registry. |
-| `test/e2e/README.md:71` | `make test-smoke KUBECONFIG=/home/d4ns3u/.kube/config` | Personal kubeconfig path in an example command. |
+| `test/e2e/README.md:17` | "…Linux agents normally use `~/.kube/config`" | Personal home-directory kubeconfig path (username-scoped) in public docs. |
+| `test/e2e/README.md:19` | "Access to the K3s API server at `https://<cluster-endpoint>:6443`." | Private cluster API-server endpoint (RFC-1918 IP) in public docs. |
+| `test/e2e/README.md:21` | "`<registry>/<project>/cbse-test` from both the agent and the K3s node." | Private registry prerequisite stated as fact in public docs (contradicts the env-provided contract). |
+| `test/e2e/README.md:42` | `KUBECONFIG=~/.kube/config \` | Personal kubeconfig path in an example command. |
+| `test/e2e/README.md:64–69` | `OPERATOR_IMAGE=<registry>/<project>/cbse-test@sha256:...` (×5 vars) + `DETAIL_DB_IMAGE=<registry>/<project>/cbse-test/scenario-detail-database@sha256:...` | Six example `*_IMAGE` references hard-coded to the private registry. |
+| `test/e2e/README.md:71` | `make test-smoke KUBECONFIG=~/.kube/config` | Personal kubeconfig path in an example command. |
 
 ### 2.9 `test/e2e/smoke_test.go` (1 hit) — smoke assertion
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `smoke_test.go:269` | `Expect(runnerImage).To(HavePrefix("registry.unibw.de/i31bdase/cbse-test-runner@sha256:"),` | Smoke-suite assertion hard-coded to the private registry instead of the run's `CBSE_REGISTRY`. |
+| `smoke_test.go:269` | `Expect(runnerImage).To(HavePrefix("<registry>/<project>/cbse-test-runner@sha256:"),` | Smoke-suite assertion hard-coded to the private registry instead of the run's `CBSE_REGISTRY`. |
 
 ### 2.10 `test/harness/build-images.sh` (2 hits)
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `build-images.sh:28` | `#   CBSE_REGISTRY (default registry.unibw.de/i31bdase/cbse-test) registry` | Comment asserting a repository-embedded default — contradicts the Makefile/README/CONTRIBUTING "no default" contract. |
-| `build-images.sh:54` | `registry="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}"` | Embedded private-registry fallback default in a tracked harness script. |
+| `build-images.sh:28` | `#   CBSE_REGISTRY (default <registry>/<project>/cbse-test) registry` | Comment asserting a repository-embedded default — contradicts the Makefile/README/CONTRIBUTING "no default" contract. |
+| `build-images.sh:54` | `registry="${CBSE_REGISTRY:-<registry>/<project>/cbse-test}"` | Embedded private-registry fallback default in a tracked harness script. |
 
 ### 2.11 `test/harness/preflight.sh` (5 hits)
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `preflight.sh:33` | `#   CBSE_EXPECTED_APISERVER (default https://192.168.101.245:6443) required` | Private cluster endpoint as documented default. |
-| `preflight.sh:38` | `#   CBSE_REGISTRY          (default registry.unibw.de/i31bdase/cbse-test).` | Private registry as documented default. |
-| `preflight.sh:61` | `expected_server="${CBSE_EXPECTED_APISERVER:-https://192.168.101.245:6443}"` | Embedded private cluster endpoint as the default the harness "identifies the API server … it expects". |
-| `preflight.sh:167` | `registry="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}"` | Embedded private-registry fallback. |
-| `preflight.sh:222` | `# targets only the generated-runner repository (i31bdase/cbse-test-runner) and` | Private Harbor project named in comment. |
-| `preflight.sh:238` | `harbor_project="${CBSE_HARBOR_PROJECT:-i31bdase}"` | Embedded private Harbor project default. |
+| `preflight.sh:33` | `#   CBSE_EXPECTED_APISERVER (default https://<cluster-endpoint>:6443) required` | Private cluster endpoint as documented default. |
+| `preflight.sh:38` | `#   CBSE_REGISTRY          (default <registry>/<project>/cbse-test).` | Private registry as documented default. |
+| `preflight.sh:61` | `expected_server="${CBSE_EXPECTED_APISERVER:-https://<cluster-endpoint>:6443}"` | Embedded private cluster endpoint as the default the harness "identifies the API server … it expects". |
+| `preflight.sh:167` | `registry="${CBSE_REGISTRY:-<registry>/<project>/cbse-test}"` | Embedded private-registry fallback. |
+| `preflight.sh:222` | `# targets only the generated-runner repository (<project>/cbse-test-runner) and` | Private Harbor project named in comment. |
+| `preflight.sh:238` | `harbor_project="${CBSE_HARBOR_PROJECT:-<project>}"` | Embedded private Harbor project default. |
 
 ### 2.12 `test/harness/registry-cleanup.sh` (3 hits)
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `registry-cleanup.sh:18` | `# Targets ONLY the generated-runner repository (i31bdase/cbse-test-runner). It` | Private Harbor project named in comment. |
-| `registry-cleanup.sh:42` | `api_base="${CBSE_HARBOR_API:-https://registry.unibw.de/api/v2.0}"` | Embedded private registry API endpoint default. |
-| `registry-cleanup.sh:43` | `project="${CBSE_HARBOR_PROJECT:-i31bdase}"` | Embedded private Harbor project default. |
+| `registry-cleanup.sh:18` | `# Targets ONLY the generated-runner repository (<project>/cbse-test-runner). It` | Private Harbor project named in comment. |
+| `registry-cleanup.sh:42` | `api_base="${CBSE_HARBOR_API:-https://<registry>/api/v2.0}"` | Embedded private registry API endpoint default. |
+| `registry-cleanup.sh:43` | `project="${CBSE_HARBOR_PROJECT:-<project>}"` | Embedded private Harbor project default. |
 
 ### 2.13 `test/harness/smoke.sh` (3 hits)
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `smoke.sh:32` | `#   CBSE_REGISTRY (default registry.unibw.de/i31bdase/cbse-test) image prefix.` | Comment asserting an embedded default (contradicts the public contract). |
-| `smoke.sh:154` | `CBSE_REGISTRY="${CBSE_REGISTRY:-registry.unibw.de/i31bdase/cbse-test}" \` | Embedded private-registry fallback in the smoke entry point. |
-| `smoke.sh:247` | `-e "s\|CBSE_RUNNER_REPOSITORY\|${CBSE_RUNNER_REPOSITORY:-registry.unibw.de/i31bdase/cbse-test-runner}\|g"` | Embedded private runner-repository fallback. |
+| `smoke.sh:32` | `#   CBSE_REGISTRY (default <registry>/<project>/cbse-test) image prefix.` | Comment asserting an embedded default (contradicts the public contract). |
+| `smoke.sh:154` | `CBSE_REGISTRY="${CBSE_REGISTRY:-<registry>/<project>/cbse-test}" \` | Embedded private-registry fallback in the smoke entry point. |
+| `smoke.sh:247` | `-e "s\|CBSE_RUNNER_REPOSITORY\|${CBSE_RUNNER_REPOSITORY:-<registry>/<project>/cbse-test-runner}\|g"` | Embedded private runner-repository fallback. |
 
 ### 2.14 `test/harness/test-harness.sh` (19 hits) — harness self-test
 
 | File:line | Hit | Classification |
 |---|---|---|
-| `test-harness.sh:74` | `printf '%s' "${FAKE_SERVER:-https://192.168.101.245:6443}" ;;` | Private cluster endpoint as the default fake API server in the self-test. |
-| `test-harness.sh:151` | `grep -Fq 'registry.unibw.de/i31bdase/cbse-test' "${root}/test/e2e/README.md"` | Self-test that *asserts* the private registry string is present in the public README — i.e., the scrub is codified into the hermetic tier. |
-| `test-harness.sh:205, 231, 250, 257, 264` | `CBSE_REGISTRY=registry.unibw.de/i31bdase/cbse-test …` (×5) | Self-test invokes the build harness with the private registry hard-coded. |
-| `test-harness.sh:212–223` | `grep -Fqx "registry.unibw.de/i31bdase/cbse-test/${image}:26.9.7" …` (×8) | Self-test assertions hard-coded to the private registry + a fixed version. |
-| `test-harness.sh:236–242` | `grep -Fqx "registry.unibw.de/i31bdase/cbse-test/translator:26.9.7" …` (×5) | Same, "default" build self-test assertions. |
-| `test-harness.sh:346` | `{"auths":{"registry.unibw.de":{"auth":"***REDACTED***"}}}` | **Credential-shaped base64 value in the self-test (decodes to a fake test pair) — REDACTED.** |
+| `test-harness.sh:74` | `printf '%s' "${FAKE_SERVER:-https://<cluster-endpoint>:6443}" ;;` | Private cluster endpoint as the default fake API server in the self-test. |
+| `test-harness.sh:151` | `grep -Fq '<registry>/<project>/cbse-test' "${root}/test/e2e/README.md"` | Self-test that *asserts* the private registry string is present in the public README — i.e., the scrub is codified into the hermetic tier. |
+| `test-harness.sh:205, 231, 250, 257, 264` | `CBSE_REGISTRY=<registry>/<project>/cbse-test …` (×5) | Self-test invokes the build harness with the private registry hard-coded. |
+| `test-harness.sh:212–223` | `grep -Fqx "<registry>/<project>/cbse-test/${image}:26.9.7" …` (×8) | Self-test assertions hard-coded to the private registry + a fixed version. |
+| `test-harness.sh:236–242` | `grep -Fqx "<registry>/<project>/cbse-test/translator:26.9.7" …` (×5) | Same, "default" build self-test assertions. |
+| `test-harness.sh:346` | `{"auths":{"<registry>":{"auth":"***REDACTED***"}}}` | **Credential-shaped base64 value in the self-test (decodes to a fake test pair) — REDACTED.** |
 
-**Item 2 verdict:** FAIL-level findings — 86 hits, 13 files. The private registry (`registry.unibw.de`), Harbor project (`i31bdase`), two cluster IPs (`192.168.101.245` API server, `192.168.101.248` DB host), a personal kubeconfig path (`/home/d4ns3u/.kube/config`), and an internal AI provider (`ai.forge`) all appear in tracked files — documentation, production-code comments, test fixtures, and harness scripts — and two of the harness self-tests positively assert that the private registry string remains in public docs. The AGENTS.md rule "operational infrastructure … must not appear in working contracts, documentation, or tracked defaults" is therefore violated by the clone as published. Nothing was edited.
+**Item 2 verdict:** FAIL-level findings — 86 hits, 13 files. The private registry (`<registry>`), Harbor project (`<project>`), two cluster IPs (`<cluster-ip>` API server, `<db-host>` DB host), a personal kubeconfig path (`~/.kube/config`), and an internal AI provider (`<provider>`) all appear in tracked files — documentation, production-code comments, test fixtures, and harness scripts — and two of the harness self-tests positively assert that the private registry string remains in public docs. The AGENTS.md rule "operational infrastructure … must not appear in working contracts, documentation, or tracked defaults" is therefore violated by the clone as published. Nothing was edited.
 
 ---
 
@@ -286,7 +286,7 @@ link-check-done rc=0
 
 **(c) Settled-slice handoffs naming evidence.**
 
-Finding: **no development-log / handoff material is present in the public clone.** A tracked-file search for `devlog|handoff|slice|program|status` matches only Go source files (`runner_status.go`, `scenario_status.go`), not process documents. The clone's commit history shows the material was deliberately relocated out of the public repository (e.g. `D2: relocate devlog history`, `D2: relocate internal project status`, `D2: relocate agent docs`, `ci: remove the private self-hosted cluster-smoke workflow (relocated; preserved copy staged for cbse-labs)`), and `component-templates/scenario-detail-database/README.md` still references internal slice IDs ("Slice 05", "Slice 07") as status markers. So the intended checklist question ("does every settled slice's handoff name its evidence?") is **unanswerable from the public repository: the handoffs are absent**; the slice references that do survive point at documents that are not in the clone. (No wider-filesystem search was performed, per instructions.)
+Finding: **no development-log / handoff material is present in the public clone.** A tracked-file search for `devlog|handoff|slice|program|status` matches only Go source files (`runner_status.go`, `scenario_status.go`), not process documents. The clone's commit history shows the material was deliberately relocated out of the public repository (e.g. `D2: relocate devlog history`, `D2: relocate internal project status`, `D2: relocate agent docs`, `ci: remove the private self-hosted cluster-smoke workflow (relocated; preserved copy staged for <private-labs-repo>)`), and `component-templates/scenario-detail-database/README.md` still references internal slice IDs ("Slice 05", "Slice 07") as status markers. So the intended checklist question ("does every settled slice's handoff name its evidence?") is **unanswerable from the public repository: the handoffs are absent**; the slice references that do survive point at documents that are not in the clone. (No wider-filesystem search was performed, per instructions.)
 
 ---
 
@@ -295,7 +295,7 @@ Finding: **no development-log / handoff material is present in the public clone.
 | Item | Verdict | One line |
 |---|---|---|
 | 1 — clone, build, test (public prerequisites) | **PASS-with-findings** | Hermetic contract runs on public tooling alone and fully passes warm (rc=0, 60 ok, incl. envtest operator suite), but the first cold `make test-fast` on this host returned rc=2 after 26m36s when 11 translator `-race` test binaries stalled at the ~660s test timeout; all failed packages pass in isolation and on warm re-run, classifying the cold failure as a host-environment stall. |
-| 2 — private-infrastructure grep audit | **PASS-with-findings** | Executed exactly as written: 86 hits across 13 tracked files (private registry `registry.unibw.de`, Harbor project `i31bdase`, cluster IPs `192.168.101.245`/`.248`, personal kubeconfig path `/home/d4ns3u/.kube/config`, internal AI provider `ai.forge`) — none is pure attribution, so every hit is a finding, including two harness self-tests that positively assert the private registry string stays in public docs. |
+| 2 — private-infrastructure grep audit | **PASS-with-findings** | Executed exactly as written: 86 hits across 13 tracked files (private registry `<registry>`, Harbor project `<project>`, cluster IPs `<cluster-ip>`/`<db-host>`, personal kubeconfig path `~/.kube/config`, internal AI provider `<provider>`) — none is pure attribution, so every hit is a finding, including two harness self-tests that positively assert the private registry string stays in public docs. |
 | 3 — contributor path | **PASS** | `make help`, `make test-fast` (warm), `make verify-generated`, and all three per-module `go test ./...` loops executed from CONTRIBUTING.md alone; all rc=0 with no outside knowledge required; no cluster tier run. |
 | 4 — expert readability | **PASS-with-findings** | All four questions (what/installed/custom-components/cluster-admin) are answerable from README+docs+component-templates, but the docs carry two contradictions (alpha3-vs-alpha4 contract framing in `COMPONENT_DESIGN_GOALS.md`; flat-vs-nested image layout across testing-guide/translator-README/e2e-README) plus a stale kubebuilder-scaffold `experiment-operator/README.md` the root README points readers at. |
 | 5 — surface integrity | **PASS-with-findings** | No broken relative links in the 12 existing files and `scenario-manager/README.md` is absent from the clone; `CHANGELOG.md` is properly seeded (Keep-a-Changelog markers, `[Unreleased]`, `v0.1-jos-paper` anchor + matching git tag); development-log/slice-handoff material is **absent** from the public repository (commit history shows it was deliberately relocated out), so the "every settled slice's handoff names its evidence" question is unanswerable from the clone. |

@@ -206,7 +206,7 @@ unit/conformance coverage.
 ## Observable acceptance
 
 1. The MANAGER.md runtime attestation command reports provider/model
-   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
+   `<provider>/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff containment is Target paths only, including intentional deletion of old
    seed files.
 3. All generated-runner Python unit tests pass with D3 module imported from the

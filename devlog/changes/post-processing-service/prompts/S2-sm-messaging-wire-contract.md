@@ -9,7 +9,7 @@
 **Change/Constraints (binding):** mirror the translator flow everywhere (selection/publisher/consumers/readyconsumer/ready are the archetypes); SM stays Result-DB-free (ruling Q2); wire payloads field-for-field per the slice's normative contract; no new SM dependencies; no harness edits; no cluster ops; `make test-fast` rc=0 mandatory + the SM NATS integration tests against the local container (documented env pattern). The cluster smoke is the wave gate run by the manager — you do not run it. No commits (P6).
 
 **Mandatory protocol (no exceptions):**
-- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `ai.forge/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
+- **Runtime attestation, first checkpoint:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` must print `<provider>/qwen3.8-27b-nvfp4`; on mismatch stop immediately and report `--outcome failed`.
 - **Session hygiene (binding):** keep tool outputs small (`head`/`tail`/`grep -n`); gather evidence incrementally per completed requirement — never batch everything into one giant end-session run (the S1 predecessor crashed on accumulated context; do not repeat it).
 - **Read-only specs:** FEATURE.md, slices, MANAGER.md, devlog/**, AGENTS.md — never edit them.
 - **Completion:** `worker_done` exactly once: three-sentence executive summary; both lifecycle IDs (task + dispatch from your preamble); `--outcome succeeded|failed`; verbatim attestation line; the slice's eight evidence blocks; `--files-modified`. Read coordinator follow-ups at each natural checkpoint via `orchestration check --terminal <your_handle> --json`, and once more immediately before `worker_done`.

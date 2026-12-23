@@ -27,7 +27,7 @@ gated.
 - Implementation Task/Dispatch: `task_e2051083e1c7` / `ctx_164f81c35768`.
 - Original implementation commit: `bd54f85fc40a8be6c348d60a9cd841f63d25de27`
   with the required orchestration trailer; runtime
-  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Manager transition ruling: `msg_a5e124c5ecc0` permits only the temporary
   W1/W2 `scenario_id + hostname` effective seed; D4 must remove it.
 - Implementation verification: `make test-fast`, generated/chart CRD parity,
@@ -62,7 +62,7 @@ gated.
 - Implementation Task/Dispatch: `task_91dea4398e96` / `ctx_6ff6b23215c9`.
 - Implementation commit: `597a7f25dd666e44f476ead1b6e9b0ea340178d7`
   with the required orchestration trailer.
-- Implementation runtime: `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+- Implementation runtime: `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Implementation verification: 38 direct tests, `make test-fast`, pinned-source
   image build/non-root import, and manifest smoke `d3-smoke-261130` at 15/15
   with clean teardown.
@@ -88,7 +88,7 @@ gated.
   `ctx_a8f8694197b0`.
 - Implementation commit: `7dc85ceac7ae21321017d53a0dd92314df9bbc6a`
   with the required orchestration trailer; runtime
-  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Scope: eleven files confined to the Operator Job-template policy and Scenario
   Manager scheduler, runner-start, effective-Job, and Job-adapter packages.
   The four runtime-coordinate names are reserved for all regular/init container
@@ -128,7 +128,7 @@ gated.
 
 - Implementation Task/Dispatch: `task_b882bffe4374` /
   `ctx_0d3ccc2bed39`; runtime
-  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Original implementation commit:
   `be75048d5c870e9b6777b48a611b62ea94e0a2a7` with the required trailer.
   The generated runner now consumes the D3 Facade, persists the six provenance
@@ -177,7 +177,7 @@ gated.
 
 - Implementation Task/Dispatch: `task_016c17e311b0` /
   `ctx_7d9ceef63626`; runtime
-  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Original implementation commits:
   `1de92defcfb44def69baa095588cf3d01a1f0f26` and
   `8335240cda736b2d80d629c9a2b6977f420a1eb0`, both with the required trailer.
@@ -261,7 +261,7 @@ gated.
 
 - Implementation Task/Dispatch: `task_e8b42df9dde4` /
   `ctx_c970701d5f4e`; exact runtime
-  `ai.forge/qwen3.8-27b-nvfp4 thinking=off`.
+  `<provider>/qwen3.8-27b-nvfp4 thinking=off`.
 - Original implementation commit:
   `3f6feca0e5c0e16d9d66d481593f968f089c9f52` with the required trailer. It
   created canonical `docs/REPRODUCIBILITY.md` and updated the root, Operator,

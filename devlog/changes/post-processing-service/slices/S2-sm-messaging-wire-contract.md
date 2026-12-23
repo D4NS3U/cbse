@@ -62,7 +62,7 @@ Sole owner of the SM messaging surface named in Target. Discovered gaps → repo
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` — your files plus the expected co-resident wave-mate files; zero files outside the three partitions.
 3. `cd scenario-manager && go build ./... && go vet ./...` → rc=0.
 4. `make test-fast` rc=0 final receipt (mandatory).

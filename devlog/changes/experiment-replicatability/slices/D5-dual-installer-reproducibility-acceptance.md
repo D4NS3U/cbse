@@ -165,7 +165,7 @@ ownership; do not silently fix application code in this slice.
 ## Observable acceptance
 
 1. The MANAGER.md runtime attestation command reports provider/model
-   `ai.forge/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
+   `<provider>/qwen3.8-27b-nvfp4`; implementation thinking level is recorded.
 2. Diff containment is Target paths only; suite remains 15 specs.
 3. Targeted e2e compile/vet and new test-only derivation helper tests succeed.
 4. Harness self-tests prove seed-manifest writing/comparison positive and

@@ -39,7 +39,7 @@ Sole owner of the six named files (three + their tests... exactly: `config.go`, 
 
 Run and echo all of these in `worker_done` (the manager re-runs each independently):
 
-1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
+1. Attestation first: `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (verbatim repeat; mismatch → stop, `--outcome failed`).
 2. Containment: `git status --short` shows only your files inside `component-templates/post-processing-service/`.
 3. `cd component-templates/post-processing-service && go build ./... && go vet ./...` → rc=0.
 4. `make test-fast` rc=0 final receipt (mandatory).

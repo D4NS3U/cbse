@@ -55,7 +55,7 @@ Everything else is out of bounds: no `experiment-operator/**`, no `scenario-mana
 
 ## Observable acceptance (run and echo all in `worker_done`; the manager re-runs each from a fresh shell)
 
-1. **Attestation first:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `ai.forge/qwen3.8-27b-nvfp4` (mismatch → stop, change nothing, `--outcome failed`).
+1. **Attestation first:** `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` → must print `<provider>/qwen3.8-27b-nvfp4` (mismatch → stop, change nothing, `--outcome failed`).
 2. **Containment:** `git status --short` shows exactly your partition's files (the twelve modified + the one new acceptance file — the count grew from nine with the pre-flight amendments 3a/3b); zero entries outside the partition attributable to you.
 3. **Harness syntax:** `bash -n` on `build-images.sh`, `test-harness.sh`, `smoke.sh`, `preflight.sh` → all rc=0.
 4. **`make test-fast` rc=0** (full recipe — the harness self-test incl. the 8-image truths, the e2e compile tier, `verify-generated` byte-stable, the `sqldoc` lockstep, the sibling module suites, the operator envtest). Echo the final rc=0 receipt line.
@@ -64,7 +64,7 @@ Everything else is out of bounds: no `experiment-operator/**`, no `scenario-mana
 7. **Mock receipts:** the finalization batch payload + the availability request with `experiment_type` — printed byte-exact (run the module's payload builders via `python3 -c` with the pinned inputs); the `EDS_FINALIZE=false` gate (no finalization publish).
 8. **e2e compile + vet:** `cd test/e2e && go vet ./... && go test -tags=integration -run '^$' ./...` → rc=0; the list of `It(...)` blocks changed (name → what changed); proof `launchEdsMockOneShot` is gone (`grep -c` over `smoke_test.go` → 0).
 9. **The green flow:** the helper names, the API call sequence, and the Detail DB/Core DB assertion queries (list).
-10. **C1 compliance:** `git diff <base>..HEAD | grep -E "^\+.*(registry\.unibw\.de|i31bdase)"` → **empty** (no new private string on any added line); `git diff --stat` full listing.
+10. **C1 compliance:** `git diff <base>..HEAD | grep -E "^\+.*(<registry>|<project>)"` → **empty** (no new private string on any added line); `git diff --stat` full listing.
 11. **Commit receipts:** HEAD on `D4NS3U/experimental-design-service`, the `[orchestration: task … dispatch …]` trailer on every commit.
 
 ## Completion protocol
